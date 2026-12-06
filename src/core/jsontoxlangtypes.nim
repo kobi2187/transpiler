@@ -1,5 +1,5 @@
 import std/[json, jsonutils, macros, strutils, tables]
-import xlangtypes
+import xlangtypes, xlang_schema
 
 
 proc stripBOM(s: string): string =
@@ -64,6 +64,23 @@ proc parseXLangJson*(filePath: string): XLangNode =
   ## Option fields will be none if JSON field name is wrong, causing errors downstream
   var jsonString = readFile(filePath).stripBOM()
   var jsonNode = jsonString.parseJson()
+
+  # The producer's output against the schema, before anything is filled in:
+  # a wrong kind, shape or operator fails the load, listing every one; a field
+  # the schema does not have is reported, since its value would be dropped.
+  var fatal, extra: seq[string]
+  for p in checkSchema(jsonNode):
+    if " has no field `" in p: extra.add p else: fatal.add p
+  if extra.len > 0:
+    stderr.writeLine "warning: ", filePath, ": ", extra.len,
+                     " field(s) not in the XLang schema, ignored:"
+    for p in extra[0 ..< min(extra.len, 5)]: stderr.writeLine "  ", p
+    if extra.len > 5: stderr.writeLine "  ... (tools/xljs_check lists all)"
+  if fatal.len > 0:
+    var msg = $fatal.len & " schema violation(s):"
+    for p in fatal[0 ..< min(fatal.len, 20)]: msg.add "\n  " & p
+    if fatal.len > 20: msg.add "\n  ... (tools/xljs_check lists all)"
+    raise newException(IOError, "Failed to load " & filePath & ": " & msg)
 
   # Add default fields to all nodes
   proc addDefaultsToJson(j: var JsonNode) =
