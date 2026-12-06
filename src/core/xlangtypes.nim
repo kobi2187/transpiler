@@ -539,9 +539,13 @@ type
     of xnkSequenceLiteral, xnkSetLiteral, xnkArrayLiteral, xnkTupleExpr:
       ## Collection literals: [1,2,3], {1,2,3}, (1,2,3)
       elements*: seq[XLangNode]
+      collectionType*: Option[XLangNode]  ## The literal's own type when the source
+                                          ## writes one (Go `[]int{}`, C# `new int[] {}`):
+                                          ## an empty literal has no other
     of xnkMapLiteral:
       ## Map/dictionary literal: {"a": 1, "b": 2}
       entries*: seq[XLangNode]  # seq of xnkDictEntry
+      mapLiteralType*: Option[XLangNode]  ## The map type when written (Go `map[K]V{}`)
     # Legacy (deprecated - use unified *Literal nodes):
     of xnkListExpr, xnkSetExpr:
       legacyElements*: seq[XLangNode]

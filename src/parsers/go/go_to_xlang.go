@@ -9,7 +9,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+)
+
+// Per-file state the converters read. A file is converted on one goroutine.
+var (
+	// localTypes: every type the file declares, by name, with its underlying
+	// type expression, so `T{...}` can be told apart: a struct construction,
+	// or a literal of a named slice or map type.
+	localTypes = map[string]ast.Expr{}
+	// iotaValue: the index of the const spec being converted, or -1 outside a
+	// const block. `iota` reads it.
+	iotaValue = -1
+	// namedResults: the result names of each enclosing function that names
+	// them; a bare `return` returns them.
+	namedResults [][]string
 )
 
 type Statistics struct {
@@ -204,12 +219,21 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 			decls = append(decls, convertToXLang(imp, stats))
 		}
 
-		// Add declarations
+		// Every type the file declares, before any use of one is converted
+		localTypes = map[string]ast.Expr{}
 		for _, decl := range n.Decls {
-			converted := convertToXLang(decl, stats)
-			if converted != nil {
-				decls = append(decls, converted)
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+				for _, spec := range gd.Specs {
+					ts := spec.(*ast.TypeSpec)
+					localTypes[ts.Name.Name] = ts.Type
+				}
 			}
+		}
+
+		// Add declarations: a grouped `const (...)`, `var (...)` or
+		// `type (...)` is one declaration per name
+		for _, decl := range n.Decls {
+			decls = append(decls, convertDecls(decl, stats)...)
 		}
 
 		return map[string]interface{}{
@@ -271,6 +295,10 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		stats.Constructs["xnkBlockStmt"]++
 		stmts := []interface{}{}
 		for _, stmt := range n.List {
+			if ds, ok := stmt.(*ast.DeclStmt); ok {
+				stmts = append(stmts, convertDecls(ds.Decl, stats)...)
+				continue
+			}
 			converted := convertToXLang(stmt, stats)
 			if converted != nil {
 				stmts = append(stmts, converted)
@@ -285,9 +313,8 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		stats.Constructs["xnkAsgn"]++
 		if n.Tok == token.DEFINE {
 			// Short variable declaration :=
-			if len(n.Lhs) > 0 && len(n.Rhs) > 0 {
-				lhs := n.Lhs[0]
-				if ident, ok := lhs.(*ast.Ident); ok {
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 {
+				if ident, ok := n.Lhs[0].(*ast.Ident); ok {
 					return map[string]interface{}{
 						"kind":        "xnkVarDecl",
 						"declName":    ident.Name,
@@ -295,6 +322,19 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 						"initializer": convertToXLang(n.Rhs[0], stats),
 					}
 				}
+			}
+			// `a, b := f()` and `a, b := x, y`: names declared from a tuple
+			names := []interface{}{}
+			for _, l := range n.Lhs {
+				names = append(names, exprName(l))
+			}
+			return map[string]interface{}{
+				"kind":              "xnkExternal_Destructure",
+				"extDestructKind":   "tuple",
+				"extDestructSource": tupleOf(n.Rhs, stats),
+				"extDestructFields": []interface{}{},
+				"extDestructVars":   names,
+				"extDestructRest":   nil,
 			}
 		}
 		// Compound assignment (`x += y`): XLang spells it as a binary
@@ -305,6 +345,18 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 				"binaryOp":    op,
 				"binaryLeft":  convertToXLang(n.Lhs[0], stats),
 				"binaryRight": convertToXLang(n.Rhs[0], stats),
+			}
+		}
+		// `a, b = b, a` and `x, err = f()`: every target, assigned at once
+		if len(n.Lhs) > 1 {
+			targets := []interface{}{}
+			for _, l := range n.Lhs {
+				targets = append(targets, convertToXLang(l, stats))
+			}
+			return map[string]interface{}{
+				"kind":          "xnkTupleUnpacking",
+				"unpackTargets": targets,
+				"unpackExpr":    tupleOf(n.Rhs, stats),
 			}
 		}
 		// Regular assignment
@@ -384,16 +436,22 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 
 	case *ast.RangeStmt:
 		stats.Constructs["xnkForeachStmt"]++
+		// The loop variable is always the (key, value) pair Go ranges over —
+		// (index, element) for a slice, (key, value) for a map, (byte index,
+		// rune) for a string — with `_` for the one not named. `range n` over
+		// an int has a key only.
+		blank := map[string]interface{}{"kind": "xnkIdentifier", "identName": "_"}
 		key := convertToXLang(n.Key, stats)
 		if key == nil {
-			key = map[string]interface{}{
-				"kind":      "xnkIdentifier",
-				"identName": "_",
-			}
+			key = blank
+		}
+		value := convertToXLang(n.Value, stats)
+		if value == nil {
+			value = blank
 		}
 		return map[string]interface{}{
 			"kind":        "xnkForeachStmt",
-			"foreachVar":  key,
+			"foreachVar":  map[string]interface{}{"kind": "xnkTupleExpr", "elements": []interface{}{key, value}},
 			"foreachIter": convertToXLang(n.X, stats),
 			"foreachBody": convertToXLang(n.Body, stats),
 		}
@@ -401,6 +459,19 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 	case *ast.ReturnStmt:
 		stats.Constructs["xnkReturnStmt"]++
 		var returnExpr interface{} = nil
+		if len(n.Results) == 0 && len(namedResults) > 0 && len(namedResults[len(namedResults)-1]) > 0 {
+			// a bare `return` in a function with named results returns them
+			names := namedResults[len(namedResults)-1]
+			idents := []interface{}{}
+			for _, nm := range names {
+				idents = append(idents, map[string]interface{}{"kind": "xnkIdentifier", "identName": nm})
+			}
+			if len(idents) == 1 {
+				returnExpr = idents[0]
+			} else {
+				returnExpr = map[string]interface{}{"kind": "xnkTupleExpr", "elements": idents}
+			}
+		}
 		if len(n.Results) > 0 {
 			if len(n.Results) == 1 {
 				returnExpr = convertToXLang(n.Results[0], stats)
@@ -525,6 +596,9 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 	// ========== Expressions ==========
 	case *ast.Ident:
 		stats.Constructs["xnkIdentifier"]++
+		if n.Name == "iota" && iotaValue >= 0 {
+			return map[string]interface{}{"kind": "xnkIntLit", "literalValue": strconv.Itoa(iotaValue)}
+		}
 		return map[string]interface{}{
 			"kind":      "xnkIdentifier",
 			"identName": n.Name,
@@ -546,15 +620,25 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 			}
 		case token.STRING:
 			stats.Constructs["xnkStringLit"]++
+			// the string's value, escapes decoded and raw `...` quotes gone
+			v, err := strconv.Unquote(n.Value)
+			if err != nil {
+				v = strings.Trim(n.Value, "`\"")
+			}
 			return map[string]interface{}{
 				"kind":         "xnkStringLit",
-				"literalValue": strings.Trim(n.Value, `"`),
+				"literalValue": v,
 			}
 		case token.CHAR:
 			stats.Constructs["xnkCharLit"]++
+			// a rune literal's character, escapes decoded (`'\n'` is a newline)
+			v := strings.Trim(n.Value, "'")
+			if r, _, _, err := strconv.UnquoteChar(v, '\''); err == nil {
+				v = string(r)
+			}
 			return map[string]interface{}{
 				"kind":         "xnkCharLit",
-				"literalValue": strings.Trim(n.Value, `'`),
+				"literalValue": v,
 			}
 		}
 		return nil
@@ -636,37 +720,7 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		}
 
 	case *ast.CompositeLit:
-		// Determine type of composite literal
-		if n.Type != nil {
-			typeStr := fmt.Sprintf("%v", n.Type)
-			if strings.HasPrefix(typeStr, "map[") {
-				stats.Constructs["xnkMapLiteral"]++
-				entries := []interface{}{}
-				for _, elt := range n.Elts {
-					if kv, ok := elt.(*ast.KeyValueExpr); ok {
-						entries = append(entries, map[string]interface{}{
-							"kind":  "xnkDictEntry",
-							"key":   convertToXLang(kv.Key, stats),
-							"value": convertToXLang(kv.Value, stats),
-						})
-					}
-				}
-				return map[string]interface{}{
-					"kind":    "xnkMapLiteral",
-					"entries": entries,
-				}
-			}
-		}
-		// Array/slice literal
-		stats.Constructs["xnkArrayLiteral"]++
-		elements := []interface{}{}
-		for _, elt := range n.Elts {
-			elements = append(elements, convertToXLang(elt, stats))
-		}
-		return map[string]interface{}{
-			"kind":     "xnkArrayLiteral",
-			"elements": elements,
-		}
+		return convertCompositeLit(n, nil, stats)
 
 	case *ast.FuncLit:
 		stats.Constructs["xnkLambdaExpr"]++
@@ -674,7 +728,7 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 			"kind":             "xnkLambdaExpr",
 			"lambdaParams":     convertParams(n.Type.Params, stats),
 			"lambdaReturnType": convertReturnType(n.Type.Results, stats),
-			"lambdaBody":       convertToXLang(n.Body, stats),
+			"lambdaBody":       convertBody(n.Body, n.Type.Results, stats),
 		}
 
 	case *ast.TypeAssertExpr:
@@ -931,7 +985,7 @@ func convertFunc(n *ast.FuncDecl, stats *Statistics) map[string]interface{} {
 	// Handle nil body (function declarations without implementation, like in builtin.go)
 	var body interface{} = nil
 	if n.Body != nil {
-		body = convertToXLang(n.Body, stats)
+		body = convertBody(n.Body, n.Type.Results, stats)
 	}
 
 	return map[string]interface{}{
@@ -959,7 +1013,7 @@ func convertMethod(n *ast.FuncDecl, stats *Statistics) map[string]interface{} {
 	// Handle nil body (method declarations without implementation)
 	var body interface{} = nil
 	if n.Body != nil {
-		body = convertToXLang(n.Body, stats)
+		body = convertBody(n.Body, n.Type.Results, stats)
 	}
 
 	return map[string]interface{}{
@@ -1013,14 +1067,15 @@ func convertReturnType(fields *ast.FieldList, stats *Statistics) interface{} {
 		return convertType(fields.List[0].Type, stats)
 	}
 
-	// Multiple returns or named returns - use tuple
-	elements := []interface{}{}
-	for _, field := range fields.List {
-		elements = append(elements, convertType(field.Type, stats))
+	// One named result is its type; several results are a tuple type whose
+	// elements are parameters, carrying each result's name when it has one
+	results := convertParams(fields, stats)
+	if len(results) == 1 {
+		return results[0].(map[string]interface{})["paramType"]
 	}
 	return map[string]interface{}{
-		"kind":     "xnkTupleExpr",
-		"elements": elements,
+		"kind":              "xnkTupleType",
+		"tupleTypeElements": results,
 	}
 }
 
@@ -1056,6 +1111,29 @@ func convertType(typ ast.Expr, stats *Statistics) interface{} {
 		return map[string]interface{}{
 			"kind":     "xnkNamedType",
 			"typeName": fmt.Sprintf("%v.%v", t.X, t.Sel),
+		}
+	case *ast.ParenExpr:
+		return convertType(t.X, stats)
+	case *ast.Ellipsis, *ast.FuncType, *ast.ChanType, *ast.InterfaceType, *ast.StructType:
+		return convertToXLang(t, stats)
+	case *ast.IndexExpr:
+		// a generic instantiation: List[int]
+		return map[string]interface{}{
+			"kind":            "xnkGenericType",
+			"genericTypeName": fmt.Sprintf("%v", t.X),
+			"genericBase":     nil,
+			"genericArgs":     []interface{}{convertType(t.Index, stats)},
+		}
+	case *ast.IndexListExpr:
+		args := []interface{}{}
+		for _, a := range t.Indices {
+			args = append(args, convertType(a, stats))
+		}
+		return map[string]interface{}{
+			"kind":            "xnkGenericType",
+			"genericTypeName": fmt.Sprintf("%v", t.X),
+			"genericBase":     nil,
+			"genericArgs":     args,
 		}
 	default:
 		return map[string]interface{}{
@@ -1165,6 +1243,255 @@ func convertTypeSpec(spec *ast.TypeSpec, stats *Statistics) map[string]interface
 			"aliasName":   spec.Name.Name,
 			"aliasTarget": convertType(spec.Type, stats),
 		}
+	}
+}
+
+// convertDecls converts one declaration to every XLang declaration it holds:
+// a grouped `const (...)`, `var (...)` or `type (...)` holds one per name,
+// and `var a, b = 1, 2` one per name too. In a const group a spec without
+// values repeats the previous spec's, with `iota` at its own index.
+func convertDecls(decl ast.Decl, stats *Statistics) []interface{} {
+	gd, ok := decl.(*ast.GenDecl)
+	if !ok {
+		if c := convertToXLang(decl, stats); c != nil {
+			return []interface{}{c}
+		}
+		return nil
+	}
+	out := []interface{}{}
+	switch gd.Tok {
+	case token.IMPORT:
+		return nil
+	case token.CONST:
+		var lastValues []ast.Expr
+		var lastType ast.Expr
+		for i, spec := range gd.Specs {
+			vs := spec.(*ast.ValueSpec)
+			values, typ := vs.Values, vs.Type
+			if len(values) == 0 {
+				values, typ = lastValues, lastType
+			} else {
+				lastValues, lastType = values, typ
+			}
+			iotaValue = i
+			out = append(out, convertValueSpecs(vs.Names, typ, values, true, stats)...)
+		}
+		iotaValue = -1
+	case token.VAR:
+		for _, spec := range gd.Specs {
+			vs := spec.(*ast.ValueSpec)
+			out = append(out, convertValueSpecs(vs.Names, vs.Type, vs.Values, false, stats)...)
+		}
+	case token.TYPE:
+		for _, spec := range gd.Specs {
+			out = append(out, convertTypeSpec(spec.(*ast.TypeSpec), stats))
+		}
+	}
+	return out
+}
+
+// convertValueSpecs: one declaration per name. `var a, b = f()` (one value,
+// several names) is a destructure of f's results.
+func convertValueSpecs(names []*ast.Ident, typ ast.Expr, values []ast.Expr, isConst bool, stats *Statistics) []interface{} {
+	kind := "xnkVarDecl"
+	if isConst {
+		kind = "xnkConstDecl"
+	}
+	stats.Constructs[kind]++
+	if len(values) == 1 && len(names) > 1 {
+		vars := []interface{}{}
+		for _, nm := range names {
+			vars = append(vars, nm.Name)
+		}
+		return []interface{}{map[string]interface{}{
+			"kind":              "xnkExternal_Destructure",
+			"extDestructKind":   "tuple",
+			"extDestructSource": convertToXLang(values[0], stats),
+			"extDestructFields": []interface{}{},
+			"extDestructVars":   vars,
+			"extDestructRest":   nil,
+		}}
+	}
+	out := []interface{}{}
+	for i, nm := range names {
+		var init interface{} = nil
+		if i < len(values) {
+			init = convertExprWithType(values[i], typ, stats)
+		}
+		out = append(out, map[string]interface{}{
+			"kind":        kind,
+			"declName":    nm.Name,
+			"declType":    convertType(typ, stats),
+			"initializer": init,
+		})
+	}
+	return out
+}
+
+// convertExprWithType converts an expression whose type the context gives:
+// a composite literal may then leave its own type out.
+func convertExprWithType(e ast.Expr, implied ast.Expr, stats *Statistics) interface{} {
+	if cl, ok := e.(*ast.CompositeLit); ok {
+		return convertCompositeLit(cl, implied, stats)
+	}
+	if c := convertToXLang(e, stats); c != nil {
+		return c
+	}
+	return nil
+}
+
+// convertBody converts a function body. Named results are declared at its
+// top (Go zero-initializes them) and returned by a bare `return`.
+func convertBody(body *ast.BlockStmt, results *ast.FieldList, stats *Statistics) interface{} {
+	names := []string{}
+	decls := []interface{}{}
+	if results != nil {
+		for _, f := range results.List {
+			for _, nm := range f.Names {
+				names = append(names, nm.Name)
+				decls = append(decls, map[string]interface{}{
+					"kind":        "xnkVarDecl",
+					"declName":    nm.Name,
+					"declType":    convertType(f.Type, stats),
+					"initializer": nil,
+				})
+			}
+		}
+	}
+	namedResults = append(namedResults, names)
+	converted := convertToXLang(body, stats)
+	namedResults = namedResults[:len(namedResults)-1]
+	if len(decls) > 0 && converted != nil {
+		stmts := converted["blockBody"].([]interface{})
+		converted["blockBody"] = append(decls, stmts...)
+	}
+	return converted
+}
+
+// tupleOf: one expression as itself, several as a tuple.
+func tupleOf(es []ast.Expr, stats *Statistics) interface{} {
+	if len(es) == 1 {
+		return convertToXLang(es[0], stats)
+	}
+	elems := []interface{}{}
+	for _, e := range es {
+		elems = append(elems, convertToXLang(e, stats))
+	}
+	return map[string]interface{}{"kind": "xnkTupleExpr", "elements": elems}
+}
+
+// exprName: an assignment target's name (`_` for anything but a name).
+func exprName(e ast.Expr) string {
+	if id, ok := e.(*ast.Ident); ok {
+		return id.Name
+	}
+	return "_"
+}
+
+// underlying follows local named types to the type they are defined as.
+func underlying(t ast.Expr) ast.Expr {
+	for i := 0; i < 16; i++ {
+		id, ok := t.(*ast.Ident)
+		if !ok {
+			return t
+		}
+		u, ok := localTypes[id.Name]
+		if !ok {
+			return t
+		}
+		t = u
+	}
+	return t
+}
+
+// convertCompositeLit converts `T{...}`. `implied` is the type the context
+// gives an element whose literal leaves its type out (`[]Point{{1, 2}}`).
+//   - a slice or array type: a sequence or array literal carrying its type
+//   - a map type: a map literal carrying its type
+//   - anything else (a struct, local or imported): a construction, its
+//     `field: value` elements as named arguments
+func convertCompositeLit(n *ast.CompositeLit, implied ast.Expr, stats *Statistics) map[string]interface{} {
+	typ := n.Type
+	if typ == nil {
+		typ = implied
+	}
+	if star, ok := typ.(*ast.StarExpr); ok && n.Type == nil {
+		typ = star.X // `[]*T{{...}}`: each element is `&T{...}`
+	}
+	switch u := underlying(typ).(type) {
+	case *ast.ArrayType:
+		elems := []interface{}{}
+		for _, e := range n.Elts {
+			elems = append(elems, convertExprWithType(e, u.Elt, stats))
+		}
+		kind := "xnkSequenceLiteral"
+		if u.Len != nil {
+			kind = "xnkArrayLiteral"
+		}
+		stats.Constructs[kind]++
+		return map[string]interface{}{
+			"kind":           kind,
+			"elements":       elems,
+			"collectionType": convertType(typ, stats),
+		}
+	case *ast.MapType:
+		stats.Constructs["xnkMapLiteral"]++
+		entries := []interface{}{}
+		for _, elt := range n.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				entries = append(entries, map[string]interface{}{
+					"kind":  "xnkDictEntry",
+					"key":   convertExprWithType(kv.Key, u.Key, stats),
+					"value": convertExprWithType(kv.Value, u.Value, stats),
+				})
+			}
+		}
+		return map[string]interface{}{
+			"kind":           "xnkMapLiteral",
+			"entries":        entries,
+			"mapLiteralType": convertType(typ, stats),
+		}
+	}
+	// a construction: named fields, or every field in order
+	stats.Constructs["xnkCallExpr(construct)"]++
+	var fieldTypes map[string]ast.Expr
+	if st, ok := underlying(typ).(*ast.StructType); ok && st.Fields != nil {
+		fieldTypes = map[string]ast.Expr{}
+		for _, f := range st.Fields.List {
+			for _, nm := range f.Names {
+				fieldTypes[nm.Name] = f.Type
+			}
+		}
+	}
+	args := []interface{}{}
+	for _, elt := range n.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			name := exprName(kv.Key)
+			args = append(args, map[string]interface{}{
+				"kind":     "xnkArgument",
+				"argName":  name,
+				"argValue": convertExprWithType(kv.Value, fieldTypes[name], stats),
+			})
+		} else {
+			args = append(args, map[string]interface{}{
+				"kind":     "xnkArgument",
+				"argName":  nil,
+				"argValue": convertToXLang(elt, stats),
+			})
+		}
+	}
+	var callee interface{}
+	switch t := typ.(type) {
+	case *ast.Ident:
+		callee = map[string]interface{}{"kind": "xnkIdentifier", "identName": t.Name}
+	default:
+		callee = map[string]interface{}{"kind": "xnkIdentifier", "identName": fmt.Sprintf("%v", t)}
+	}
+	return map[string]interface{}{
+		"kind":          "xnkCallExpr",
+		"callee":        callee,
+		"args":          args,
+		"isConstructor": true,
 	}
 }
 
