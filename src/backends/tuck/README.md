@@ -1,0 +1,166 @@
+# The Tuck backend
+
+`--target-lang:tuck` writes [Tuck](https://github.com/kobi2187/tuck) source
+instead of Nim. Tuck is a systems language that itself compiles to Nim, Odin
+and D. The output is meant to be read and finished by a person: everything the
+backend cannot translate is reported at the top of the file and, where a value
+is needed, stood in for by a typed `pending` fn, so the file still checks,
+builds and runs.
+
+The backend emits the subset of Tuck that XLang can express: objects,
+interfaces, enums, fns, members, `match`, loops. It does not emit Tuck's own
+features (actors, tasks, `select`, decision tables, registries). It does meet
+the rules Tuck enforces on ordinary code: payload calls, hoisting, `[io]`
+effects, `discard`, immutable parameters, initialised variables.
+
+```sh
+transpiler prog.xljs --target-lang:tuck            # transpiler_output/prog.tuck
+transpiler prog.xljs --target-lang:tuck --stdout   # print it
+transpiler prog.xljs --target-lang:tuck --xlang    # also write the lowered tree
+tuck ch prog.tuck && tuck b prog.tuck && ./prog
+```
+
+`--target-lang` needs the `:` (or `=`) form: `-t tuck` with a space does not
+parse.
+
+## Pipeline
+
+```
+.xljs ─ load ─ analyzeProgram ─ tuckDefaultPassIDs (fixed point) ─ tuck_model ─ tuck_emit ─ .tuck
+```
+
+| Module | Role |
+|---|---|
+| `src/transforms/tuck_passes.nim` | The pass list, the Tuck counterpart of `nim_passes.nim`. |
+| `src/transforms/passes/to_tuck/` | Lowerings whose shared versions assume Nim: C-style `for`, do-while, `External_Interface`, `External_Property`. |
+| `tuck_names.nim` | Tuck's reserved words (its own, its attributes, and its three host languages'), the std fn names that share the call namespace, and the name shaping (`MAX_SIZE` → `maxSize`, `type` → `xType`). |
+| `tuck_model.nim` | One pass over the lowered tree: every type, member, fn and const, with Tuck types and Tuck names. It flattens inheritance, resolves which interfaces each class really satisfies, and reserves every name, so the emitter never invents one that collides. |
+| `tuck_emit.nim` | Statements and expressions, each expression carried as an `Ex` (code, type, syntactic form), so that the place it lands in can hoist or parenthesise it. |
+| `tuck_backend.nim` | `generateTuck` and the output path. |
+
+The Nim-only steps of the Nim pipeline (enum normalisation, sanitisation,
+generic fix-up, primitive mapping) do not run.
+
+### Passes
+
+| Pass | Does |
+|---|---|
+| `tpNormalizeOperators`, `tpNormalizeSimple` | shared |
+| `tpTuckForLoop` | `for (i = a; i < b; i++)` with a stable bound → `for i in a .. (b - 1)`; any other C `for` → `while`, its step copied before each `continue` |
+| `tpTuckDoWhile` | `do body while (c)` → `var doFirst = true; for doFirst or c: doFirst = false; body` (a `continue` still tests `c`) |
+| `tpTernaryToIf` | shared: `c ? a : b` → if node, emitted as Tuck's value `if` |
+| `tpTuckInterface` | `External_Interface` → `InterfaceDecl` |
+| `tpTuckProperty` | auto property → field; computed property → getter fn of the same name plus `setX(value)` |
+| `tpStringInterpolation` | shared: `$"..."` → concatenation |
+
+Not in the list, on purpose:
+
+- `tpSwitchFallthrough` and `tpGoTaglessSwitchToIf` turn switches into
+  if-chains but keep each arm's `break`, which in an if-chain leaves the
+  enclosing loop instead of the switch. The emitter does both itself.
+- `tpNullCoalesce` tests `!= nil`, which means nothing for Tuck values (see
+  Null below). The emitter lowers `??` itself.
+
+## What the emitter guarantees
+
+- **Payload calls.** Every call is postfix: `{x: 1, y: 2} f`, `p.move {dx: 1}`,
+  and `p.norm` for no arguments. Positional source arguments are named from
+  the callee's parameters; defaults are filled in.
+- **Hoisting.** A call that cannot sit where it appears (as another call's
+  payload or receiver, TK-PA13) is bound to a `let` first. An expression that
+  needs statements (an `if` with statements in a branch, a short-circuit whose
+  right side needs them, `i++` as a value) becomes a temp variable assigned
+  ahead of the statement. A `while` whose condition needs statements becomes
+  `loop:` + the statements + `if not (c): break`.
+- **Effects.** A fn that prints, exits, or calls a pending stub is `[io]`, and
+  so is every fn that calls one (fixpoint). An interface member is `[io]` when
+  any implementation is, and the implementations follow it.
+- **`discard`.** A call whose value is unused gets ` discard`; a void call
+  never does.
+- **Parameters** are immutable: one that the body assigns is copied into
+  `var pVar = p` first.
+- **Variables** are always initialised: a declaration without one gets its
+  type's zero value (an object's is a construction naming every field).
+  `let` vs `var` follows whether the fn assigns it.
+- **Names.** Every value name is camelCase and every type name PascalCase. A
+  name is never a Tuck keyword or a host-language keyword, and never folds
+  (TK-TY50) onto another name in its scope. A field, which shares the call
+  namespace with fns, never takes a std fn's name (`count` → `countValue`).
+- **Numbers.** All integer widths are `int` and all floats `f64`. Division is
+  `/i` or `/f` by operand type; Python, JavaScript and TypeScript `/` is true
+  division. Mixed arithmetic converts with `~f64`.
+- **Members.** Methods take an explicit `{self: T, ...}`. Base-class fields
+  and inherited methods are copied into each object, since Tuck has no
+  inheritance. An object `satisfies` an interface only when it implements
+  every member, so the conformance Tuck checks holds. A concrete value enters
+  a `Seq[Iface]` through a typed `let`.
+- **Switch.** It becomes `match` when the subject is an int, string or enum
+  and every label is a literal or variant, with one arm per value and `_:`
+  unless an enum is covered. Otherwise it becomes an if-chain on a subject
+  evaluated once. Stacked labels share a body (except in Go, where an empty
+  case does nothing). A case marked `caseFallthrough`, or for C-family sources
+  one not ending in a jump, runs the following bodies too. A `break` nested
+  inside an arm still leaves only the switch: the arm runs inside a one-pass
+  `loop:`.
+
+## Where the output differs from the source
+
+The header of each file lists the ones it hit.
+
+| Source | Tuck output |
+|---|---|
+| object references, aliasing | Tuck objects are values. A callee that mutates an object it was passed changes its own copy; the caller does not see it (`tests/tuck/cases/zoo.xlang` shows this). |
+| `null`, `x == null`, `a ?? b` | Values are never absent. `null` is read as the expected type's zero value, so for an int, string, float or bool, `x == null` tests for that zero value and `a ?? b` is `if a == zero: b else: a`. For an object, a comparison folds to `false`/`true` and `a ?? b` is `a`. `a?.b` is `a.b`. |
+| exceptions | `throw` → `printError` + `{code: 1} exit`. `try` runs its body inline; `catch` blocks are dropped; `finally` runs after. |
+| constructor chaining (`base(...)`, `this(...)`) | not translated (reported) |
+| static and module-level mutable variables | not translated: Tuck has no global mutable state. Literal constants become `const`. |
+| labelled `break` / `continue` | treated as plain |
+| tuple assignment, multiple return values | not translated |
+| `break` and `continue` in one switch arm | the `break` leaves the enclosing loop (reported) |
+| integer widths, unsigned types | all `int` |
+| float printing | `12.0`, where Go prints `12` |
+| library calls | console printing, `Math`, `strconv`, string and list basics are mapped to Tuck's std. Any other external call becomes a typed `pending` fn. |
+| lambdas, generics, async, LINQ, comprehensions, events, ... | not lowered: each value becomes a `pending` stub (`untranslatedX`) and the construct is reported |
+
+A `pending` fn checks and builds. `tuck ch` lists every one. When a stub is
+reached, the Nim build prints `TUCK PENDING: name invoked (not implemented)`
+to stderr and returns the Nim default of its type.
+
+## Tests
+
+`tests/tuck/run.sh` runs each case in `tests/tuck/cases/` through the pipeline
+end to end:
+
+1. transpile, compared with `expected/NAME.tuck`
+2. `tuck ch`
+3. `tuck b`
+4. run, comparing stdout and the exit code with `expected/NAME.out`
+
+The cases come in three forms: XLang text (`.xlang`), Go (`.go`), and raw
+`.xljs` for the source-specific kinds that no parser building here produces.
+`make_lowering_xljs.py` writes the raw one. `--bless` rewrites the expected
+files, and their diff is the review of an emitter change.
+
+The script needs `nim` on PATH. For stages 2-4 it uses the Tuck compiler from
+`$TUCK`, else `tuck` on PATH, else `../tuck/tuck`; without one those stages
+SKIP. Go cases need `go`.
+
+## Parser defects seen while testing
+
+These limit what reaches the backend from real sources; none is the backend's.
+
+- Go: a tuple assignment keeps only its first target, and `x, err := f()` its
+  first name. `for k, v := range` loses `v`. A composite literal arrives as an
+  untyped array of assignments. Named results are lost. (`+=` and friends, and
+  `fallthrough`, were fixed alongside this backend.)
+- Python: function bodies arrive empty.
+- TypeScript: `typescript_json_to_xlang.nim` does not compile
+  (`convertTypeParameter` is undeclared).
+- XLang text format: there is no `+=`, and a prefix operator applies only to
+  an atom. (Annotation lists dropping every class member after the first was
+  fixed alongside this backend.)
+- Not a parser defect, but found the same way: `tpNormalizeOperators` and
+  `tpNormalizeSimple` are registered with no node kinds, and the fixed-point
+  driver applies a pass only to the kinds it registers. So neither ever runs,
+  for either backend. This is why the emitter handles the `??` operator
+  itself.

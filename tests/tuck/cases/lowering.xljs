@@ -1,0 +1,2089 @@
+{
+ "kind": "xnkFile",
+ "fileName": "lowering.cs",
+ "sourceLang": "csharp",
+ "moduleDecls": [
+  {
+   "kind": "xnkExternal_Interface",
+   "extInterfaceName": "IShape",
+   "extInterfaceBaseTypes": [],
+   "extInterfaceMembers": [
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Area",
+     "params": [],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "double"
+     },
+     "body": null,
+     "isAsync": false,
+     "funcIsStatic": false,
+     "funcVisibility": "public"
+    }
+   ]
+  },
+  {
+   "kind": "xnkClassDecl",
+   "typeNameDecl": "Box",
+   "baseTypes": [
+    {
+     "kind": "xnkNamedType",
+     "typeName": "IShape"
+    }
+   ],
+   "members": [
+    {
+     "kind": "xnkExternal_Property",
+     "extPropName": "Width",
+     "extPropType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "extPropVisibility": "public",
+     "extPropIsStatic": false,
+     "extPropHasGetter": true,
+     "extPropHasSetter": true,
+     "extPropGetterBody": null,
+     "extPropSetterBody": null,
+     "extPropInitializer": null
+    },
+    {
+     "kind": "xnkExternal_Property",
+     "extPropName": "Height",
+     "extPropType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "extPropVisibility": "public",
+     "extPropIsStatic": false,
+     "extPropHasGetter": true,
+     "extPropHasSetter": true,
+     "extPropGetterBody": null,
+     "extPropSetterBody": null,
+     "extPropInitializer": null
+    },
+    {
+     "kind": "xnkExternal_Property",
+     "extPropName": "Cells",
+     "extPropType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "extPropVisibility": "public",
+     "extPropIsStatic": false,
+     "extPropHasGetter": true,
+     "extPropHasSetter": false,
+     "extPropGetterBody": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "mul",
+         "binaryLeft": {
+          "kind": "xnkMemberAccessExpr",
+          "memberExpr": {
+           "kind": "xnkThisExpr"
+          },
+          "memberName": "Width"
+         },
+         "binaryRight": {
+          "kind": "xnkMemberAccessExpr",
+          "memberExpr": {
+           "kind": "xnkThisExpr"
+          },
+          "memberName": "Height"
+         }
+        }
+       }
+      ]
+     },
+     "extPropSetterBody": null,
+     "extPropInitializer": null
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Area",
+     "params": [],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "double"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkIdentifier",
+         "identName": "Cells"
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": false,
+     "funcVisibility": "public"
+    }
+   ]
+  },
+  {
+   "kind": "xnkClassDecl",
+   "typeNameDecl": "Temp",
+   "baseTypes": [],
+   "members": [
+    {
+     "kind": "xnkExternal_Property",
+     "extPropName": "Celsius",
+     "extPropType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "extPropVisibility": "public",
+     "extPropIsStatic": false,
+     "extPropHasGetter": true,
+     "extPropHasSetter": true,
+     "extPropGetterBody": null,
+     "extPropSetterBody": null,
+     "extPropInitializer": null
+    },
+    {
+     "kind": "xnkExternal_Property",
+     "extPropName": "Fahrenheit",
+     "extPropType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "extPropVisibility": "public",
+     "extPropIsStatic": false,
+     "extPropHasGetter": true,
+     "extPropHasSetter": true,
+     "extPropGetterBody": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "add",
+         "binaryLeft": {
+          "kind": "xnkBinaryExpr",
+          "binaryOp": "div",
+          "binaryLeft": {
+           "kind": "xnkBinaryExpr",
+           "binaryOp": "mul",
+           "binaryLeft": {
+            "kind": "xnkIdentifier",
+            "identName": "Celsius"
+           },
+           "binaryRight": {
+            "kind": "xnkIntLit",
+            "literalValue": "9"
+           }
+          },
+          "binaryRight": {
+           "kind": "xnkIntLit",
+           "literalValue": "5"
+          }
+         },
+         "binaryRight": {
+          "kind": "xnkIntLit",
+          "literalValue": "32"
+         }
+        }
+       }
+      ]
+     },
+     "extPropSetterBody": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkAsgn",
+        "asgnLeft": {
+         "kind": "xnkIdentifier",
+         "identName": "Celsius"
+        },
+        "asgnRight": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "div",
+         "binaryLeft": {
+          "kind": "xnkBinaryExpr",
+          "binaryOp": "mul",
+          "binaryLeft": {
+           "kind": "xnkBinaryExpr",
+           "binaryOp": "sub",
+           "binaryLeft": {
+            "kind": "xnkIdentifier",
+            "identName": "value"
+           },
+           "binaryRight": {
+            "kind": "xnkIntLit",
+            "literalValue": "32"
+           }
+          },
+          "binaryRight": {
+           "kind": "xnkIntLit",
+           "literalValue": "5"
+          }
+         },
+         "binaryRight": {
+          "kind": "xnkIntLit",
+          "literalValue": "9"
+         }
+        }
+       }
+      ]
+     },
+     "extPropInitializer": null
+    }
+   ]
+  },
+  {
+   "kind": "xnkClassDecl",
+   "typeNameDecl": "Program",
+   "baseTypes": [],
+   "members": [
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Sign",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "x",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "string"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkExternal_Ternary",
+         "extTernaryCondition": {
+          "kind": "xnkBinaryExpr",
+          "binaryOp": "gt",
+          "binaryLeft": {
+           "kind": "xnkIdentifier",
+           "identName": "x"
+          },
+          "binaryRight": {
+           "kind": "xnkIntLit",
+           "literalValue": "0"
+          }
+         },
+         "extTernaryThen": {
+          "kind": "xnkStringLit",
+          "literalValue": "pos"
+         },
+         "extTernaryElse": {
+          "kind": "xnkExternal_Ternary",
+          "extTernaryCondition": {
+           "kind": "xnkBinaryExpr",
+           "binaryOp": "lt",
+           "binaryLeft": {
+            "kind": "xnkIdentifier",
+            "identName": "x"
+           },
+           "binaryRight": {
+            "kind": "xnkIntLit",
+            "literalValue": "0"
+           }
+          },
+          "extTernaryThen": {
+           "kind": "xnkStringLit",
+           "literalValue": "neg"
+          },
+          "extTernaryElse": {
+           "kind": "xnkStringLit",
+           "literalValue": "zero"
+          }
+         }
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "CountOdd",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "limit",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkVarDecl",
+        "declName": "n",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "int"
+        },
+        "initializer": {
+         "kind": "xnkIntLit",
+         "literalValue": "0"
+        }
+       },
+       {
+        "kind": "xnkExternal_ForStmt",
+        "extForInit": {
+         "kind": "xnkVarDecl",
+         "declName": "i",
+         "declType": {
+          "kind": "xnkNamedType",
+          "typeName": "int"
+         },
+         "initializer": {
+          "kind": "xnkIntLit",
+          "literalValue": "0"
+         }
+        },
+        "extForCond": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "lt",
+         "binaryLeft": {
+          "kind": "xnkIdentifier",
+          "identName": "i"
+         },
+         "binaryRight": {
+          "kind": "xnkIdentifier",
+          "identName": "limit"
+         }
+        },
+        "extForIncrement": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "adda",
+         "binaryLeft": {
+          "kind": "xnkIdentifier",
+          "identName": "i"
+         },
+         "binaryRight": {
+          "kind": "xnkIntLit",
+          "literalValue": "1"
+         }
+        },
+        "extForBody": {
+         "kind": "xnkBlockStmt",
+         "blockBody": [
+          {
+           "kind": "xnkIfStmt",
+           "ifCondition": {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "eq",
+            "binaryLeft": {
+             "kind": "xnkBinaryExpr",
+             "binaryOp": "mod",
+             "binaryLeft": {
+              "kind": "xnkIdentifier",
+              "identName": "i"
+             },
+             "binaryRight": {
+              "kind": "xnkIntLit",
+              "literalValue": "2"
+             }
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "0"
+            }
+           },
+           "ifBody": {
+            "kind": "xnkBlockStmt",
+            "blockBody": [
+             {
+              "kind": "xnkContinueStmt",
+              "label": null
+             }
+            ]
+           },
+           "elifBranches": [],
+           "elseBody": null
+          },
+          {
+           "kind": "xnkUnaryExpr",
+           "unaryOp": "postinc",
+           "unaryOperand": {
+            "kind": "xnkIdentifier",
+            "identName": "n"
+           }
+          }
+         ]
+        }
+       },
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkIdentifier",
+         "identName": "n"
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "EveryThird",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "limit",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkVarDecl",
+        "declName": "s",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "int"
+        },
+        "initializer": {
+         "kind": "xnkIntLit",
+         "literalValue": "0"
+        }
+       },
+       {
+        "kind": "xnkExternal_ForStmt",
+        "extForInit": {
+         "kind": "xnkVarDecl",
+         "declName": "i",
+         "declType": {
+          "kind": "xnkNamedType",
+          "typeName": "int"
+         },
+         "initializer": {
+          "kind": "xnkIntLit",
+          "literalValue": "0"
+         }
+        },
+        "extForCond": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "lt",
+         "binaryLeft": {
+          "kind": "xnkIdentifier",
+          "identName": "i"
+         },
+         "binaryRight": {
+          "kind": "xnkIdentifier",
+          "identName": "limit"
+         }
+        },
+        "extForIncrement": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "adda",
+         "binaryLeft": {
+          "kind": "xnkIdentifier",
+          "identName": "i"
+         },
+         "binaryRight": {
+          "kind": "xnkIntLit",
+          "literalValue": "3"
+         }
+        },
+        "extForBody": {
+         "kind": "xnkBlockStmt",
+         "blockBody": [
+          {
+           "kind": "xnkIfStmt",
+           "ifCondition": {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "eq",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "i"
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "6"
+            }
+           },
+           "ifBody": {
+            "kind": "xnkBlockStmt",
+            "blockBody": [
+             {
+              "kind": "xnkContinueStmt",
+              "label": null
+             }
+            ]
+           },
+           "elifBranches": [],
+           "elseBody": null
+          },
+          {
+           "kind": "xnkBinaryExpr",
+           "binaryOp": "adda",
+           "binaryLeft": {
+            "kind": "xnkIdentifier",
+            "identName": "s"
+           },
+           "binaryRight": {
+            "kind": "xnkIdentifier",
+            "identName": "i"
+           }
+          }
+         ]
+        }
+       },
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkIdentifier",
+         "identName": "s"
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Digits",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "x",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkVarDecl",
+        "declName": "count",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "int"
+        },
+        "initializer": {
+         "kind": "xnkIntLit",
+         "literalValue": "0"
+        }
+       },
+       {
+        "kind": "xnkExternal_DoWhile",
+        "extDoWhileCondition": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "gt",
+         "binaryLeft": {
+          "kind": "xnkIdentifier",
+          "identName": "x"
+         },
+         "binaryRight": {
+          "kind": "xnkIntLit",
+          "literalValue": "0"
+         }
+        },
+        "extDoWhileBody": {
+         "kind": "xnkBlockStmt",
+         "blockBody": [
+          {
+           "kind": "xnkUnaryExpr",
+           "unaryOp": "postinc",
+           "unaryOperand": {
+            "kind": "xnkIdentifier",
+            "identName": "count"
+           }
+          },
+          {
+           "kind": "xnkAsgn",
+           "asgnLeft": {
+            "kind": "xnkIdentifier",
+            "identName": "x"
+           },
+           "asgnRight": {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "div",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "x"
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "10"
+            }
+           }
+          },
+          {
+           "kind": "xnkIfStmt",
+           "ifCondition": {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "eq",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "x"
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "5"
+            }
+           },
+           "ifBody": {
+            "kind": "xnkBlockStmt",
+            "blockBody": [
+             {
+              "kind": "xnkContinueStmt",
+              "label": null
+             }
+            ]
+           },
+           "elifBranches": [],
+           "elseBody": null
+          }
+         ]
+        }
+       },
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkIdentifier",
+         "identName": "count"
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Day",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "d",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "string"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkVarDecl",
+        "declName": "s",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "string"
+        },
+        "initializer": {
+         "kind": "xnkStringLit",
+         "literalValue": ""
+        }
+       },
+       {
+        "kind": "xnkSwitchStmt",
+        "switchExpr": {
+         "kind": "xnkIdentifier",
+         "identName": "d"
+        },
+        "switchCases": [
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkIntLit",
+            "literalValue": "0"
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": []
+          },
+          "caseFallthrough": false
+         },
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkIntLit",
+            "literalValue": "6"
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkAsgn",
+             "asgnLeft": {
+              "kind": "xnkIdentifier",
+              "identName": "s"
+             },
+             "asgnRight": {
+              "kind": "xnkStringLit",
+              "literalValue": "weekend"
+             }
+            },
+            {
+             "kind": "xnkBreakStmt",
+             "label": null
+            }
+           ]
+          },
+          "caseFallthrough": false
+         },
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkIntLit",
+            "literalValue": "1"
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkAsgn",
+             "asgnLeft": {
+              "kind": "xnkIdentifier",
+              "identName": "s"
+             },
+             "asgnRight": {
+              "kind": "xnkStringLit",
+              "literalValue": "mon"
+             }
+            }
+           ]
+          },
+          "caseFallthrough": true
+         },
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkIntLit",
+            "literalValue": "2"
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkAsgn",
+             "asgnLeft": {
+              "kind": "xnkIdentifier",
+              "identName": "s"
+             },
+             "asgnRight": {
+              "kind": "xnkBinaryExpr",
+              "binaryOp": "add",
+              "binaryLeft": {
+               "kind": "xnkIdentifier",
+               "identName": "s"
+              },
+              "binaryRight": {
+               "kind": "xnkStringLit",
+               "literalValue": "-early"
+              }
+             }
+            },
+            {
+             "kind": "xnkBreakStmt",
+             "label": null
+            }
+           ]
+          },
+          "caseFallthrough": false
+         },
+         {
+          "kind": "xnkDefaultClause",
+          "defaultBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkAsgn",
+             "asgnLeft": {
+              "kind": "xnkIdentifier",
+              "identName": "s"
+             },
+             "asgnRight": {
+              "kind": "xnkStringLit",
+              "literalValue": "mid"
+             }
+            },
+            {
+             "kind": "xnkBreakStmt",
+             "label": null
+            }
+           ]
+          }
+         }
+        ]
+       },
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkIdentifier",
+         "identName": "s"
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Scan",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "n",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkVarDecl",
+        "declName": "acc",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "int"
+        },
+        "initializer": {
+         "kind": "xnkIntLit",
+         "literalValue": "0"
+        }
+       },
+       {
+        "kind": "xnkVarDecl",
+        "declName": "i",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "int"
+        },
+        "initializer": {
+         "kind": "xnkIntLit",
+         "literalValue": "0"
+        }
+       },
+       {
+        "kind": "xnkWhileStmt",
+        "whileCondition": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "lt",
+         "binaryLeft": {
+          "kind": "xnkIdentifier",
+          "identName": "i"
+         },
+         "binaryRight": {
+          "kind": "xnkIdentifier",
+          "identName": "n"
+         }
+        },
+        "whileBody": {
+         "kind": "xnkBlockStmt",
+         "blockBody": [
+          {
+           "kind": "xnkSwitchStmt",
+           "switchExpr": {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "mod",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "i"
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "3"
+            }
+           },
+           "switchCases": [
+            {
+             "kind": "xnkCaseClause",
+             "caseValues": [
+              {
+               "kind": "xnkIntLit",
+               "literalValue": "0"
+              }
+             ],
+             "caseBody": {
+              "kind": "xnkBlockStmt",
+              "blockBody": [
+               {
+                "kind": "xnkIfStmt",
+                "ifCondition": {
+                 "kind": "xnkBinaryExpr",
+                 "binaryOp": "gt",
+                 "binaryLeft": {
+                  "kind": "xnkIdentifier",
+                  "identName": "i"
+                 },
+                 "binaryRight": {
+                  "kind": "xnkIntLit",
+                  "literalValue": "4"
+                 }
+                },
+                "ifBody": {
+                 "kind": "xnkBlockStmt",
+                 "blockBody": [
+                  {
+                   "kind": "xnkBreakStmt",
+                   "label": null
+                  }
+                 ]
+                },
+                "elifBranches": [],
+                "elseBody": null
+               },
+               {
+                "kind": "xnkBinaryExpr",
+                "binaryOp": "adda",
+                "binaryLeft": {
+                 "kind": "xnkIdentifier",
+                 "identName": "acc"
+                },
+                "binaryRight": {
+                 "kind": "xnkIntLit",
+                 "literalValue": "100"
+                }
+               },
+               {
+                "kind": "xnkBreakStmt",
+                "label": null
+               }
+              ]
+             },
+             "caseFallthrough": false
+            },
+            {
+             "kind": "xnkCaseClause",
+             "caseValues": [
+              {
+               "kind": "xnkIntLit",
+               "literalValue": "1"
+              }
+             ],
+             "caseBody": {
+              "kind": "xnkBlockStmt",
+              "blockBody": [
+               {
+                "kind": "xnkBinaryExpr",
+                "binaryOp": "adda",
+                "binaryLeft": {
+                 "kind": "xnkIdentifier",
+                 "identName": "acc"
+                },
+                "binaryRight": {
+                 "kind": "xnkIntLit",
+                 "literalValue": "1"
+                }
+               },
+               {
+                "kind": "xnkBreakStmt",
+                "label": null
+               }
+              ]
+             },
+             "caseFallthrough": false
+            },
+            {
+             "kind": "xnkDefaultClause",
+             "defaultBody": {
+              "kind": "xnkBlockStmt",
+              "blockBody": [
+               {
+                "kind": "xnkBinaryExpr",
+                "binaryOp": "adda",
+                "binaryLeft": {
+                 "kind": "xnkIdentifier",
+                 "identName": "acc"
+                },
+                "binaryRight": {
+                 "kind": "xnkIntLit",
+                 "literalValue": "10"
+                }
+               },
+               {
+                "kind": "xnkBreakStmt",
+                "label": null
+               }
+              ]
+             }
+            }
+           ]
+          },
+          {
+           "kind": "xnkUnaryExpr",
+           "unaryOp": "postinc",
+           "unaryOperand": {
+            "kind": "xnkIdentifier",
+            "identName": "i"
+           }
+          }
+         ]
+        }
+       },
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkIdentifier",
+         "identName": "acc"
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Pick",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "x",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      },
+      {
+       "kind": "xnkParameter",
+       "paramName": "limit",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkSwitchStmt",
+        "switchExpr": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "mul",
+         "binaryLeft": {
+          "kind": "xnkIdentifier",
+          "identName": "x"
+         },
+         "binaryRight": {
+          "kind": "xnkIntLit",
+          "literalValue": "2"
+         }
+        },
+        "switchCases": [
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkIdentifier",
+            "identName": "limit"
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkReturnStmt",
+             "returnExpr": {
+              "kind": "xnkIntLit",
+              "literalValue": "1"
+             }
+            }
+           ]
+          },
+          "caseFallthrough": false
+         },
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkIntLit",
+            "literalValue": "0"
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkReturnStmt",
+             "returnExpr": {
+              "kind": "xnkIntLit",
+              "literalValue": "2"
+             }
+            }
+           ]
+          },
+          "caseFallthrough": false
+         },
+         {
+          "kind": "xnkDefaultClause",
+          "defaultBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkReturnStmt",
+             "returnExpr": {
+              "kind": "xnkIntLit",
+              "literalValue": "3"
+             }
+            }
+           ]
+          }
+         }
+        ]
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Kind",
+     "params": [
+      {
+       "kind": "xnkParameter",
+       "paramName": "x",
+       "paramType": {
+        "kind": "xnkNamedType",
+        "typeName": "int"
+       },
+       "defaultValue": null
+      }
+     ],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "string"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkExternal_GoTaglessSwitch",
+        "extGoTaglessSwitchCases": [
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "lt",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "x"
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "0"
+            }
+           },
+           {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "gt",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "x"
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "100"
+            }
+           },
+           {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "eq",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "x"
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "50"
+            }
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkReturnStmt",
+             "returnExpr": {
+              "kind": "xnkStringLit",
+              "literalValue": "odd"
+             }
+            }
+           ]
+          },
+          "caseFallthrough": false
+         },
+         {
+          "kind": "xnkCaseClause",
+          "caseValues": [
+           {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "eq",
+            "binaryLeft": {
+             "kind": "xnkBinaryExpr",
+             "binaryOp": "mod",
+             "binaryLeft": {
+              "kind": "xnkIdentifier",
+              "identName": "x"
+             },
+             "binaryRight": {
+              "kind": "xnkIntLit",
+              "literalValue": "2"
+             }
+            },
+            "binaryRight": {
+             "kind": "xnkIntLit",
+             "literalValue": "0"
+            }
+           }
+          ],
+          "caseBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkReturnStmt",
+             "returnExpr": {
+              "kind": "xnkStringLit",
+              "literalValue": "even"
+             }
+            }
+           ]
+          },
+          "caseFallthrough": false
+         },
+         {
+          "kind": "xnkDefaultClause",
+          "defaultBody": {
+           "kind": "xnkBlockStmt",
+           "blockBody": [
+            {
+             "kind": "xnkReturnStmt",
+             "returnExpr": {
+              "kind": "xnkStringLit",
+              "literalValue": "other"
+             }
+            }
+           ]
+          }
+         }
+        ]
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    },
+    {
+     "kind": "xnkFuncDecl",
+     "funcName": "Main",
+     "params": [],
+     "returnType": {
+      "kind": "xnkNamedType",
+      "typeName": "int"
+     },
+     "body": {
+      "kind": "xnkBlockStmt",
+      "blockBody": [
+       {
+        "kind": "xnkVarDecl",
+        "declName": "b",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "Box"
+        },
+        "initializer": {
+         "kind": "xnkCallExpr",
+         "callee": {
+          "kind": "xnkIdentifier",
+          "identName": "Box"
+         },
+         "args": [],
+         "isConstructor": true
+        }
+       },
+       {
+        "kind": "xnkAsgn",
+        "asgnLeft": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "b"
+         },
+         "memberName": "Width"
+        },
+        "asgnRight": {
+         "kind": "xnkIntLit",
+         "literalValue": "3"
+        }
+       },
+       {
+        "kind": "xnkAsgn",
+        "asgnLeft": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "b"
+         },
+         "memberName": "Height"
+        },
+        "asgnRight": {
+         "kind": "xnkIntLit",
+         "literalValue": "4"
+        }
+       },
+       {
+        "kind": "xnkCallExpr",
+        "callee": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "Console"
+         },
+         "memberName": "WriteLine"
+        },
+        "args": [
+         {
+          "kind": "xnkExternal_StringInterp",
+          "extInterpParts": [
+           {
+            "kind": "xnkStringLit",
+            "literalValue": "box "
+           },
+           {
+            "kind": "xnkMemberAccessExpr",
+            "memberExpr": {
+             "kind": "xnkIdentifier",
+             "identName": "b"
+            },
+            "memberName": "Width"
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": "x"
+           },
+           {
+            "kind": "xnkMemberAccessExpr",
+            "memberExpr": {
+             "kind": "xnkIdentifier",
+             "identName": "b"
+            },
+            "memberName": "Height"
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " = "
+           },
+           {
+            "kind": "xnkMemberAccessExpr",
+            "memberExpr": {
+             "kind": "xnkIdentifier",
+             "identName": "b"
+            },
+            "memberName": "Cells"
+           }
+          ],
+          "extInterpIsExpr": [
+           false,
+           true,
+           false,
+           true,
+           false,
+           true
+          ]
+         }
+        ],
+        "isConstructor": false
+       },
+       {
+        "kind": "xnkCallExpr",
+        "callee": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "Console"
+         },
+         "memberName": "WriteLine"
+        },
+        "args": [
+         {
+          "kind": "xnkBinaryExpr",
+          "binaryOp": "add",
+          "binaryLeft": {
+           "kind": "xnkBinaryExpr",
+           "binaryOp": "add",
+           "binaryLeft": {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Sign"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "3"
+             }
+            ],
+            "isConstructor": false
+           },
+           "binaryRight": {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Sign"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "-2"
+             }
+            ],
+            "isConstructor": false
+           }
+          },
+          "binaryRight": {
+           "kind": "xnkCallExpr",
+           "callee": {
+            "kind": "xnkIdentifier",
+            "identName": "Sign"
+           },
+           "args": [
+            {
+             "kind": "xnkIntLit",
+             "literalValue": "0"
+            }
+           ],
+           "isConstructor": false
+          }
+         }
+        ],
+        "isConstructor": false
+       },
+       {
+        "kind": "xnkCallExpr",
+        "callee": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "Console"
+         },
+         "memberName": "WriteLine"
+        },
+        "args": [
+         {
+          "kind": "xnkExternal_StringInterp",
+          "extInterpParts": [
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "CountOdd"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "10"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "EveryThird"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "20"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Digits"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "12345"
+             }
+            ],
+            "isConstructor": false
+           }
+          ],
+          "extInterpIsExpr": [
+           true,
+           false,
+           true,
+           false,
+           true
+          ]
+         }
+        ],
+        "isConstructor": false
+       },
+       {
+        "kind": "xnkCallExpr",
+        "callee": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "Console"
+         },
+         "memberName": "WriteLine"
+        },
+        "args": [
+         {
+          "kind": "xnkExternal_StringInterp",
+          "extInterpParts": [
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Day"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "0"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Day"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "1"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Day"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "2"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Day"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "4"
+             }
+            ],
+            "isConstructor": false
+           }
+          ],
+          "extInterpIsExpr": [
+           true,
+           false,
+           true,
+           false,
+           true,
+           false,
+           true
+          ]
+         }
+        ],
+        "isConstructor": false
+       },
+       {
+        "kind": "xnkVarDecl",
+        "declName": "t",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "Temp"
+        },
+        "initializer": {
+         "kind": "xnkCallExpr",
+         "callee": {
+          "kind": "xnkIdentifier",
+          "identName": "Temp"
+         },
+         "args": [],
+         "isConstructor": true
+        }
+       },
+       {
+        "kind": "xnkAsgn",
+        "asgnLeft": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "t"
+         },
+         "memberName": "Fahrenheit"
+        },
+        "asgnRight": {
+         "kind": "xnkIntLit",
+         "literalValue": "212"
+        }
+       },
+       {
+        "kind": "xnkVarDecl",
+        "declName": "nick",
+        "declType": {
+         "kind": "xnkNamedType",
+         "typeName": "string"
+        },
+        "initializer": {
+         "kind": "xnkNilLit"
+        }
+       },
+       {
+        "kind": "xnkCallExpr",
+        "callee": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "Console"
+         },
+         "memberName": "WriteLine"
+        },
+        "args": [
+         {
+          "kind": "xnkExternal_StringInterp",
+          "extInterpParts": [
+           {
+            "kind": "xnkMemberAccessExpr",
+            "memberExpr": {
+             "kind": "xnkIdentifier",
+             "identName": "t"
+            },
+            "memberName": "Celsius"
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": "C="
+           },
+           {
+            "kind": "xnkMemberAccessExpr",
+            "memberExpr": {
+             "kind": "xnkIdentifier",
+             "identName": "t"
+            },
+            "memberName": "Fahrenheit"
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": "F "
+           },
+           {
+            "kind": "xnkBinaryExpr",
+            "binaryOp": "nullcoalesce",
+            "binaryLeft": {
+             "kind": "xnkIdentifier",
+             "identName": "nick"
+            },
+            "binaryRight": {
+             "kind": "xnkStringLit",
+             "literalValue": "anon"
+            }
+           }
+          ],
+          "extInterpIsExpr": [
+           true,
+           false,
+           true,
+           false,
+           true
+          ]
+         }
+        ],
+        "isConstructor": false
+       },
+       {
+        "kind": "xnkCallExpr",
+        "callee": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "Console"
+         },
+         "memberName": "WriteLine"
+        },
+        "args": [
+         {
+          "kind": "xnkExternal_StringInterp",
+          "extInterpParts": [
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Scan"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "9"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Pick"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "5"
+             },
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "10"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Pick"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "0"
+             },
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "10"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Pick"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "3"
+             },
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "10"
+             }
+            ],
+            "isConstructor": false
+           }
+          ],
+          "extInterpIsExpr": [
+           true,
+           false,
+           true,
+           true,
+           true
+          ]
+         }
+        ],
+        "isConstructor": false
+       },
+       {
+        "kind": "xnkCallExpr",
+        "callee": {
+         "kind": "xnkMemberAccessExpr",
+         "memberExpr": {
+          "kind": "xnkIdentifier",
+          "identName": "Console"
+         },
+         "memberName": "WriteLine"
+        },
+        "args": [
+         {
+          "kind": "xnkExternal_StringInterp",
+          "extInterpParts": [
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Kind"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "-1"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Kind"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "101"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Kind"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "50"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Kind"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "4"
+             }
+            ],
+            "isConstructor": false
+           },
+           {
+            "kind": "xnkStringLit",
+            "literalValue": " "
+           },
+           {
+            "kind": "xnkCallExpr",
+            "callee": {
+             "kind": "xnkIdentifier",
+             "identName": "Kind"
+            },
+            "args": [
+             {
+              "kind": "xnkIntLit",
+              "literalValue": "7"
+             }
+            ],
+            "isConstructor": false
+           }
+          ],
+          "extInterpIsExpr": [
+           true,
+           false,
+           true,
+           false,
+           true,
+           false,
+           true,
+           false,
+           true
+          ]
+         }
+        ],
+        "isConstructor": false
+       },
+       {
+        "kind": "xnkReturnStmt",
+        "returnExpr": {
+         "kind": "xnkBinaryExpr",
+         "binaryOp": "add",
+         "binaryLeft": {
+          "kind": "xnkBinaryExpr",
+          "binaryOp": "add",
+          "binaryLeft": {
+           "kind": "xnkCallExpr",
+           "callee": {
+            "kind": "xnkIdentifier",
+            "identName": "CountOdd"
+           },
+           "args": [
+            {
+             "kind": "xnkIntLit",
+             "literalValue": "10"
+            }
+           ],
+           "isConstructor": false
+          },
+          "binaryRight": {
+           "kind": "xnkCallExpr",
+           "callee": {
+            "kind": "xnkIdentifier",
+            "identName": "EveryThird"
+           },
+           "args": [
+            {
+             "kind": "xnkIntLit",
+             "literalValue": "20"
+            }
+           ],
+           "isConstructor": false
+          }
+         },
+         "binaryRight": {
+          "kind": "xnkCallExpr",
+          "callee": {
+           "kind": "xnkIdentifier",
+           "identName": "Digits"
+          },
+          "args": [
+           {
+            "kind": "xnkIntLit",
+            "literalValue": "12345"
+           }
+          ],
+          "isConstructor": false
+         }
+        }
+       }
+      ]
+     },
+     "isAsync": false,
+     "funcIsStatic": true,
+     "funcVisibility": "public"
+    }
+   ]
+  }
+ ]
+}
