@@ -126,7 +126,10 @@ The header of each file lists the ones it hit.
 | Go `fmt`, `strings`, `strconv` | `Sprintf`/`Errorf`/`Printf` with a literal format become concatenation (widths and precisions dropped, reported; floats print as Tuck prints them); `strings.Contains`, `Index`, `LastIndex`, `HasPrefix`, `HasSuffix`, `Repeat`, `ToLower`/`ToUpper` (ASCII), `TrimSpace`, `Fields`, `Split`, `ReplaceAll`, `Join`, and `strconv.Atoi`/`Itoa` call helpers with Go's semantics (byte offsets, -1, Atoi's error text). A `strings.Builder` is a `str`: `sb.WriteString(x)` is `sb = sb + x`. |
 | Go pointer, slice and map parameters | a fn that writes through one (`p.X = 1`, `*p = v`, `xs[i] = v`, `m[k] = v`, a mutating method, or passing it on to a fn that does) returns it after its own results, and every call whose argument is a variable or field assigns it back: `scale(&p, 2)` → `let ret = {p: p, k: 2} scale` / `p = ret`. Rebinding the parameter itself (`xs = append(xs, v)`) stays local, as in Go. A value receiver (`func (p Point)`) that the method writes is a local copy. |
 | Go maps | the generic record `Map[K, V]` (two parallel Seqs) and helpers: `m[k]` reads the zero value when absent, `v, ok := m[k]`, `m[k] = v`, `m[k] += v`, `delete`, `len`, `range` (in insertion order, one of the orders Go allows) and literals. Lookups are linear. A Map is a value, so a callee that writes to a map it was passed changes its own copy (as with objects). `sort.Strings`/`Ints` sort in place by assigning a sorted copy. |
-| Go slices, `make`, `string(r)`, `range s` | `xs[lo:hi]` and `s[lo:hi]` are copies (`seqSlice`, `strSlice`): a Tuck Seq is a value, so a write through a slice does not reach the array it came from. `make([]T, n)` is `n` zero values. `string(r)` is the UTF-8 text of `r`. `range` over a string yields byte offsets and code points, as in Go. |
+| Go slices, `make`, `string(r)`, `range s` | `xs[lo:hi]` and `s[lo:hi]` are copies (`seqSlice`, `strSlice`): a Tuck Seq is a value, so a write through a slice does not reach the array it came from. `make([]T, n)` is `n` zero values. `string(r)` is the UTF-8 text of `r`. `range` over a string yields byte offsets and code points, as in Go. `s[i]` is the byte at offset `i` (an `int`). |
+| Go `[]byte`, `[]rune`, `copy`, `append` | both are `Seq[int]`; the element type remembers which, so `string(bs)` decodes bytes and `string(rs)` encodes code points, and `[]byte(s)` / `[]rune(s)` go the other way. `copy(dst, src)` assigns `dst` its updated copy (a string source is its bytes) and is the count copied. `append(xs, a, b)` pushes each; `append(xs, ys...)` and `append(bs, s...)` concatenate. |
+| Go variadic parameters | `...T` is a `Seq[T]`: a call's trailing arguments become one list (`[]` for none), and `f(xs...)` passes `xs`. |
+| Go `nil` slices and maps | `xs == nil` is `xs.len == 0` (reported): an empty slice and a nil one are the same here. |
 | function types and values | a `fnsig` per shape (`func(int) int` → `fnsig FnIntToInt = {v0: int} -> int`, `[io]` when a fn stored in one does I/O); a fn named as a value is `:name`, a call through one `{v0: x} f`. A lambda that captures nothing is lifted to a fn of its own (`mainFn`); one that captures a local is a `pending` stub, since Tuck has no closures. |
 | generics, async, LINQ, comprehensions, events, ... | not lowered: each value becomes a `pending` stub (`untranslatedX`) and the construct is reported |
 
@@ -153,6 +156,25 @@ The script needs `nim` on PATH. For stages 2-4 it uses the Tuck compiler from
 `$TUCK`, else `tuck` on PATH, else `../tuck/tuck`; without one those stages
 SKIP. Go cases need `go`.
 
+## Tuck compiler defects worked around
+
+Found while testing; each is avoided in what the emitter writes, and each
+reproduces with a few lines of hand-written Tuck.
+
+- A call inside an operator in a `push` payload (`xs.push {value: {s: a} f + b}`)
+  makes the Nim lowering fail `assertTreeIds` ("id ... is held by two
+  nodes"). The emitter binds a pushed value to a `let` unless it is a name or
+  a field read.
+- The same failure follows a list literal anywhere in a method call's payload
+  (`st.peek {vs: [5]}`), for any method; a free fn's payload is fine. The
+  emitter binds a method argument to a `let` unless it is a name or a field
+  read.
+- A generic record literal with an annotation but no constructor
+  (`let m: Map[str, int] = {keys: [], values: []}`) checks but fails the Nim
+  build; the emitter always writes the constructor (`... Map`).
+- The `.push {key}` field shorthand fails when the element type is a type
+  parameter; the emitter always writes `{value: v}`.
+
 ## Parser defects seen while testing
 
 These limit what reaches the backend from real sources; none is the backend's.
@@ -160,8 +182,10 @@ These limit what reaches the backend from real sources; none is the backend's.
 - Go: fixed alongside this backend: tuple assignment and `x, err := f()`
   kept only their first name, `for k, v := range` lost `v`, composite literals
   arrived as untyped arrays of assignments, named results, grouped
-  declarations and `iota` were lost, literals arrived undecoded, and `+=` and
-  `fallthrough` were dropped.
+  declarations and `iota` were lost, literals arrived undecoded, `+=` and
+  `fallthrough` were dropped, the init statement of `if init; c` and
+  `switch init; x` was dropped, `nil`/`true`/`false` arrived as identifiers,
+  and the `...` of a call `f(xs...)` was lost (it is now a `spread` unary).
 - Python: function bodies arrive empty.
 - TypeScript: `typescript_json_to_xlang.nim` does not compile
   (`convertTypeParameter` is undeclared).

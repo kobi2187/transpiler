@@ -82,7 +82,50 @@ fn strRunes({s: str}) -> Seq[{offset: int, code: int}]:
     out = out.push {value: {offset: i, code: code}}
     i += size
   return out"""),
+  "strBytes": lib("""
+fn strBytes({s: str}) -> Seq[int]:
+  var out: Seq[int] = []
+  for i in 0 .. (s.len - 1):
+    let b = {t: s, index: i} byteAt ^int
+    out = out.push {value: b}
+  return out"""),
+  "strFromBytes": lib("""
+fn strFromBytes({codes: Seq[int]}) -> str:
+  var bytes: Seq[u8] = []
+  for c in codes:
+    bytes = bytes.push {value: (c % 256) ~u8}
+  return {bytes: bytes} fromBytes"""),
+  "strRuneCodes": lib("""
+fn strRuneCodes({s: str}) -> Seq[int]:
+  var out: Seq[int] = []
+  let runes = {s: s} strRunes
+  for r in runes:
+    out = out.push {value: r.code}
+  return out""", ["strRunes"]),
+  "strFromRunes": lib("""
+fn strFromRunes({codes: Seq[int]}) -> str:
+  var parts: Seq[str] = []
+  for c in codes:
+    let piece = {code: c} strFromRune
+    parts = parts.push {value: piece}
+  return {parts: parts, sep: ""} joinStr""", ["strFromRune"]),
   # --- Go strings ---------------------------------------------------------------
+  "strIndexByte": lib("""
+fn strIndexByte({s: str, b: int}) -> int:
+  for i in 0 .. (s.len - 1):
+    let c = {t: s, index: i} byteAt ^int
+    if c == b:
+      return i
+  return -1"""),
+  "strLastIndexByte": lib("""
+fn strLastIndexByte({s: str, b: int}) -> int:
+  var i = s.len - 1
+  for i >= 0:
+    let c = {t: s, index: i} byteAt ^int
+    if c == b:
+      return i
+    i -= 1
+  return -1"""),
   "strIndex": lib("""
 fn strIndex({s: str, sub: str}) -> int:
   for i in 0 .. (s.len - sub.len):
@@ -326,6 +369,25 @@ fn seqSorted[T]({items: Seq[T]}) -> Seq[T]:
       j -= 1
     {items: out, index: j + 1, value: x} setAt
   return out""", [], ["seq"]),
+  "seqConcat": lib("""
+fn seqConcat[T]({a: Seq[T], b: Seq[T]}) -> Seq[T]:
+  var out = a
+  for x in b:
+    out = out.push {value: x}
+  return out""", [], ["seq"]),
+  "seqCopy": lib("""
+fn seqCopy[T]({dst: Seq[T], src: Seq[T]}) -> Seq[T]:
+  var out = dst
+  var i = 0
+  for i < out.len and i < src.len:
+    {items: out, index: i, value: src[i]} setAt
+    i += 1
+  return out""", [], ["seq"]),
+  "intMin": lib("""
+fn intMin({a: int, b: int}) -> int:
+  if a < b:
+    return a
+  return b""", [], []),
 }.toTable
 
 proc libNames*(): seq[string] =

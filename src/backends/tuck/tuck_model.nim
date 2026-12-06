@@ -53,6 +53,9 @@ let
   tError* = TType(kind: tkStr, name: "error")
     ## Go's `error`: a str holding its message, "" for nil. The name only
     ## marks where a nil one prints as `<nil>`; it is a str everywhere else.
+  tByte* = TType(kind: tkInt, name: "byte")
+    ## Go's `byte`: an int. The name only tells a `[]byte` from a `[]rune`,
+    ## which `string(...)` reads differently.
 
 proc seqOf*(t: TType): TType = TType(kind: tkSeq, elem: t)
 proc optOf*(t: TType): TType = TType(kind: tkOpt, elem: t)
@@ -130,6 +133,8 @@ type
     default*: XLangNode ## nil when the parameter has none
     byRef*: bool        ## the caller sees what the callee writes through it:
                         ## a Go pointer, slice or map
+    variadic*: bool     ## Go `...T`: a Seq[T] that takes the trailing
+                        ## arguments (or one spread with `xs...`)
 
   FnKind* = enum
     fkFree      ## a module-level fn
@@ -203,6 +208,10 @@ type
     globals*: seq[XLangNode]                      ## module mutable vars (unsupported)
     taken*: NameSet                               ## every module-level Tuck name
     fnSigs*: OrderedTable[string, TType]          ## shape → its `fnsig` (tkFn)
+    moduleValues*: HashSet[string]
+      ## the Tuck spelling of every module-level fn, const and var the file
+      ## declares, read before any type is mapped: an inline record's field
+      ## steps around them (fields share the call namespace with fns)
     warnings*: seq[string]
 
 proc newModel*(): Model =
@@ -254,6 +263,7 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if name.startsWith("*") or name.startsWith("&"):
     return m.mapNamed(name[1 .. ^1], args)
   let short = name.lastSegment
+  if m.sourceLang == "go" and name in ["byte", "uint8"]: return tByte
   if name in IntNames or short in IntNames: return tInt
   if m.sourceLang == "go":
     case name
@@ -290,7 +300,7 @@ proc recordType(m: Model, elems: seq[XLangNode]): TType =
               (if x.paramType.isSome: m.mapType(x.paramType.get) else: tUnknown)
             else: m.mapType(x)
     var base = if named: valueName(x.paramName) else: "v" & $i
-    if base in TuckStdFnNames: base = base & "Value"
+    if base in TuckStdFnNames or base in m.moduleValues: base = base & "Value"
     fields.add (taken.fresh(base), t)
   recordOf(fields)
 
@@ -328,6 +338,7 @@ proc mapType*(m: Model, t: XLangNode): TType =
   of xnkPointerType, xnkReferenceType: m.mapType(t.referentType)
   of xnkQualifiedName: m.mapType(t.qualifiedRight)
   of xnkDistinctType: m.mapType(t.distinctBaseType)
+  of xnkExternal_GoVariadic: seqOf(m.mapType(t.extVariadicElemType))
   of xnkTupleType: m.recordType(t.tupleTypeElements)
   of xnkFuncType:
     var ps: seq[TType]
@@ -398,6 +409,10 @@ proc pickOverload*(cands: seq[FnInfo], argc: int): FnInfo =
     for p in f.params:
       if p.default.isNil: inc required
     if argc >= required and argc <= f.params.len: return f
+  for f in cands:
+    # Go `...T`: any number of trailing arguments, none included
+    if f.params.len > 0 and f.params[^1].variadic and argc >= f.params.len - 1:
+      return f
   nil
 
 # =============================================================================
@@ -422,7 +437,9 @@ proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
                          name: names.fresh(base),
                          typ: t,
                          default: if p.defaultValue.isSome: p.defaultValue.get else: nil,
-                         byRef: byRef)
+                         byRef: byRef,
+                         variadic: p.paramType.isSome and
+                                   p.paramType.get.kind == xnkExternal_GoVariadic)
 
 proc retOf(m: Model, r: Option[XLangNode]): TType =
   if r.isNone: return tVoid
@@ -889,6 +906,17 @@ proc assignNames(m: Model) =
       if counts[f.src] > 1 and seen[f.src] > 1: base = base & $f.params.len
       f.name = members.fresh(base)
 
+proc gatherModuleValues(m: Model, decls: seq[XLangNode]) =
+  for d in decls:
+    case d.kind
+    of xnkNamespace: m.gatherModuleValues(d.namespaceBody)
+    of xnkModule: m.gatherModuleValues(d.moduleBody)
+    of xnkFuncDecl: m.moduleValues.incl valueName(d.funcName)
+    of xnkMethodDecl:
+      if d.receiver.isNone: m.moduleValues.incl valueName(d.methodName)
+    of xnkConstDecl, xnkLetDecl, xnkVarDecl: m.moduleValues.incl valueName(d.declName)
+    else: discard
+
 proc build*(file: XLangNode): Model =
   ## Collect, flatten, conform and name everything in `file`.
   result = newModel()
@@ -903,6 +931,7 @@ proc build*(file: XLangNode): Model =
     decls = file.moduleBody
   else:
     decls = @[file]
+  m.gatherModuleValues(decls)
   m.declareTypes(decls)
   m.collectDecls(decls)
   for ti in m.types.values: m.flatten(ti)

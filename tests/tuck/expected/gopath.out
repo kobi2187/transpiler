@@ -1,0 +1,16 @@
+ | . |  |  |  | . | false | .
+abc | abc |  | abc |  | abc | false | .
+abc/def | abc/def | abc/ | def |  | def | false | abc
+a/b/../c | a/c | a/b/../ | c |  | c | false | a
+/../a | /a | /../ | a |  | a | true | /
+a//b/./c/ | a/b/c | a//b/./c/ |  |  | c | false | a/b/c
+../../x | ../../x | ../../ | x |  | x | false | ../..
+/ | / | / |  |  | / | true | /
+a/b/c/../../.. | . | a/b/c/../../ | .. | . | .. | false | a
+./x/ | x | ./x/ |  |  | x | false | x
+x/y.tar.gz | x/y.tar.gz | x/ | y.tar.gz | .gz | y.tar.gz | false | x
+/a/b/ | /a/b | /a/b/ |  |  | b | true | /a/b
+héllo/wörld/.. | héllo | héllo/wörld/ | .. | . | .. | false | héllo/wörld
+a/c   /x
+x/y/z
+exit=0

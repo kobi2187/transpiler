@@ -235,7 +235,7 @@ proc pushValue(e: Emitter, x: Ex): Ex =
   ## to a `let` first: a call nested in an operator there crashes the Tuck
   ## compiler's Nim lowering (a node id held twice), and the in-place append
   ## wants a plain value anyway.
-  if x.form in {fAtom, fChain}: x else: e.hoist(x)
+  if x.form in {fAtom, fChain} and not x.code.startsWith("["): x else: e.hoist(x)
 
 proc asCondition(e: Emitter, x: Ex): Ex =
   if x.form == fIf: e.hoist(x) else: x
@@ -466,9 +466,27 @@ proc argOf(n: XLangNode): XLangNode =
   ## The value of a call argument, named (`xnkArgument`) or not.
   if n.kind == xnkArgument: n.argValue else: n
 
+proc isSpread(n: XLangNode): bool =
+  n.kind == xnkUnaryExpr and n.unaryOp == opSpread
+
+proc packVariadic(params: seq[ParamInfo], args: seq[XLangNode]): seq[XLangNode] =
+  ## Go `f(a, b, c)` with `c ...T` and more arguments than parameters: the
+  ## trailing ones as one list; `f(a, xs...)` passes `xs` itself.
+  if params.len == 0 or not params[^1].variadic: return args
+  let at = params.len - 1
+  if args.len == params.len and args[^1].argOf.isSpread:
+    result = args[0 ..< at]
+    result.add args[^1].argOf.unaryOperand
+    return
+  result = if args.len > at: args[0 ..< at] else: args
+  var rest: seq[XLangNode]
+  for i in at ..< args.len: rest.add args[i].argOf
+  result.add XLangNode(kind: xnkArrayLiteral, elements: rest)
+
 proc bindArgs(params: seq[ParamInfo], args: seq[XLangNode]): seq[XLangNode] =
   ## The argument each parameter receives, nil for none. Named arguments
   ## bind by source name, the rest by position.
+  let args = packVariadic(params, args)
   var vals = newSeq[XLangNode](params.len)
   var pos = 0
   for a in args:
@@ -482,21 +500,13 @@ proc bindArgs(params: seq[ParamInfo], args: seq[XLangNode]): seq[XLangNode] =
         inc pos
   vals
 
-proc payload(e: Emitter, params: seq[ParamInfo], args: seq[XLangNode]): string =
+proc payload(e: Emitter, params: seq[ParamInfo], args: seq[XLangNode],
+             plain = false): string =
   ## `{p1: a1, p2: a2}` for a callee with `params`. Named arguments bind by
   ## source name, the rest by position; a missing one takes the parameter's
-  ## default.
-  var vals = newSeq[XLangNode](params.len)
-  var pos = 0
-  for a in args:
-    if a.kind == xnkArgument and a.argName.isSome:
-      for i, p in params:
-        if p.src == a.argName.get: vals[i] = a.argOf
-    else:
-      while pos < params.len and vals[pos] != nil: inc pos
-      if pos < params.len:
-        vals[pos] = a.argOf
-        inc pos
+  ## default. `plain`: every value that is not a name or a field read is
+  ## bound to a `let` first (see `callMethod`).
+  let vals = bindArgs(params, args)
   var parts: seq[string]
   for i, p in params:
     var x: Ex
@@ -504,6 +514,7 @@ proc payload(e: Emitter, params: seq[ParamInfo], args: seq[XLangNode]): string =
     elif p.default != nil: x = e.expr(p.default, p.typ)
     else: x = e.defaultValue(p.typ)
     x = e.asPayload(e.coerce(x, p.typ))
+    if plain: x = e.pushValue(x)
     parts.add p.name & ": " & x.code
   "{" & parts.join(", ") & "}"
 
@@ -563,8 +574,11 @@ proc callMethod(e: Emitter, recv: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
   let r = e.asReceiver(recv)
   if f.params.len == 0:
     return ex(r.code & "." & f.name, f.ret, fChain)
-  e.writeBack(ex(r.code & "." & f.name & " " & e.payload(f.params, args), f.ret, fCall),
-              f, args)
+  # plain values only: a list literal (or an operator over one) in a method
+  # call's payload crashes the Tuck compiler's Nim lowering (a node id held
+  # twice); a free fn's payload takes them
+  e.writeBack(ex(r.code & "." & f.name & " " & e.payload(f.params, args, plain = true),
+                 f.ret, fCall), f, args)
 
 proc stubCall(e: Emitter, name: string, recv: Option[Ex], args: seq[XLangNode],
               expected: TType, what: string): Ex =
@@ -712,13 +726,14 @@ proc strMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option
     return some(ex(r.code & " == " & a.code, tBool, fBin, 0))
   none(Ex)
 
-proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType): Option[Ex]
+proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
+               isStmt: bool): Option[Ex]
 
 proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
                  isStmt: bool): Option[Ex] =
   ## Free-standing calls every source language has a spelling for.
   if e.m.sourceLang == "go":
-    let g = e.goBuiltin(name, args, expected)
+    let g = e.goBuiltin(name, args, expected, isStmt)
     if g.isSome: return g
   case name
   of "print", "println", "echo", "puts":
@@ -890,6 +905,11 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
         e.flush()
         e.line xs.code & " = " & c.code
         return some(ex("", tVoid))
+  of "bytealg":
+    # the runtime's internal byte search, as `strings` exposes it
+    if name in ["IndexByteString", "LastIndexByteString"] and args.len == 2:
+      let helper = if name.startsWith("Last"): "strLastIndexByte" else: "strIndexByte"
+      return some(e.libCall(helper, @[arg(0, tStr), arg(1, tInt)], tInt))
   of "errors":
     if name == "New" and args.len == 1: return some(arg(0, tStr))
     if name == "Is" and args.len == 2:
@@ -907,6 +927,12 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
       var xs: seq[Ex]
       for i in 0 ..< args.len: xs.add arg(i, tStr)
       return some(e.libCall(sig[0], xs, sig[2]))
+    if name in ["IndexByte", "LastIndexByte"] and args.len == 2:
+      return some(e.libCall("str" & name, @[arg(0, tStr), arg(1, tInt)], tInt))
+    if name in ["IndexRune", "ContainsRune"] and args.len == 2:
+      let sub = e.runeText(arg(1, tInt))
+      return some(e.libCall(if name == "IndexRune": "strIndex" else: "strContains",
+                            @[arg(0, tStr), sub], if name == "IndexRune": tInt else: tBool))
     if name == "Repeat" and args.len == 2:
       return some(e.libCall("strRepeat", @[arg(0, tStr), arg(1, tInt)], tStr))
     if name == "Join" and args.len == 2:
@@ -917,7 +943,8 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
   else: discard
   none(Ex)
 
-proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType): Option[Ex] =
+proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
+               isStmt: bool): Option[Ex] =
   ## Go's conversions and `make`, where they differ from other sources'.
   case name
   of "string":
@@ -925,6 +952,43 @@ proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType):
       let x = e.expr(args[0].argOf)
       if x.typ.kind == tkInt: return some(e.runeText(x))
       if x.typ.kind == tkStr: return some(x)
+      if x.typ.kind == tkSeq and x.typ.elem.kind == tkInt:
+        # `string(bs)` decodes bytes; `string(rs)` encodes code points
+        let helper = if x.typ.elem.name == "byte": "strFromBytes" else: "strFromRunes"
+        return some(e.libCall(helper, @[x], tStr))
+  of "copy":
+    # `copy(dst, src)`: dst is assigned its updated copy; the value is the
+    # count copied
+    if args.len == 2:
+      let dst = e.assignTarget(args[0].argOf)
+      if dst.typ.kind == tkSeq:
+        var src = e.expr(args[1].argOf, dst.typ)
+        if src.typ.kind == tkStr: src = e.libCall("strBytes", @[src], seqOf(tByte))
+        let srcB = if src.form in {fAtom, fChain}: src else: e.hoist(src)
+        var count = ex("", tVoid)
+        if not isStmt:
+          count = e.hoist(e.libCall("intMin", @[
+            ex(e.asReceiver(dst).code & ".len", tInt, fChain),
+            ex(e.asReceiver(srcB).code & ".len", tInt, fChain)], tInt))
+        let c = e.libCall("seqCopy", @[dst, srcB], dst.typ)
+        e.flush()
+        e.line dst.code & " = " & c.code
+        return some(count)
+  of "append":
+    # `append(xs, a, b)`, `append(xs, ys...)`, `append(bs, s...)`
+    if args.len >= 2:
+      e.useImport "seq"
+      var xs = e.expr(args[0].argOf)
+      let elemT = if xs.typ.kind == tkSeq: xs.typ.elem else: nil
+      if args.len == 2 and args[1].argOf.isSpread:
+        var ys = e.expr(args[1].argOf.unaryOperand, xs.typ)
+        if ys.typ.kind == tkStr: ys = e.libCall("strBytes", @[ys], seqOf(tByte))
+        return some(e.libCall("seqConcat", @[xs, ys], xs.typ))
+      for a in args[1 .. ^1]:
+        let v = e.pushValue(e.coerce(e.expr(a.argOf, elemT), elemT))
+        let r = if xs.form in {fAtom, fChain}: xs else: e.hoist(xs)
+        xs = ex(e.asReceiver(r).code & ".push {value: " & v.code & "}", r.typ, fCall)
+      return some(xs)
   of "rune", "byte":
     if args.len == 1:
       let x = e.expr(args[0].argOf)
@@ -1010,6 +1074,14 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       if t2 != nil: return e.construct(t2, args, expected)
     return e.stubCall("new" & typeName(dottedName(callee)), none(Ex), args,
                       expected, "new " & dottedName(callee))
+  if e.m.sourceLang == "go" and callee.kind == xnkArrayType and args.len == 1:
+    let t = e.m.mapType(callee)
+    let x = e.expr(args[0].argOf, t)
+    if x.typ.kind == tkStr and t.kind == tkSeq and t.elem.kind == tkInt:
+      # `[]byte(s)` is its bytes, `[]rune(s)` its code points
+      let helper = if t.elem.name == "byte": "strBytes" else: "strRuneCodes"
+      return e.libCall(helper, @[x], t)
+    if x.typ.kind == tkSeq: return x
   case callee.kind
   of xnkIdentifier:
     let name = callee.identName
@@ -1163,6 +1235,12 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
         let l = e.asOperand(x, 0, false)
         return ex(l.code & (if isEq: " == " else: " != ") & e.defaultValue(x.typ).code,
                   tBool, fBin, 0)
+      if x.typ.kind in {tkSeq, tkMap} and e.m.sourceLang == "go":
+        # a nil slice or map is an empty one here
+        e.note "`== nil` on a slice or map read as emptiness"
+        let r = e.asReceiver(x)
+        let len = r.code & (if x.typ.kind == tkMap: ".keys.len" else: ".len")
+        return ex(len & (if isEq: " == 0" else: " != 0"), tBool, fBin, 0)
       e.note "null comparison on a value that cannot be absent in Tuck: folded to " &
              (if isEq: "false" else: "true")
       return ex(if isEq: "false" else: "true", tBool)
@@ -1535,6 +1613,10 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
     let i = e.expr(n.indexArgs[0], tInt)
     if b.typ.kind == tkStr:
       e.useImport "str"
+      if e.m.sourceLang == "go":
+        # Go `s[i]` is the byte at offset i
+        return ex("{t: " & e.asPayload(b).code & ", index: " & e.asPayload(i).code &
+                  "} byteAt ^int", tByte, fUnary)
       return ex("{s: " & e.asPayload(b).code & ", index: " & e.asPayload(i).code &
                 "} charAt", tStr, fCall)
     let elemT = if b.typ.kind == tkSeq: b.typ.elem else: tUnknown
@@ -2515,7 +2597,7 @@ proc isInPlaceCall(callee: XLangNode): bool =
   ## Go library calls that change their first argument: the translation
   ## assigns it (`delete(m, k)` → `m = {...} mapDelete`).
   let d = dottedName(callee)
-  d in ["delete", "sort.Strings", "sort.Ints", "sort.Float64s"]
+  d in ["delete", "copy", "sort.Strings", "sort.Ints", "sort.Float64s"]
 
 proc callees(e: Emitter, call: XLangNode): seq[FnInfo] =
   ## The fns a call may reach, read off its callee's name: a free fn or

@@ -689,8 +689,17 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 	case *ast.CallExpr:
 		stats.Constructs["xnkCallExpr"]++
 		args := []interface{}{}
-		for _, arg := range n.Args {
-			args = append(args, convertToXLang(arg, stats))
+		for i, arg := range n.Args {
+			a := convertToXLang(arg, stats)
+			if i == len(n.Args)-1 && n.Ellipsis.IsValid() {
+				// `f(xs...)`: the last argument is spread over the variadic
+				a = map[string]interface{}{
+					"kind":         "xnkUnaryExpr",
+					"unaryOp":      "spread",
+					"unaryOperand": a,
+				}
+			}
+			args = append(args, a)
 		}
 		return map[string]interface{}{
 			"kind":   "xnkCallExpr",
