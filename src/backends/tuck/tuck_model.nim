@@ -236,6 +236,7 @@ type
     taken*: NameSet                               ## every module-level Tuck name
     fnSigs*: OrderedTable[string, TType]          ## shape → its `fnsig` (tkFn)
     moduleValues*: HashSet[string]
+    resolvingAliases: HashSet[string]  ## mapNamed: aliases being expanded
       ## the Tuck spelling of every module-level fn, const and var the file
       ## declares, read before any type is mapped: an inline record's field
       ## steps around them (fields share the call namespace with fns)
@@ -315,7 +316,13 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     return m.mapType(args[0])   # nullability is not modelled; see README
   if name in m.types: return named(m.types[name].name)
   if short in m.types: return named(m.types[short].name)
-  if name in m.aliases: return m.mapType(m.aliases[name])
+  if name in m.aliases and name notin m.resolvingAliases:
+    # an alias can name itself through a path (Rust's
+    # `type Result<T> = std::result::Result<T, E>`): unknown, not a loop
+    m.resolvingAliases.incl name
+    result = m.mapType(m.aliases[name])
+    m.resolvingAliases.excl name
+    return
   tUnknown
 
 proc recordType(m: Model, elems: seq[XLangNode]): TType =

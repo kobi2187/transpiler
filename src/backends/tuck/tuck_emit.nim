@@ -189,9 +189,11 @@ proc stub(e: Emitter, base: string, params: seq[tuple[name: string, typ: TType]]
     if same: return key
     key = name & $n
     inc n
-  var members = false   # a member fn of that name is the same call to Tuck
+  var members = false   # a member fn or field of that name shares the call namespace
   for ti in e.m.types.values:
     for f in ti.methods:
+      if f.name == key: members = true
+    for f in ti.fields:
       if f.name == key: members = true
   if (key in e.m.taken or members) and key notin e.stubs:
     key = e.m.taken.fresh(key & "Stub")
@@ -637,7 +639,8 @@ proc stubCall(e: Emitter, name: string, recv: Option[Ex], args: seq[XLangNode],
     params.add (name: "target", typ: concrete(r.typ))
     vals.add r.code
   for i, a in args:
-    let x = e.asPayload(e.expr(a.argOf))
+    # an argument is a value, so a stub standing in for it returns one
+    let x = e.asPayload(e.expr(a.argOf, tUnknown))
     var pname = if a.kind == xnkArgument and a.argName.isSome: valueName(a.argName.get)
                 else: "arg" & $i
     params.add (name: pname, typ: concrete(x.typ))
