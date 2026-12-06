@@ -24,7 +24,7 @@
 
 import std/[strutils, tables, sets, options, algorithm, hashes, unicode]
 import ../../core/xlangtypes
-import ../../core/apply_to_kids
+import ../../core/xlang_children
 import tuck_names, tuck_model, tuck_lib
 
 type
@@ -387,6 +387,7 @@ proc floatLiteral(raw: string): string =
 proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex
 proc assign(e: Emitter, lhs, rhs: XLangNode)
 proc assignTarget(e: Emitter, lhs: XLangNode): Ex
+proc rootName(n: XLangNode): string
 
 proc isBlank(n: XLangNode): bool =
   n.kind == xnkIdentifier and n.identName == "_"
@@ -456,6 +457,22 @@ proc argOf(n: XLangNode): XLangNode =
   ## The value of a call argument, named (`xnkArgument`) or not.
   if n.kind == xnkArgument: n.argValue else: n
 
+proc bindArgs(params: seq[ParamInfo], args: seq[XLangNode]): seq[XLangNode] =
+  ## The argument each parameter receives, nil for none. Named arguments
+  ## bind by source name, the rest by position.
+  var vals = newSeq[XLangNode](params.len)
+  var pos = 0
+  for a in args:
+    if a.kind == xnkArgument and a.argName.isSome:
+      for i, p in params:
+        if p.src == a.argName.get: vals[i] = a.argOf
+    else:
+      while pos < params.len and vals[pos] != nil: inc pos
+      if pos < params.len:
+        vals[pos] = a.argOf
+        inc pos
+  vals
+
 proc payload(e: Emitter, params: seq[ParamInfo], args: seq[XLangNode]): string =
   ## `{p1: a1, p2: a2}` for a callee with `params`. Named arguments bind by
   ## source name, the rest by position; a missing one takes the parameter's
@@ -481,18 +498,43 @@ proc payload(e: Emitter, params: seq[ParamInfo], args: seq[XLangNode]): string =
     parts.add p.name & ": " & x.code
   "{" & parts.join(", ") & "}"
 
+proc singleWriteBack(f: FnInfo): bool =
+  ## A void fn with one write-back param returns just that param's value.
+  f.writeBack.len == 1 and f.origRet.kind == tkVoid
+
+proc writeBack(e: Emitter, call: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
+  ## A call to a fn with write-back params: its result bound to a temp, each
+  ## write-back argument that is a place assigned what the callee left in it,
+  ## and the fn's own result read off the temp.
+  if f.writeBack.len == 0: return call
+  let t = e.temp("ret")
+  e.pre.add "let " & t & " = " & call.code
+  let vals = bindArgs(f.params, args)
+  for i in f.writeBack:
+    var a = vals[i]
+    if a.isNil: continue
+    if a.kind == xnkUnaryExpr and a.unaryOp == opAddressOf: a = a.unaryOperand
+    if a.kind == xnkRefExpr: a = a.refExpr
+    if rootName(a).len == 0: continue   # not a place: nobody sees the write
+    let target = e.assignTarget(a)
+    e.pre.add target.code & " = " & t & (if f.singleWriteBack: "" else: "." & f.params[i].name)
+  if f.origRet.kind == tkVoid: ex("", tVoid)
+  elif f.origRet.kind == tkRecord: ex(t, f.origRet)
+  else: ex(t & ".v0", f.origRet, fChain)
+
 proc callFn(e: Emitter, f: FnInfo, args: seq[XLangNode]): Ex =
   ## A call to a module-level fn (free, static or constructor).
   e.calls(f)
   let pl = if f.params.len == 0: "{}" else: e.payload(f.params, args)
-  ex(pl & " " & f.name, f.ret, fCall)
+  e.writeBack(ex(pl & " " & f.name, f.ret, fCall), f, args)
 
 proc callMethod(e: Emitter, recv: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
   e.calls(f)
   let r = e.asReceiver(recv)
   if f.params.len == 0:
     return ex(r.code & "." & f.name, f.ret, fChain)
-  ex(r.code & "." & f.name & " " & e.payload(f.params, args), f.ret, fCall)
+  e.writeBack(ex(r.code & "." & f.name & " " & e.payload(f.params, args), f.ret, fCall),
+              f, args)
 
 proc stubCall(e: Emitter, name: string, recv: Option[Ex], args: seq[XLangNode],
               expected: TType, what: string): Ex =
@@ -1434,6 +1476,10 @@ proc rootName(n: XLangNode): string =
     of xnkIdentifier: return cur.identName
     of xnkMemberAccessExpr: cur = cur.memberExpr
     of xnkIndexExpr: cur = cur.indexExpr
+    of xnkUnaryExpr:
+      if cur.unaryOp in {opDereference, opAddressOf}: cur = cur.unaryOperand
+      else: return ""
+    of xnkRefExpr: cur = cur.refExpr   # Go `&x`
     else: return ""
   ""
 
@@ -1614,8 +1660,7 @@ proc mentions(n: XLangNode, names: HashSet[string]): bool =
   ## Whether `n` reads any of `names` (by source name; over-approximate).
   if n.isNil: return false
   var found = false
-  var root = n
-  visit(root, proc(k: var XLangNode) =
+  walkAll(n, proc(k: XLangNode) =
     if k.kind == xnkIdentifier and k.identName in names: found = true)
   found
 
@@ -2133,12 +2178,39 @@ proc taglessSwitchStmt(e: Emitter, n: XLangNode) =
   ## Go's `switch { case cond: ... }`: each label is a condition.
   e.ifChain(e.switchArms(n.extGoTaglessSwitchCases), proc (v: XLangNode): XLangNode = v)
 
+proc writeBackResult(e: Emitter, value: Option[XLangNode]): string =
+  ## What a fn with write-back params returns: its own result's fields, then
+  ## each write-back param's current value. Pre-statements are flushed.
+  let f = e.fn
+  var parts: seq[string]
+  if value.isSome and f.origRet.kind != tkVoid:
+    var v = e.coerce(e.expr(value.get, f.origRet), f.origRet)
+    if f.origRet.kind == tkRecord:
+      if v.form != fAtom: v = e.hoist(v)
+      for fl in f.origRet.fields: parts.add fl.name & ": " & v.code & "." & fl.name
+    else:
+      parts.add "v0: " & e.asPayload(v).code
+  elif value.isSome:
+    e.exprStmt(value.get)
+  for i in f.writeBack:
+    let p = f.params[i]
+    let local = e.lookup(p.src)
+    let name = if local.isSome: local.get.name else: p.name
+    if f.singleWriteBack: return (e.flush(); name)
+    parts.add p.name & ": " & name
+  e.flush()
+  "{" & parts.join(", ") & "}"
+
 proc returnStmt(e: Emitter, n: XLangNode) =
   if e.inCtor:
     e.line "return self"
     return
   if n.returnExpr.isNone:
-    e.line "return"
+    e.line "return" & (if e.fn != nil and e.fn.writeBack.len > 0:
+                         " " & e.writeBackResult(none(XLangNode)) else: "")
+    return
+  if e.fn != nil and e.fn.writeBack.len > 0:
+    e.line "return " & e.writeBackResult(n.returnExpr)
     return
   let ret = if e.fn.isNil: tUnknown else: e.fn.ret
   if ret.kind == tkVoid:
@@ -2283,9 +2355,8 @@ proc isUpdate(n: XLangNode): XLangNode =
   else: nil
 
 proc walk(n: XLangNode, f: proc(n: XLangNode)) =
-  if n.isNil: return
-  var root = n
-  visit(root, proc(k: var XLangNode) = f(k))
+  ## Every node under `n` (xlang_children: no kind is skipped).
+  walkAll(n, f)
 
 proc computeMutators(m: Model): HashSet[string] =
   ## Source names of methods that change their object: they assign a field,
@@ -2301,7 +2372,7 @@ proc computeMutators(m: Model): HashSet[string] =
       let ti = owner
       let known = muts
       for f in ti.methods:
-        if f.src in muts or f.body.isNil: continue
+        if f.src in muts or f.body.isNil or f.selfByValue: continue
         let recvName = f.selfName
         var mut = false
         walk(f.body, proc(k: XLangNode) =
@@ -2339,6 +2410,86 @@ proc isInPlaceCall(callee: XLangNode): bool =
   let d = dottedName(callee)
   d in ["delete", "sort.Strings", "sort.Ints", "sort.Float64s"]
 
+proc callees(e: Emitter, call: XLangNode): seq[FnInfo] =
+  ## The fns a call may reach, read off its callee's name: a free fn or
+  ## static, or every method of that name (over-approximate, which is the
+  ## safe side for the write-back analysis).
+  let c = call.callee
+  case c.kind
+  of xnkIdentifier:
+    for f in e.m.fns.getOrDefault(c.identName, @[]):
+      if not f.isGlobal: result.add f
+    for ti in e.m.types.values:
+      for f in ti.methods & ti.statics:
+        if f.src == c.identName: result.add f
+  of xnkMemberAccessExpr:
+    for ti in e.m.types.values:
+      for f in ti.methods & ti.statics:
+        if f.src == c.memberName: result.add f
+  else: discard
+
+proc writtenArgs(e: Emitter, call: XLangNode): seq[XLangNode] =
+  ## The arguments of `call` that a callee writes back.
+  for f in e.callees(call):
+    if f.writeBack.len == 0: continue
+    let vals = bindArgs(f.params, call.args)
+    for i in f.writeBack:
+      if vals[i] != nil: result.add vals[i]
+
+proc writesThrough(e: Emitter, body: XLangNode, name: string): bool =
+  ## Whether `body` changes what parameter `name` refers to (a field, an
+  ## element, an entry, `*p`), as opposed to rebinding `name` itself.
+  var found = false
+  proc through(t: XLangNode): bool =
+    t != nil and rootName(t) == name and t.kind != xnkIdentifier
+  walk(body, proc(k: XLangNode) =
+    let t = isUpdate(k)
+    if t != nil and through(t): found = true
+    if k.kind == xnkTupleUnpacking:
+      for x in k.unpackTargets:
+        if through(x): found = true
+    if k.kind == xnkCallExpr:
+      if k.callee.kind == xnkMemberAccessExpr and k.callee.memberName in e.mutators and
+         rootName(k.callee.memberExpr) == name:
+        found = true
+      if k.args.len > 0 and isInPlaceCall(k.callee) and rootName(k.args[0].argOf) == name:
+        found = true
+      for a in e.writtenArgs(k):
+        if rootName(a) == name: found = true)
+  found
+
+proc computeWriteBacks(e: Emitter) =
+  ## Settle which params every fn writes back (a fixpoint: passing a param on
+  ## to a callee that writes it back writes it too), then widen each such
+  ## fn's result to carry them.
+  var fns: seq[FnInfo]
+  for fs in e.m.fns.values: fns.add fs
+  for ti in e.m.types.values:
+    if ti.kind == tyObject: fns.add ti.methods & ti.statics
+  var changed = true
+  while changed:
+    changed = false
+    for f in fns:
+      if f.body.isNil: continue
+      for i, p in f.params:
+        if p.byRef and i notin f.writeBack and e.writesThrough(f.body, p.src):
+          f.writeBack.add i
+          changed = true
+  for f in fns:
+    if f.writeBack.len == 0: continue
+    f.writeBack.sort()
+    f.origRet = f.ret
+    if f.singleWriteBack:
+      f.ret = f.params[f.writeBack[0]].typ
+    else:
+      var fields: seq[tuple[name: string, typ: TType]]
+      if f.ret.kind == tkRecord: fields = f.ret.fields
+      elif f.ret.kind != tkVoid: fields.add (name: "v0", typ: f.ret)
+      for i in f.writeBack: fields.add (name: f.params[i].name, typ: f.params[i].typ)
+      f.ret = recordOf(fields)
+    e.note "`" & f.src & "` returns what it writes through its pointer, slice or map " &
+           "parameters, and every call assigns it back"
+
 proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
   ## Source names of locals and params the body writes: assigned, updated,
   ## or the receiver of a mutating call.
@@ -2352,6 +2503,10 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
     if k.kind == xnkCallExpr and k.args.len > 0 and isInPlaceCall(k.callee):
       let n = rootName(k.args[0].argOf)
       if n.len > 0: r.incl n
+    if k.kind == xnkCallExpr:
+      for a in e.writtenArgs(k):
+        let n = rootName(a)
+        if n.len > 0: r.incl n
     if k.kind == xnkTupleUnpacking:
       for x in k.unpackTargets:
         let n = rootName(x)
@@ -2389,6 +2544,12 @@ proc emitFnBody(e: Emitter, f: FnInfo): FnOut =
   for p in f.params:
     e.locals.incl p.name
     e.scopes[0][p.src] = Local(name: p.name, typ: p.typ)
+  # a Go value receiver the body writes is a local copy: the caller's value
+  # is not changed
+  if f.selfByValue and f.selfName.len > 0 and f.selfName in e.mutated:
+    let copy = e.locals.fresh(valueName(f.selfName))
+    e.line "var " & copy & " = self"
+    e.scopes[0][f.selfName] = Local(name: copy, typ: named(f.owner.name))
   # a param the body writes is copied first: Tuck params are immutable
   for p in f.params:
     if p.src in e.mutated:
@@ -2412,6 +2573,9 @@ proc emitFnBody(e: Emitter, f: FnInfo): FnOut =
       else:
         e.stmt(init)
   e.emitStmts(body)
+  if f.writeBack.len > 0 and f.origRet.kind == tkVoid and
+     (body.blockBody.len == 0 or body.blockBody[^1].kind != xnkReturnStmt):
+    e.line "return " & e.writeBackResult(none(XLangNode))
   if f.kind == fkCtor:
     if e.lines.len == 0 or e.lines[^1] != "return self": e.line "return self"
   elif f.ret.kind notin {tkVoid} and (body.blockBody.len == 0 or
@@ -2501,14 +2665,15 @@ proc writtenAnywhere(e: Emitter): HashSet[string] =
     if b.isNil: continue
     written.incl e.computeMutated(b)
     walk(b, proc(k: XLangNode) =
-      if k.kind == xnkUnaryExpr and k.unaryOp == opAddressOf:
-        let r = rootName(k.unaryOperand)
+      if (k.kind == xnkUnaryExpr and k.unaryOp == opAddressOf) or k.kind == xnkRefExpr:
+        let r = rootName(k)
         if r.len > 0: written.incl r)
   written
 
 proc emitModule*(e: Emitter, header: seq[string]): string =
   let m = e.m
   m.promoteGlobals(e.writtenAnywhere)
+  e.computeWriteBacks()
   # scripts: statements outside any fn become main's body when there is none
   if m.topLevelStmts.len > 0:
     if m.mainFn.isNil:

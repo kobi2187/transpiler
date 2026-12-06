@@ -120,6 +120,8 @@ type
     name*: string       ## Tuck name
     typ*: TType
     default*: XLangNode ## nil when the parameter has none
+    byRef*: bool        ## the caller sees what the callee writes through it:
+                        ## a Go pointer, slice or map
 
   FnKind* = enum
     fkFree      ## a module-level fn
@@ -141,6 +143,11 @@ type
     inherited*: bool        ## a copy flattened in from a base class
     implementsIface*: bool  ## implements an interface member
     selfName*: string       ## the receiver's own name (Go `func (r Rect)`), read as `self`
+    selfByValue*: bool      ## Go `func (r Rect)`: writes to the receiver stay local
+    writeBack*: seq[int]    ## params whose writes the caller must see: returned
+                            ## after the fn's own results and assigned back by
+                            ## every call (settled by the emitter)
+    origRet*: TType         ## `ret` before write-back params were added to it
     isGlobal*: bool         ## a module variable nothing writes, read by calling
                             ## this fn (`promoteGlobals`)
 
@@ -373,10 +380,16 @@ proc paramsOf(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
     let t = if p.paramType.isSome: m.mapType(p.paramType.get) else: tUnknown
     var base = valueName(p.paramName)
     if base in TuckStdFnNames: base = base & "Value"
+    var byRef = false
+    if m.sourceLang == "go" and p.paramType.isSome:
+      let pt = p.paramType.get
+      byRef = pt.kind in {xnkPointerType, xnkMapType} or
+              (pt.kind == xnkArrayType and pt.arraySize.isNone)
     result.add ParamInfo(src: p.paramName,
                          name: names.fresh(base),
                          typ: t,
-                         default: if p.defaultValue.isSome: p.defaultValue.get else: nil)
+                         default: if p.defaultValue.isSome: p.defaultValue.get else: nil,
+                         byRef: byRef)
 
 proc retOf(m: Model, r: Option[XLangNode]): TType =
   if r.isNone: return tVoid
@@ -625,6 +638,9 @@ proc collectDecls(m: Model, decls: seq[XLangNode]) =
           let f = m.newFn(fkMethod, ti, d.methodName, m.paramsOf(d.mparams, false),
                           m.retOf(d.mreturnType), d.mbody, d)
           if r.kind == xnkParameter: f.selfName = r.paramName
+          f.selfByValue = m.sourceLang == "go" and r.kind == xnkParameter and
+                          r.paramType.isSome and
+                          r.paramType.get.kind notin {xnkPointerType, xnkReferenceType}
           ti.methods.add f
           continue
       m.addFreeFn m.newFn(fkFree, nil, d.methodName, m.paramsOf(d.mparams, false),
@@ -705,7 +721,7 @@ proc copyFn(f: FnInfo, owner: TypeInfo): FnInfo =
   result = FnInfo(src: f.src, name: f.name, kind: f.kind, owner: owner,
                   params: f.params, ret: f.ret, body: f.body,
                   initializers: f.initializers, node: f.node, inherited: true,
-                  selfName: f.selfName)
+                  selfName: f.selfName, selfByValue: f.selfByValue)
 
 proc flatten(m: Model, ti: TypeInfo, depth = 0) =
   ## Copy every base class's fields and non-overridden methods into `ti`, and
