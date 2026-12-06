@@ -720,6 +720,12 @@ proc analyzeReferences(a: Analyzer, node: XLangNode) =
   of xnkThrowStmt:
     a.analyzeReferences(node.throwExpr)
 
+  of xnkExpressionStmt:
+    a.analyzeReferences(node.exprStmtExpr)
+
+  of xnkDeleteStmt:
+    a.analyzeReferences(node.deleteTarget)
+
   of xnkRaiseStmt:
     a.analyzeReferencesOption(node.raiseExpr)
 

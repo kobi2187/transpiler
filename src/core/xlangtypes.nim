@@ -448,7 +448,7 @@ type
     of xnkThrowStmt:
       throwExpr*: XLangNode
     of xnkExpressionStmt:
-      expr*: XLangNode  # Expression used as a statement
+      exprStmtExpr*: XLangNode  # Expression used as a statement
     of xnkDeleteStmt:
       deleteTarget*: XLangNode  # Target to delete (property, array element, etc.)
     of xnkAssertStmt:

@@ -1146,11 +1146,11 @@ proc convertExpressionStatement(node: JsonNode): JsonNode =
   ## Convert TypeScript expression statement to XLang xnkExpressionStmt
   result = %* {
     "kind": "xnkExpressionStmt",
-    "expr": %* {"kind": "xnkNoneLit"}
+    "exprStmtExpr": %* {"kind": "xnkNoneLit"}
   }
 
   if node.hasKey("expression"):
-    result["expr"] = convertNode(node["expression"])
+    result["exprStmtExpr"] = convertNode(node["expression"])
 
 proc convertEmptyStatement(node: JsonNode): JsonNode =
   ## Convert TypeScript empty statement (;) to XLang xnkEmptyStmt

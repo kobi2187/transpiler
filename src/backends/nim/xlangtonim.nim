@@ -1135,6 +1135,7 @@ proc unaryOpToNim(op: UnaryOp): string =
   of opSpread: "..."         # May need lowering
   of opIndexFromEnd: "^"     # Nim uses same syntax for backIndex
   of opChannelReceive: "recv" # Go channel receive, needs lowering to channel lib
+  of opDelete: "delete"      # JS delete, needs lowering
 
 proc conv_xnkBinaryExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
   result = newNimNode(nnkInfix)

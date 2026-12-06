@@ -102,6 +102,7 @@ proc unaryOpStr(op: UnaryOp): string =
   of opSpread: "..."
   of opIndexFromEnd: "^"
   of opChannelReceive: "<-"
+  of opDelete: "delete"
 
 # =============================================================================
 # Main Print Function
@@ -417,6 +418,12 @@ proc printNode(node: XLangNode, indent: int): string =
 
   of xnkThrowStmt:
     result = i & "throw " & printNode(node.throwExpr, 0)
+
+  of xnkExpressionStmt:
+    result = i & printNode(node.exprStmtExpr, 0)
+
+  of xnkDeleteStmt:
+    result = i & "delete " & printNode(node.deleteTarget, 0)
 
   of xnkRaiseStmt:
     result = i & "raise"

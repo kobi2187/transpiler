@@ -135,6 +135,10 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     discard  # label is Option[string], not a node
   of xnkThrowStmt:
     visit node.throwExpr, p
+  of xnkExpressionStmt:
+    visit node.exprStmtExpr, p
+  of xnkDeleteStmt:
+    visit node.deleteTarget, p
   of xnkAssertStmt:
     visit node.assertCond, p
     if node.assertMsg.isSome(): visit node.assertMsg.get, p
