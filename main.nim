@@ -23,6 +23,7 @@ type
     useStdout*: bool
     sameDir*: bool
     xlangOutput*: bool
+    targetLang*: string    ## "nim" or "tuck"
 
 # =============================================================================
 # File Collection Helpers
@@ -63,11 +64,12 @@ proc collectXljsFiles(path: string): seq[string] =
 # =============================================================================
 
 proc parseTargetLanguage(langStr: string): string =
-  ## Validate target language (currently only nim)
+  ## Validate the target language
   case langStr.toLowerAscii()
   of "nim": "nim"
+  of "tuck": "tuck"
   else:
-    quit("Unknown target language: " & langStr & "\nSupported: nim")
+    quit("Unknown target language: " & langStr & "\nSupported: nim, tuck")
 
 proc initDefaultOptions(): CliOptions =
   ## Create default CLI options
@@ -80,7 +82,8 @@ proc initDefaultOptions(): CliOptions =
     outputJson: false,
     useStdout: false,
     sameDir: false,
-    xlangOutput: false
+    xlangOutput: false,
+    targetLang: "nim"
   )
 
 proc applyArgument(opts: var CliOptions, arg: string) =
@@ -93,7 +96,7 @@ proc applyOption(opts: var CliOptions, key, val: string) =
   of "out", "o", "output": opts.outputDir = val
   of "verbose", "v": opts.verbose = true
   of "skip-transforms": opts.skipTransforms = true
-  of "target-lang", "t": discard parseTargetLanguage(val)  # Validate but ignore (only nim supported)
+  of "target-lang", "t": opts.targetLang = parseTargetLanguage(val)
   of "output-json", "j": opts.outputJson = true
   of "stdout", "s": opts.useStdout = true
   of "same-dir", "d": opts.sameDir = true
@@ -184,8 +187,8 @@ proc printOutputMode(sameDir: bool, outputDir, inputRoot: string) =
     if inputRoot != "":
       echo "Input root: ", inputRoot
 
-proc printTargetLanguage() =
-  echo "Target language: nim"
+proc printTargetLanguage(lang: string) =
+  echo "Target language: ", lang
 
 proc printTransformStatus(skipTransforms: bool) =
   if skipTransforms:
@@ -201,7 +204,7 @@ proc printVerboseConfig(opts: CliOptions, fileCount: int) =
   ## Print verbose configuration info
   printFileCount(fileCount)
   printOutputMode(opts.sameDir, opts.outputDir, opts.inputRoot)
-  printTargetLanguage()
+  printTargetLanguage(opts.targetLang)
   printTransformStatus(opts.skipTransforms)
   printJsonStatus(opts.outputJson)
 
@@ -219,7 +222,8 @@ proc buildPipelineConfig(opts: CliOptions): PipelineConfig =
     outputJson: opts.outputJson,
     useStdout: opts.useStdout,
     sameDir: opts.sameDir,
-    xlangOutput: opts.xlangOutput
+    xlangOutput: opts.xlangOutput,
+    targetLang: opts.targetLang
   )
 
 # =============================================================================

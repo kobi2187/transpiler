@@ -16,6 +16,8 @@ import semantic/semantic_analysis
 import main_steps
 import backends/nim/nim_backend
 import backends/nim/nim_constants
+import backends/tuck/tuck_backend
+import transforms/tuck_passes
 
 type
   PipelineConfig* = object
@@ -29,6 +31,7 @@ type
     useStdout*: bool
     sameDir*: bool
     xlangOutput*: bool
+    targetLang*: string   ## "nim" (default) or "tuck"
 
   PipelineResult* = object
     ## Result of running the pipeline
@@ -59,8 +62,9 @@ proc newTranspilationPipeline*(config: PipelineConfig): TranspilationPipeline =
     result.transformManager = newFixedPointTransformer()
     result.transformManager.errorCollector = result.errorCollector
 
-    # Get transform IDs for Nim
-    let transformIDs = nimDefaultPassIDs
+    # The target picks its lowering passes
+    let transformIDs = if config.targetLang == "tuck": tuckDefaultPassIDs
+                       else: nimDefaultPassIDs
 
     # Load transforms from global registry
     var transforms: seq[TransformPass] = @[]
@@ -71,10 +75,61 @@ proc newTranspilationPipeline*(config: PipelineConfig): TranspilationPipeline =
     result.transformManager.addTransforms(transforms)
 
     if config.verbose:
-      echo "DEBUG: Registered ", transforms.len, " transform passes for nim"
+      echo "DEBUG: Registered ", transforms.len, " transform passes for ",
+           (if config.targetLang.len > 0: config.targetLang else: "nim")
+
+proc runTuck(pipeline: TranspilationPipeline): PipelineResult =
+  ## The pipeline for the Tuck target: parse, analyse, lower with the Tuck
+  ## passes, emit. The Nim-only steps (enum renaming, Nim identifier
+  ## sanitization, generic syntax, primitive type mapping) do not run: the
+  ## Tuck backend shapes names and types itself.
+  result = PipelineResult(success: false, errors: @[])
+  let inputFile = pipeline.config.inputFile
+  let verbose = pipeline.config.verbose
+  echo "=== Processing: ", inputFile, " ==="
+  var xlangAst: XLangNode
+  try:
+    xlangAst = stepParseXLang(inputFile, pipeline.errorCollector, verbose)
+  except Exception as e:
+    result.errors.add("Failed to parse input file: " & e.msg)
+    return
+  var semanticInfo: SemanticInfo
+  try:
+    semanticInfo = analyzeProgram(xlangAst, @TuckKeywords & @TuckHostKeywords)
+  except Exception as e:
+    result.errors.add("Semantic analysis failed: " & e.msg)
+    return
+  if not pipeline.config.skipTransforms:
+    try:
+      stepTransformPasses(xlangAst, semanticInfo, pipeline.transformManager,
+                          inputFile, "tuck", pipeline.infiniteLoopFiles, verbose,
+                          pipeline.config.xlangOutput)
+    except Exception as e:
+      result.errors.add("Transformation pipeline failed: " & e.msg)
+      return
+  if pipeline.config.xlangOutput:
+    # the lowered tree, for debugging; opt-in so it never overwrites a
+    # source `.xlang` of the same name
+    let xlangTextPath = inputFile.changeFileExt("lowered.xlang")
+    writeFile(xlangTextPath, printXlang(xlangAst))
+    echo "✓ Generated lowered XLang text: ", xlangTextPath
+  try:
+    let code = generateTuck(xlangAst, inputFile)
+    let path = tuckOutputPath(xlangAst, inputFile, pipeline.config.outputDir,
+                              pipeline.config.inputRoot, pipeline.config.sameDir)
+    writeTuck(code, path, pipeline.config.useStdout, verbose)
+    if not pipeline.config.useStdout: echo "✓ Generated Tuck: ", path
+    result.generatedCode = code
+  except Exception as e:
+    result.errors.add("Code generation failed: " & e.msg)
+    return
+  result.success = true
+  result.xlangAst = xlangAst
 
 proc run*(pipeline: TranspilationPipeline): PipelineResult =
   ## Run the complete transpilation pipeline for a single file
+  if pipeline.config.targetLang == "tuck":
+    return pipeline.runTuck()
   result = PipelineResult(success: false, errors: @[])
   let inputFile = pipeline.config.inputFile
   let verbose = pipeline.config.verbose

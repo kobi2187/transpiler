@@ -53,6 +53,10 @@ import passes/delegate_to_proc_type
 import passes/normalize_operators
 import passes/record_to_struct
 import passes/record_with_to_block
+import passes/to_tuck/tuck_for_loop
+import passes/to_tuck/tuck_dowhile
+import passes/to_tuck/tuck_interface
+import passes/to_tuck/tuck_property
 
 # Import draft/untested transforms
 import passes/from_python/with_to_defer
@@ -147,6 +151,14 @@ proc loadExternalTransforms*() =
   globalTransformRegistry[tpRecordToStruct] = newTransformPass(tpRecordToStruct, toClosure(transformRecordToStruct), @[xnkExternal_Record])
   globalTransformRegistry[tpRecordWithToBlock] = newTransformPass(tpRecordWithToBlock, toClosure(transformRecordWithToBlock), @[xnkExternal_RecordWith])
 
+proc loadTuckTransforms*() =
+  ## Lowerings shaped for the Tuck target, where a shared pass's output does
+  ## not fit Tuck (see each pass's header).
+  globalTransformRegistry[tpTuckForLoop] = newTransformPass(tpTuckForLoop, toClosure(transformTuckForLoop), @[xnkExternal_ForStmt])
+  globalTransformRegistry[tpTuckDoWhile] = newTransformPass(tpTuckDoWhile, toClosure(transformTuckDoWhile), @[xnkExternal_DoWhile, xnkDoWhileStmt])
+  globalTransformRegistry[tpTuckInterface] = newTransformPass(tpTuckInterface, toClosure(transformTuckInterface), @[xnkExternal_Interface])
+  globalTransformRegistry[tpTuckProperty] = newTransformPass(tpTuckProperty, toClosure(transformTuckProperty), @[xnkExternal_Property])
+
 proc loadGoTransforms*() =
   ## Load Go-specific transforms (DRAFT - untested)
   globalTransformRegistry[tpGoErrorHandling] = newTransformPass(tpGoErrorHandling, toClosure(transformGoErrorHandling), @[])
@@ -181,6 +193,7 @@ proc initGlobalTransformRegistry*() =
 
   # Load tested, production-ready transforms
   loadExternalTransforms()
+  loadTuckTransforms()
 
   # Load draft transforms (commented out by default - enable as they are tested)
   # loadGoTransforms()

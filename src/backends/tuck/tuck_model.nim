@@ -1,0 +1,758 @@
+## The whole-program model the Tuck emitter works from.
+##
+## Tuck needs things a line-by-line printer cannot know: a call names its
+## arguments after the callee's parameters (`{a: 1, b: 2} add`), an object is
+## constructed by naming every field, a method that implements an interface
+## spells its receiver out (`fn area({self: Circle})`), and there is no
+## inheritance. So before anything is emitted, every declaration in the file is
+## collected here: types with their fields, methods, statics and constructors;
+## free functions; constants. Inheritance is then flattened (a derived object
+## carries copies of its bases' fields and of the methods it does not
+## override) and interface conformance resolved, declared (`implements`) or
+## structural (Go).
+
+import std/[strutils, tables, options]
+import ../../core/xlangtypes
+import tuck_names
+
+# =============================================================================
+# Types
+# =============================================================================
+
+type
+  TKind* = enum
+    tkUnknown   ## not inferable; the emitter falls back to holes
+    tkVoid
+    tkInt       ## every source integer width (see README: deliberately widened)
+    tkFloat     ## f64
+    tkStr       ## str (also source chars)
+    tkBool
+    tkSeq       ## Seq[elem]
+    tkOpt       ## elem?
+    tkNamed     ## a user type: object, interface or enum
+
+  TType* = ref object
+    kind*: TKind
+    elem*: TType   ## tkSeq, tkOpt
+    name*: string  ## tkNamed: the Tuck type name
+
+let
+  tUnknown* = TType(kind: tkUnknown)
+  tVoid* = TType(kind: tkVoid)
+  tInt* = TType(kind: tkInt)
+  tFloat* = TType(kind: tkFloat)
+  tStr* = TType(kind: tkStr)
+  tBool* = TType(kind: tkBool)
+
+proc seqOf*(t: TType): TType = TType(kind: tkSeq, elem: t)
+proc optOf*(t: TType): TType = TType(kind: tkOpt, elem: t)
+proc named*(name: string): TType = TType(kind: tkNamed, name: name)
+
+proc isKnown*(t: TType): bool =
+  ## Fully known: no unknown anywhere inside.
+  if t.isNil: return false
+  case t.kind
+  of tkUnknown: false
+  of tkSeq, tkOpt: t.elem.isKnown
+  else: true
+
+proc isNumeric*(t: TType): bool = not t.isNil and t.kind in {tkInt, tkFloat}
+
+proc `$`*(t: TType): string =
+  ## Tuck spelling. Unknown renders as `int` only where a caller has decided a
+  ## guess is acceptable; callers check `isKnown` first.
+  if t.isNil: return "int"
+  case t.kind
+  of tkUnknown: "int"
+  of tkVoid: "void"
+  of tkInt: "int"
+  of tkFloat: "f64"
+  of tkStr: "str"
+  of tkBool: "bool"
+  of tkSeq: "Seq[" & $t.elem & "]"
+  of tkOpt: $t.elem & "?"
+  of tkNamed: t.name
+
+proc sameType*(a, b: TType): bool =
+  if a.isNil or b.isNil: return false
+  if a.kind != b.kind: return false
+  case a.kind
+  of tkSeq, tkOpt: sameType(a.elem, b.elem)
+  of tkNamed: a.name == b.name
+  else: true
+
+# =============================================================================
+# Declarations
+# =============================================================================
+
+type
+  ParamInfo* = object
+    src*: string        ## source name
+    name*: string       ## Tuck name
+    typ*: TType
+    default*: XLangNode ## nil when the parameter has none
+
+  FnKind* = enum
+    fkFree      ## a module-level fn
+    fkMethod    ## an instance method: a member fn of its object
+    fkStatic    ## a static method: emitted as a module-level fn
+    fkCtor      ## a constructor: emitted as `fn newT(...) -> T`
+
+  FnInfo* = ref object
+    src*: string
+    name*: string           ## Tuck name: member name for methods, module name otherwise
+    kind*: FnKind
+    owner*: TypeInfo        ## the declaring type for methods/statics/ctors
+    params*: seq[ParamInfo]
+    ret*: TType
+    body*: XLangNode        ## nil: abstract, an interface member, or external
+    initializers*: seq[XLangNode]
+    node*: XLangNode
+    io*: bool               ## needs `[io]`; settled by the effect fixpoint
+    inherited*: bool        ## a copy flattened in from a base class
+    implementsIface*: bool  ## implements an interface member
+    selfName*: string       ## the receiver's own name (Go `func (r Rect)`), read as `self`
+
+  FieldInfo* = object
+    src*: string
+    name*: string
+    typ*: TType
+    init*: XLangNode        ## nil when the field has no initializer
+
+  TypeKind* = enum
+    tyObject, tyInterface, tyEnum
+
+  TypeInfo* = ref object
+    src*: string
+    name*: string
+    kind*: TypeKind
+    node*: XLangNode
+    fields*: seq[FieldInfo]
+    methods*: seq[FnInfo]
+    statics*: seq[FnInfo]
+    ctors*: seq[FnInfo]
+    baseNames*: seq[string]       ## source names of bases, as written
+    parent*: TypeInfo             ## the base class, if it is one we know
+    ifaces*: seq[TypeInfo]        ## interfaces satisfied (declared, inherited or structural)
+    enumMembers*: seq[tuple[src, name: string]]
+    staticVars*: seq[string]      ## mutable statics: unsupported, reported
+    flattened: bool
+
+  ConstInfo* = object
+    src*: string
+    name*: string
+    typ*: TType
+    value*: XLangNode
+    owner*: TypeInfo              ## nil for module constants
+
+  Model* = ref object
+    sourceLang*: string
+    fileName*: string
+    types*: OrderedTable[string, TypeInfo]        ## by source name
+    aliases*: Table[string, XLangNode]            ## source alias name → target type
+    fns*: OrderedTable[string, seq[FnInfo]]       ## free fns by source name, overloads in order
+    consts*: OrderedTable[string, ConstInfo]      ## module consts by source name
+    classConsts*: Table[string, ConstInfo]        ## "Type.field" → lifted const
+    topLevelStmts*: seq[XLangNode]                ## script code outside any fn
+    globals*: seq[XLangNode]                      ## module mutable vars (unsupported)
+    taken*: NameSet                               ## every module-level Tuck name
+    warnings*: seq[string]
+
+proc newModel*(): Model =
+  result = Model()
+  for n in TuckStdFnNames: result.taken.incl n
+
+# =============================================================================
+# Type mapping
+# =============================================================================
+
+const
+  IntNames = ["int", "int8", "int16", "int32", "int64", "uint", "uint8",
+              "uint16", "uint32", "uint64", "uintptr", "long", "short",
+              "byte", "sbyte", "ushort", "ulong", "Int", "Int8", "Int16",
+              "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+              "Integer", "Long", "Short", "Byte", "i8", "i16", "i32", "i64",
+              "u8", "u16", "u32", "u64", "isize", "usize", "nint", "nuint",
+              "BigInteger", "bigint", "Int32Array", "size_t"]
+  FloatNames = ["float", "double", "float32", "float64", "decimal", "f32",
+                "f64", "Float", "Double", "Decimal", "Single", "number",
+                "Number", "real", "Float32", "Float64", "CGFloat"]
+  StrNames = ["string", "String", "str", "char", "Char", "Character", "rune",
+              "cstring", "System.String", "CharSequence", "StringBuilder"]
+  BoolNames = ["bool", "boolean", "Boolean", "Bool"]
+  VoidNames = ["void", "None", "Void", "Unit", "unit", "()", "NoneType"]
+  SeqNames = ["List", "list", "IList", "ArrayList", "LinkedList",
+              "IEnumerable", "ICollection", "IReadOnlyList", "Collection",
+              "Array", "seq", "Seq", "Vec", "vector", "Iterable", "Sequence",
+              "MutableList", "Slice", "Span", "ReadOnlySpan", "ImmutableArray"]
+  OptNames = ["Optional", "Option", "Nullable", "Maybe"]
+
+proc lastSegment(name: string): string =
+  ## `System.Collections.Generic.List` → `List`.
+  let i = name.rfind('.')
+  if i >= 0: name[i + 1 .. ^1] else: name
+
+proc mapType*(m: Model, t: XLangNode): TType
+
+proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
+  var name = rawName.strip
+  # `T?`, `T[]`, `[]T`: some parsers keep these in the name
+  if name.endsWith("?"):
+    return m.mapNamed(name[0 .. ^2], args)
+  if name.endsWith("[]"):
+    return seqOf(m.mapNamed(name[0 .. ^3], @[]))
+  if name.startsWith("[]"):
+    return seqOf(m.mapNamed(name[2 .. ^1], @[]))
+  if name.startsWith("*") or name.startsWith("&"):
+    return m.mapNamed(name[1 .. ^1], args)
+  let short = name.lastSegment
+  if name in IntNames or short in IntNames: return tInt
+  if name in FloatNames or short in FloatNames: return tFloat
+  if name in StrNames or short in StrNames: return tStr
+  if name in BoolNames or short in BoolNames: return tBool
+  if name in VoidNames or short in VoidNames: return tVoid
+  if short in SeqNames:
+    return seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+  if short in OptNames and args.len > 0:
+    return m.mapType(args[0])   # nullability is not modelled; see README
+  if name in m.types: return named(m.types[name].name)
+  if short in m.types: return named(m.types[short].name)
+  if name in m.aliases: return m.mapType(m.aliases[name])
+  tUnknown
+
+proc mapType*(m: Model, t: XLangNode): TType =
+  ## A source type node as a Tuck type. Integers of every width map to `int`
+  ## and floats to `f64`: mixing widths is an error in Tuck, and a translation
+  ## that type-checks is worth more than one that keeps `int32`.
+  if t.isNil: return tUnknown
+  case t.kind
+  of xnkNamedType: m.mapNamed(t.typeName, @[])
+  of xnkIdentifier: m.mapNamed(t.identName, @[])
+  of xnkGenericType:
+    var args = t.genericArgs
+    m.mapNamed(t.genericTypeName, args)
+  of xnkGenericName: m.mapNamed(t.genericNameIdentifier, t.genericNameArgs)
+  of xnkArrayType: seqOf(m.mapType(t.elementType))
+  of xnkPointerType, xnkReferenceType: m.mapType(t.referentType)
+  of xnkQualifiedName: m.mapType(t.qualifiedRight)
+  of xnkDistinctType: m.mapType(t.distinctBaseType)
+  of xnkUnionType:
+    # `T | None` and friends: the non-void member
+    for u in t.unionTypes:
+      let mt = m.mapType(u)
+      if mt.kind != tkVoid: return mt
+    tUnknown
+  else: tUnknown
+
+proc typeOfDecl*(m: Model, srcName: string): TypeInfo =
+  m.types.getOrDefault(srcName.lastSegment, nil)
+
+proc typeByTuckName*(m: Model, name: string): TypeInfo =
+  for ti in m.types.values:
+    if ti.name == name: return ti
+
+proc userType*(m: Model, t: TType): TypeInfo =
+  ## The user type a Tuck type names, if any.
+  if t.isNil or t.kind != tkNamed: return nil
+  m.typeByTuckName(t.name)
+
+# =============================================================================
+# Member lookup
+# =============================================================================
+
+proc findField*(ti: TypeInfo, src: string): int =
+  ## Index of field `src` (source name, case-sensitive then -insensitive), or -1.
+  if ti.isNil: return -1
+  for i, f in ti.fields:
+    if f.src == src: return i
+  for i, f in ti.fields:
+    if cmpIgnoreCase(f.src, src) == 0: return i
+  -1
+
+proc findMethods*(ti: TypeInfo, src: string): seq[FnInfo] =
+  if ti.isNil: return
+  for f in ti.methods:
+    if f.src == src: result.add f
+  if result.len == 0:
+    for f in ti.methods:
+      if cmpIgnoreCase(f.src, src) == 0: result.add f
+
+proc findStatics*(ti: TypeInfo, src: string): seq[FnInfo] =
+  if ti.isNil: return
+  for f in ti.statics:
+    if f.src == src: result.add f
+  if result.len == 0:
+    for f in ti.statics:
+      if cmpIgnoreCase(f.src, src) == 0: result.add f
+
+proc pickOverload*(cands: seq[FnInfo], argc: int): FnInfo =
+  ## The overload taking `argc` arguments (defaults may make up the
+  ## difference), or nil.
+  for f in cands:
+    if f.params.len == argc: return f
+  for f in cands:
+    var required = 0
+    for p in f.params:
+      if p.default.isNil: inc required
+    if argc >= required and argc <= f.params.len: return f
+  nil
+
+# =============================================================================
+# Collection
+# =============================================================================
+
+proc paramsOf(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
+  var names: NameSet
+  names.incl "self"
+  for i, p in ps:
+    if p.kind != xnkParameter: continue
+    if dropSelf and i == 0 and p.paramName in ["self", "cls", "this"]: continue
+    let t = if p.paramType.isSome: m.mapType(p.paramType.get) else: tUnknown
+    var base = valueName(p.paramName)
+    if base in TuckStdFnNames: base = base & "Value"
+    result.add ParamInfo(src: p.paramName,
+                         name: names.fresh(base),
+                         typ: t,
+                         default: if p.defaultValue.isSome: p.defaultValue.get else: nil)
+
+proc retOf(m: Model, r: Option[XLangNode]): TType =
+  if r.isNone: return tVoid
+  let n = r.get
+  if n.kind == xnkTupleExpr or n.kind == xnkTupleType:
+    return tUnknown   # multiple results: unsupported, reported where used
+  m.mapType(n)
+
+proc declareType(m: Model, node: XLangNode, kind: TypeKind, src: string) =
+  if src.len == 0 or src in m.types: return
+  var name = typeName(src)
+  name = m.taken.fresh(name)
+  m.types[src] = TypeInfo(src: src, name: name, kind: kind, node: node)
+
+proc declareTypes(m: Model, decls: seq[XLangNode]) =
+  ## First pass: every type name, so field and parameter types resolve
+  ## regardless of declaration order. Nested types are lifted.
+  for d in decls:
+    case d.kind
+    of xnkNamespace: m.declareTypes(d.namespaceBody)
+    of xnkModule: m.declareTypes(d.moduleBody)
+    of xnkClassDecl, xnkStructDecl:
+      m.declareType(d, tyObject, d.typeNameDecl)
+      m.declareTypes(d.members)
+    of xnkInterfaceDecl:
+      m.declareType(d, tyInterface, d.typeNameDecl)
+    of xnkExternal_Interface:
+      m.declareType(d, tyInterface, d.extInterfaceName)
+    of xnkExternal_Record:
+      discard
+    of xnkEnumDecl:
+      m.declareType(d, tyEnum, d.enumName)
+    of xnkTypeAlias:
+      m.aliases[d.aliasName] = d.aliasTarget
+    of xnkTypeDecl:
+      if d.typeDefBody != nil:
+        m.aliases[d.typeDefName] = d.typeDefBody
+    else: discard
+
+proc baseNameOf(t: XLangNode): string =
+  case t.kind
+  of xnkNamedType: t.typeName.lastSegment
+  of xnkIdentifier: t.identName.lastSegment
+  of xnkGenericType: t.genericTypeName.lastSegment
+  of xnkGenericName: t.genericNameIdentifier.lastSegment
+  of xnkQualifiedName: baseNameOf(t.qualifiedRight)
+  else: ""
+
+proc isConstLiteral(n: XLangNode): bool =
+  ## A value Tuck accepts after `const`: a literal, or arithmetic/negation
+  ## over literals.
+  if n.isNil: return false
+  case n.kind
+  of xnkIntLit, xnkFloatLit, xnkStringLit, xnkBoolLit, xnkCharLit: true
+  of xnkUnaryExpr: n.unaryOp in {opNegate, opUnaryPlus} and n.unaryOperand.isConstLiteral
+  of xnkBinaryExpr:
+    n.binaryOp in {opAdd, opSub, opMul} and n.binaryLeft.isConstLiteral and
+      n.binaryRight.isConstLiteral
+  else: false
+
+proc literalType(n: XLangNode): TType =
+  if n.isNil: return tUnknown
+  case n.kind
+  of xnkIntLit: tInt
+  of xnkFloatLit: tFloat
+  of xnkStringLit, xnkCharLit: tStr
+  of xnkBoolLit: tBool
+  of xnkUnaryExpr: literalType(n.unaryOperand)
+  of xnkBinaryExpr:
+    let l = literalType(n.binaryLeft)
+    let r = literalType(n.binaryRight)
+    if l.kind == tkFloat or r.kind == tkFloat: tFloat else: l
+  else: tUnknown
+
+proc addConst(m: Model, src: string, typ: Option[XLangNode], value: XLangNode,
+              owner: TypeInfo) =
+  var t = if typ.isSome: m.mapType(typ.get) else: literalType(value)
+  if not t.isKnown: t = literalType(value)
+  let base = if owner.isNil: valueName(src)
+             else: valueName(owner.name) & typeName(src)
+  let ci = ConstInfo(src: src, name: m.taken.fresh(base), typ: t, value: value,
+                     owner: owner)
+  if owner.isNil: m.consts[src] = ci
+  else: m.classConsts[owner.src & "." & src] = ci
+
+proc newFn(m: Model, kind: FnKind, owner: TypeInfo, src: string,
+           params: seq[ParamInfo], ret: TType, body: XLangNode,
+           node: XLangNode): FnInfo =
+  FnInfo(src: src, kind: kind, owner: owner, params: params, ret: ret,
+         body: body, node: node)
+
+proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode)
+
+proc collectProperty(m: Model, ti: TypeInfo, p: XLangNode) =
+  ## An auto-property is a field. A computed one is a getter (and setter)
+  ## member fn; reads and writes of it are rewritten to calls by the emitter.
+  let t = if p.extPropType.isSome: m.mapType(p.extPropType.get) else: tUnknown
+  let auto = p.extPropGetterBody.isNone and p.extPropSetterBody.isNone
+  if p.extPropIsStatic:
+    if p.extPropInitializer.isSome and p.extPropInitializer.get.isConstLiteral and
+       not p.extPropHasSetter:
+      m.addConst(p.extPropName, p.extPropType, p.extPropInitializer.get, ti)
+    else:
+      ti.staticVars.add p.extPropName
+    return
+  if auto:
+    ti.fields.add FieldInfo(src: p.extPropName, typ: t,
+                            init: if p.extPropInitializer.isSome: p.extPropInitializer.get else: nil)
+    return
+  if p.extPropGetterBody.isSome:
+    var body = p.extPropGetterBody.get
+    if body.kind != xnkBlockStmt:
+      body = XLangNode(kind: xnkBlockStmt,
+                       blockBody: @[XLangNode(kind: xnkReturnStmt, returnExpr: some(body))])
+    ti.methods.add m.newFn(fkMethod, ti, p.extPropName, @[], t, body, p)
+  if p.extPropSetterBody.isSome:
+    var body = p.extPropSetterBody.get
+    if body.kind != xnkBlockStmt:
+      body = XLangNode(kind: xnkBlockStmt, blockBody: @[body])
+    let prm = ParamInfo(src: "value", name: "value", typ: t)
+    ti.methods.add m.newFn(fkMethod, ti, "set" & p.extPropName, @[prm], tVoid, body, p)
+
+proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
+  case mem.kind
+  of xnkFieldDecl:
+    if mem.fieldName.len == 0:
+      # Go embedding (`struct { Address }`): flattened like a base class
+      let b = baseNameOf(mem.fieldType)
+      if b.len > 0: ti.baseNames.add b
+      return
+    if mem.fieldIsStatic:
+      let init = if mem.fieldInitializer.isSome: mem.fieldInitializer.get else: nil
+      if mem.fieldIsFinal and init.isConstLiteral:
+        m.addConst(mem.fieldName, some(mem.fieldType), init, ti)
+      else:
+        ti.staticVars.add mem.fieldName
+      return
+    ti.fields.add FieldInfo(src: mem.fieldName, typ: m.mapType(mem.fieldType),
+                            init: if mem.fieldInitializer.isSome: mem.fieldInitializer.get else: nil)
+  of xnkConstDecl:
+    if mem.initializer.isSome:
+      m.addConst(mem.declName, mem.declType, mem.initializer.get, ti)
+  of xnkVarDecl, xnkLetDecl:
+    # a field written as a variable declaration (some parsers)
+    let t = if mem.declType.isSome: m.mapType(mem.declType.get)
+            elif mem.initializer.isSome: literalType(mem.initializer.get)
+            else: tUnknown
+    ti.fields.add FieldInfo(src: mem.declName, typ: t,
+                            init: if mem.initializer.isSome: mem.initializer.get else: nil)
+  of xnkFuncDecl:
+    if mem.funcName == "__init__":
+      # Python's initializer is the constructor
+      ti.ctors.add m.newFn(fkCtor, ti, mem.funcName,
+                           m.paramsOf(mem.params, dropSelf = true), named(ti.name),
+                           mem.body, mem)
+      return
+    let kind = if mem.funcIsStatic: fkStatic else: fkMethod
+    let f = m.newFn(kind, ti, mem.funcName,
+                    m.paramsOf(mem.params, dropSelf = kind == fkMethod),
+                    m.retOf(mem.returnType), mem.body, mem)
+    if kind == fkStatic: ti.statics.add f else: ti.methods.add f
+  of xnkMethodDecl:
+    let f = m.newFn(if mem.methodIsStatic: fkStatic else: fkMethod, ti,
+                    mem.methodName, m.paramsOf(mem.mparams, dropSelf = true),
+                    m.retOf(mem.mreturnType), mem.mbody, mem)
+    if f.kind == fkStatic: ti.statics.add f else: ti.methods.add f
+  of xnkConstructorDecl:
+    ti.ctors.add m.newFn(fkCtor, ti, "new", m.paramsOf(mem.constructorParams, false),
+                         named(ti.name), mem.constructorBody, mem)
+    ti.ctors[^1].initializers = mem.constructorInitializers
+  of xnkExternal_Property:
+    m.collectProperty(ti, mem)
+  of xnkClassDecl, xnkStructDecl, xnkInterfaceDecl, xnkEnumDecl,
+     xnkExternal_Interface:
+    discard   # lifted by declareTypes / collectDecls
+  of xnkBlockStmt:
+    for x in mem.blockBody: m.collectMember(ti, x)
+  of xnkComment, xnkEmptyStmt, xnkPassStmt, xnkDecorator, xnkAttribute,
+     xnkDestructorDecl:
+    discard
+  else:
+    m.warnings.add "member of " & ti.src & " not translated: " & $mem.kind
+
+proc collectDecls(m: Model, decls: seq[XLangNode])
+
+proc collectType(m: Model, d: XLangNode, src: string) =
+  let ti = m.types.getOrDefault(src, nil)
+  if ti.isNil: return
+  case d.kind
+  of xnkClassDecl, xnkStructDecl:
+    for b in d.baseTypes:
+      let n = baseNameOf(b)
+      if n.len > 0: ti.baseNames.add n
+    for mem in d.members: m.collectMember(ti, mem)
+    # nested types are lifted to module level; nothing else is
+    var nested: seq[XLangNode]
+    for mem in d.members:
+      if mem.kind in {xnkClassDecl, xnkStructDecl, xnkInterfaceDecl, xnkEnumDecl,
+                      xnkExternal_Interface}:
+        nested.add mem
+    m.collectDecls(nested)
+  of xnkInterfaceDecl:
+    for b in d.baseTypes:
+      let n = baseNameOf(b)
+      if n.len > 0: ti.baseNames.add n
+    for mem in d.members:
+      if mem.kind == xnkFieldDecl and mem.fieldName.len == 0:
+        let n = baseNameOf(mem.fieldType)   # Go interface embedding
+        if n.len > 0: ti.baseNames.add n
+      elif mem.kind in {xnkFuncDecl, xnkMethodDecl, xnkExternal_Property}:
+        m.collectMember(ti, mem)
+  of xnkExternal_Interface:
+    for b in d.extInterfaceBaseTypes:
+      let n = baseNameOf(b)
+      if n.len > 0: ti.baseNames.add n
+    for mem in d.extInterfaceMembers: m.collectMember(ti, mem)
+  of xnkEnumDecl:
+    var names: NameSet
+    for em in d.enumMembers:
+      if em.kind == xnkEnumMember:
+        ti.enumMembers.add (em.enumMemberName, names.fresh(enumMemberName(em.enumMemberName)))
+  else: discard
+
+proc addFreeFn(m: Model, f: FnInfo) =
+  m.fns.mgetOrPut(f.src, @[]).add f
+
+proc collectDecls(m: Model, decls: seq[XLangNode]) =
+  for d in decls:
+    case d.kind
+    of xnkNamespace: m.collectDecls(d.namespaceBody)
+    of xnkModule: m.collectDecls(d.moduleBody)
+    of xnkClassDecl, xnkStructDecl, xnkInterfaceDecl:
+      m.collectType(d, d.typeNameDecl)
+    of xnkExternal_Interface: m.collectType(d, d.extInterfaceName)
+    of xnkEnumDecl: m.collectType(d, d.enumName)
+    of xnkFuncDecl:
+      m.addFreeFn m.newFn(fkFree, nil, d.funcName, m.paramsOf(d.params, false),
+                          m.retOf(d.returnType), d.body, d)
+    of xnkMethodDecl:
+      if d.receiver.isSome:
+        # Go: `func (p *Point) Scale(...)` is a method of Point
+        let r = d.receiver.get
+        let tn = if r.kind == xnkParameter and r.paramType.isSome: baseNameOf(
+                   if r.paramType.get.kind in {xnkPointerType, xnkReferenceType}:
+                     r.paramType.get.referentType else: r.paramType.get)
+                 else: ""
+        let ti = m.types.getOrDefault(tn, nil)
+        if ti != nil:
+          let f = m.newFn(fkMethod, ti, d.methodName, m.paramsOf(d.mparams, false),
+                          m.retOf(d.mreturnType), d.mbody, d)
+          if r.kind == xnkParameter: f.selfName = r.paramName
+          ti.methods.add f
+          continue
+      m.addFreeFn m.newFn(fkFree, nil, d.methodName, m.paramsOf(d.mparams, false),
+                          m.retOf(d.mreturnType), d.mbody, d)
+    of xnkConstDecl, xnkLetDecl:
+      if d.initializer.isSome and d.initializer.get.isConstLiteral:
+        m.addConst(d.declName, d.declType, d.initializer.get, nil)
+      else:
+        m.globals.add d
+    of xnkVarDecl:
+      m.globals.add d
+    of xnkImport, xnkImportStmt, xnkFromImportStmt, xnkComment, xnkEmptyStmt,
+       xnkTypeAlias, xnkTypeDecl, xnkPassStmt, xnkExport, xnkExportStmt,
+       xnkAttribute, xnkDecorator, xnkUsingStmt:
+      discard
+    else:
+      m.topLevelStmts.add d
+
+# =============================================================================
+# Inheritance flattening and conformance
+# =============================================================================
+
+proc sameSignature(a, b: FnInfo): bool =
+  a.src == b.src and a.params.len == b.params.len
+
+proc copyFn(f: FnInfo, owner: TypeInfo): FnInfo =
+  result = FnInfo(src: f.src, name: f.name, kind: f.kind, owner: owner,
+                  params: f.params, ret: f.ret, body: f.body,
+                  initializers: f.initializers, node: f.node, inherited: true,
+                  selfName: f.selfName)
+
+proc flatten(m: Model, ti: TypeInfo, depth = 0) =
+  ## Copy every base class's fields and non-overridden methods into `ti`, and
+  ## collect the interfaces it satisfies. Tuck has no inheritance; a derived
+  ## object carrying its base's state and behaviour is the faithful shape.
+  if ti.flattened or depth > 32: return
+  ti.flattened = true
+  var inheritedFields: seq[FieldInfo]
+  var inheritedMethods: seq[FnInfo]
+  for bn in ti.baseNames:
+    let b = m.types.getOrDefault(bn, nil)
+    if b.isNil: continue
+    m.flatten(b, depth + 1)
+    case b.kind
+    of tyObject:
+      if ti.kind == tyObject:
+        if ti.parent.isNil: ti.parent = b
+        for f in b.fields:
+          if ti.findField(f.src) < 0: inheritedFields.add f
+        for bm in b.methods:
+          var overridden = false
+          for own in ti.methods:
+            if own.sameSignature(bm): overridden = true
+          if not overridden: inheritedMethods.add bm.copyFn(ti)
+        for i in b.ifaces:
+          if i notin ti.ifaces: ti.ifaces.add i
+    of tyInterface:
+      if ti.kind == tyInterface:
+        for bm in b.methods:
+          var dup = false
+          for own in ti.methods:
+            if own.sameSignature(bm): dup = true
+          if not dup: inheritedMethods.add bm.copyFn(ti)
+      elif b notin ti.ifaces:
+        ti.ifaces.add b
+    of tyEnum: discard
+  ti.fields = inheritedFields & ti.fields
+  ti.methods = inheritedMethods & ti.methods
+
+proc structurallySatisfies(obj, iface: TypeInfo): bool =
+  if iface.methods.len == 0: return false
+  for im in iface.methods:
+    var found = false
+    for om in obj.methods:
+      if om.src == im.src and om.params.len == im.params.len: found = true
+    if not found: return false
+  true
+
+proc resolveConformance(m: Model) =
+  ## Go satisfies interfaces implicitly; Tuck wants `satisfies I` spelled.
+  ## Elsewhere an object declares its interfaces, and only those count.
+  if m.sourceLang == "go":
+    for obj in m.types.values:
+      if obj.kind != tyObject: continue
+      for iface in m.types.values:
+        if iface.kind == tyInterface and iface notin obj.ifaces and
+           obj.structurallySatisfies(iface):
+          obj.ifaces.add iface
+  # A declared interface the object does not fully implement would make Tuck
+  # refuse the whole object (abstract classes); drop it and say so.
+  for obj in m.types.values:
+    if obj.kind != tyObject: continue
+    var kept: seq[TypeInfo]
+    for iface in obj.ifaces:
+      if iface.methods.len == 0:
+        continue   # a marker interface: nothing to satisfy, nothing to emit
+      if obj.structurallySatisfies(iface):
+        kept.add iface
+      else:
+        m.warnings.add obj.src & " does not implement every member of " &
+                       iface.src & "; `satisfies " & iface.name & "` omitted"
+    obj.ifaces = kept
+    for f in obj.methods:
+      for iface in obj.ifaces:
+        for im in iface.methods:
+          if im.src == f.src and im.params.len == f.params.len:
+            f.implementsIface = true
+            # the implementation must use the contract's parameter names
+            for i in 0 ..< f.params.len:
+              f.params[i].name = im.params[i].name
+
+# =============================================================================
+# Naming
+# =============================================================================
+
+proc assignNames(m: Model) =
+  ## Settle every Tuck name. Module level shares one namespace: free fns,
+  ## statics, constructors and constants. Members are per object.
+  # main first, so it keeps its name
+  for src, fs in m.fns:
+    for f in fs:
+      if f.src in ["main", "Main"] and f.name.len == 0:
+        f.name = m.taken.fresh("main")
+  for ti in m.types.values:
+    for f in ti.statics:
+      if f.src in ["main", "Main"] and "main" notin m.taken:
+        f.name = m.taken.fresh("main")
+  for src, fs in m.fns:
+    for i, f in fs:
+      if f.name.len > 0: continue
+      var base = valueName(f.src)
+      if i > 0: base = base & $f.params.len
+      f.name = m.taken.fresh(base)
+  for ti in m.types.values:
+    for i, f in ti.ctors:
+      var base = "new" & ti.name
+      if i > 0: base = base & $f.params.len
+      f.name = m.taken.fresh(base)
+    for f in ti.statics:
+      if f.name.len > 0: continue
+      # a static keeps its own name unless that is taken at module level
+      let plain = valueName(f.src)
+      f.name = if plain notin m.taken and not m.fns.hasKey(f.src):
+                 m.taken.fresh(plain)
+               else:
+                 m.taken.fresh(valueName(ti.name) & typeName(f.src))
+  # members, once every module-level name is settled: a field shares the
+  # call namespace with module fns, so it steps around them
+  for ti in m.types.values:
+    var members: NameSet
+    for fld in ti.fields.mitems:
+      var base = valueName(fld.src)
+      if base in m.taken: base = base & "Value"
+      fld.name = members.fresh(base)
+    var counts: CountTable[string]
+    for f in ti.methods:
+      counts.inc f.src
+    var seen: CountTable[string]
+    for f in ti.methods:
+      var base = memberName(f.src)
+      seen.inc f.src
+      if counts[f.src] > 1 and seen[f.src] > 1: base = base & $f.params.len
+      f.name = members.fresh(base)
+
+proc build*(file: XLangNode): Model =
+  ## Collect, flatten, conform and name everything in `file`.
+  result = newModel()
+  let m = result
+  var decls: seq[XLangNode]
+  case file.kind
+  of xnkFile:
+    m.sourceLang = file.sourceLang.toLowerAscii
+    m.fileName = file.fileName
+    decls = file.moduleDecls
+  of xnkModule:
+    decls = file.moduleBody
+  else:
+    decls = @[file]
+  m.declareTypes(decls)
+  m.collectDecls(decls)
+  for ti in m.types.values: m.flatten(ti)
+  m.resolveConformance()
+  m.assignNames()
+  # interface members are named by their implementers' contract names
+  for ti in m.types.values:
+    if ti.kind == tyObject:
+      for f in ti.methods:
+        for iface in ti.ifaces:
+          for im in iface.methods:
+            if im.src == f.src and im.params.len == f.params.len:
+              f.name = im.name
