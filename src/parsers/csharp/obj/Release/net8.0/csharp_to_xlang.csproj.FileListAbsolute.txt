@@ -1,0 +1,17 @@
+/tmp/claude-0/s/859147965192/scratchpad/csparser/csharp-to-xlang
+/tmp/claude-0/s/859147965192/scratchpad/csparser/csharp-to-xlang.deps.json
+/tmp/claude-0/s/859147965192/scratchpad/csparser/csharp-to-xlang.runtimeconfig.json
+/tmp/claude-0/s/859147965192/scratchpad/csparser/csharp-to-xlang.dll
+/tmp/claude-0/s/859147965192/scratchpad/csparser/csharp-to-xlang.pdb
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.csproj.AssemblyReference.cache
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.GeneratedMSBuildEditorConfig.editorconfig
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.AssemblyInfoInputs.cache
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.AssemblyInfo.cs
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.csproj.CoreCompileInputs.cache
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.sourcelink.json
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.csproj.CopyComplete
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp-to-xlang.dll
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/refint/csharp-to-xlang.dll
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp-to-xlang.pdb
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/csharp_to_xlang.genruntimeconfig.cache
+/home/user/transpiler/src/parsers/csharp/obj/Release/net8.0/ref/csharp-to-xlang.dll

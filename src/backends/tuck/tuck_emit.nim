@@ -135,6 +135,14 @@ proc lookup(e: Emitter, src: string): Option[Local] =
     if src in e.scopes[i]: return some(e.scopes[i][src])
   none(Local)
 
+proc foldInt(e: Emitter, n: XLangNode): Option[BiggestInt] =
+  ## The value of Go integer constant expression `n`, unless a name in it is
+  ## a local (a local `s1` shadows a package const `s1`).
+  var shadowed = false
+  walkAll(n, proc (k: XLangNode) =
+    if k.kind == xnkIdentifier and e.lookup(k.identName).isSome: shadowed = true)
+  if shadowed: none(BiggestInt) else: e.m.foldGoInt(n)
+
 proc declare(e: Emitter, src: string, typ: TType): string =
   ## A new local for source name `src`. Every local of a fn gets a distinct
   ## Tuck name: lowered loops move declarations out of the blocks that scoped
@@ -264,6 +272,8 @@ proc libCall(e: Emitter, name: string, args: seq[Ex], ret: TType): Ex =
     parts.add ps[i] & ": " & e.asPayload(a).code
   ex("{" & parts.join(", ") & "} " & name, ret, fCall)
 
+proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex
+
 proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   ## Tuck has no uninitialised `var`: every declaration gets a value.
   if t.isNil: return e.hole("default value", tInt)
@@ -274,7 +284,13 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   of tkBool: ex("false", tBool)
   of tkVoid: ex("0", tInt)
   of tkFn: e.hole("nil fn value", t)   # Tuck has no absent fn
-  of tkSeq: Ex(code: "[]", typ: t, form: fEmptyList)
+  of tkSeq:
+    if t.size != nil and depth < 8:
+      # Go `var a [N]T`: N zero values
+      let n = e.foldInt(t.size)
+      let count = if n.isSome: ex($n.get, tInt) else: e.expr(t.size, tInt)
+      return e.libCall("seqFilled", @[e.defaultValue(t.elem, depth + 1), count], t)
+    Ex(code: "[]", typ: t, form: fEmptyList)
   of tkMap:
     e.useLib "Map"
     Ex(code: "{keys: [], values: []} Map", typ: t, form: fEmptyList)
@@ -335,7 +351,8 @@ proc coerce(e: Emitter, x: Ex, target: TType): Ex =
 
 proc tuckString(s: string): string =
   ## A Tuck string literal. Tuck accepts the escapes \\ \" \n \t \r \0; any
-  ## other control byte is written as nothing (it has no spelling).
+  ## other control byte has no escape, and goes into the literal as itself
+  ## (the lexer takes every byte up to the closing quote).
   result = "\""
   for c in s:
     case c
@@ -345,7 +362,6 @@ proc tuckString(s: string): string =
     of '\t': result.add "\\t"
     of '\r': result.add "\\r"
     of '\0': result.add "\\0"
-    elif c < ' ': discard
     else: result.add c
   result.add "\""
 
@@ -389,7 +405,6 @@ proc floatLiteral(raw: string): string =
 # Forward declarations
 # =============================================================================
 
-proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex
 proc assign(e: Emitter, lhs, rhs: XLangNode)
 proc fnRef(e: Emitter, f: FnInfo): Ex
 proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex
@@ -729,6 +744,42 @@ proc strMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option
 proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
                isStmt: bool): Option[Ex]
 
+proc wrapTo(e: Emitter, x: Ex, t: TType): Ex =
+  ## `x` wrapped to the width of Go int type `t`: masked when unsigned,
+  ## masked and sign-extended when signed. `x` itself when `t` is 64 bits.
+  let (bits, signed) = intWidth(t)
+  if bits >= 64:
+    result = x
+    result.typ = t
+    return
+  e.useImport "bits"
+  let mask = (1'i64 shl bits) - 1
+  if not signed:
+    return ex("{a: " & e.asPayload(x).code & ", b: " & $mask & "} andInt", t, fCall)
+  # signed: shift into the unsigned range, mask, shift back
+  let half = 1'i64 shl (bits - 1)
+  let shifted = ex(e.asOperand(x, 1, false).code & " + " & $half, tInt, fBin, 1)
+  let masked = e.hoist(ex("{a: " & shifted.code & ", b: " & $mask & "} andInt", tInt, fCall))
+  ex(masked.code & " - " & $half, t, fBin, 1)
+
+proc intResult(l, r: Ex): TType =
+  ## The type of Go int arithmetic over `l` and `r`: the sized one, as an
+  ## untyped constant takes the other operand's type.
+  if l.typ.kind == tkInt and l.typ.name.len > 0: l.typ
+  elif r.typ.kind == tkInt and r.typ.name.len > 0: r.typ
+  else: tInt
+
+proc wraps(t: TType, op: BinaryOp): bool =
+  ## Whether Go int arithmetic `op` on `t` can leave `t`'s range. `rune`
+  ## add/sub are left alone: code points never come near the edge, and
+  ## wrapping every `r - '0'` would bury the code.
+  let (bits, signed) = intWidth(t)
+  if bits >= 64: return false
+  case op
+  of opAdd, opSub: not (signed and t.name == "rune")
+  of opMul, opShiftLeft: true
+  else: false
+
 proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
                  isStmt: bool): Option[Ex] =
   ## Free-standing calls every source language has a spelling for.
@@ -989,10 +1040,29 @@ proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
         let r = if xs.form in {fAtom, fChain}: xs else: e.hoist(xs)
         xs = ex(e.asReceiver(r).code & ".push {value: " & v.code & "}", r.typ, fCall)
       return some(xs)
-  of "rune", "byte":
+  of "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32",
+     "uint64", "uintptr", "rune", "byte":
+    # a conversion wraps to the type's width, as Go's does
     if args.len == 1:
-      let x = e.expr(args[0].argOf)
-      if x.typ.kind == tkInt: return some(x)
+      let resT = goIntType(name)
+      let k = e.foldInt(args[0].argOf)
+      if k.isSome:
+        let w = wrapInt(k.get, name).get
+        return some(if w < 0: ex("-" & $(-w), resT) else: ex($w, resT))
+      var x = e.expr(args[0].argOf, tInt)
+      if x.typ.kind == tkFloat:
+        let r = if x.form in {fAtom, fChain}: x else: e.hoist(x)
+        x = ex(r.code & " ~int", tInt, fUnary)
+      if x.typ.kind != tkInt: return none(Ex)
+      let (bits, signed) = intWidth(resT)
+      let (fromBits, fromSigned) = intWidth(x.typ)
+      if bits == 64 or (fromBits < bits and (signed or not fromSigned)) or
+         (fromBits == bits and signed == fromSigned):
+        # every value of the source type fits
+        result = some(x)
+        result.get.typ = resT
+        return
+      return some(e.wrapTo(x, resT))
   of "delete":
     if args.len == 2:
       let m = e.assignTarget(args[0].argOf)
@@ -1289,6 +1359,11 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       else: ((if isF: " /f " else: " /i "), 2)
     if op == opIntDiv and isF:
       return e.hole("floor division of floats", tFloat)
+    if t.kind == tkInt and e.m.sourceLang == "go":
+      let it = intResult(l, r)
+      let res = ex(e.asOperand(l, prec, false).code & sym & e.asOperand(r, prec, true).code,
+                   it, fBin, prec)
+      return (if it.wraps(op): e.wrapTo(res, it) else: res)
     ex(e.asOperand(l, prec, false).code & sym & e.asOperand(r, prec, true).code, t, fBin, prec)
   of opPow:
     return e.mathCall("pow", @[n.binaryLeft, n.binaryRight], expected).get
@@ -1296,14 +1371,28 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
     e.useImport "bits"
     let l = e.asPayload(e.expr(n.binaryLeft, tInt))
     let r = e.asPayload(e.expr(n.binaryRight, tInt))
+    # a shift's type is its left operand's; the others' the sized operand's
+    let it = if op in {opShiftLeft, opShiftRight, opShiftRightUnsigned}:
+               (if l.typ.kind == tkInt: l.typ else: tInt)
+             else: intResult(l, r)
+    let logical = op == opShiftRightUnsigned or
+                  (op == opShiftRight and it.intWidth == (64, false))
     let (fname, second) = case op
       of opBitAnd: ("andInt", "b")
       of opBitOr: ("orInt", "b")
       of opBitXor: ("xorInt", "b")
       of opShiftLeft: ("shiftLeftInt", "by")
-      of opShiftRight: ("shiftRightInt", "by")
-      else: ("shiftRightLogicalInt", "by")
-    ex("{a: " & l.code & ", " & second & ": " & r.code & "} " & fname, tInt, fCall)
+      else: ((if logical: "shiftRightLogicalInt" else: "shiftRightInt"), "by")
+    let res = ex("{a: " & l.code & ", " & second & ": " & r.code & "} " & fname, it, fCall)
+    if e.m.sourceLang == "go" and it.wraps(op): return e.wrapTo(res, it)
+    res
+  of opBitAndNot:
+    # Go `a &^ b`: a with b's bits cleared
+    e.useImport "bits"
+    let l = e.asPayload(e.expr(n.binaryLeft, tInt))
+    let r = e.asPayload(e.expr(n.binaryRight, tInt))
+    let nr = e.hoist(ex("{a: " & r.code & "} notInt", tInt, fCall))
+    ex("{a: " & l.code & ", b: " & nr.code & "} andInt", intResult(l, r), fCall)
   of opRange:
     let l = e.asOperand(e.expr(n.binaryLeft, tInt), 1, false)
     let r = e.asOperand(e.expr(n.binaryRight, tInt), 1, true)
@@ -1327,13 +1416,21 @@ proc unary(e: Emitter, n: XLangNode, expected: TType): Ex =
     let o = if x.form in {fAtom, fChain}: x
             elif x.form in {fCall, fIf}: e.hoist(x)
             else: ex("(" & x.code & ")", x.typ)
-    ex("-" & o.code, x.typ, fUnary)
+    let neg = ex("-" & o.code, x.typ, fUnary)
+    if e.m.sourceLang == "go" and x.typ.kind == tkInt and x.typ.intWidth.bits < 64 and
+       not x.typ.intWidth.signed:
+      return e.wrapTo(neg, x.typ)   # Go `-x` on an unsigned wraps
+    neg
   of opUnaryPlus, opAddressOf, opDereference, opAwait:
     e.expr(n.unaryOperand, expected)
   of opBitNot:
     e.useImport "bits"
     let x = e.asPayload(e.expr(n.unaryOperand, tInt))
-    ex("{a: " & x.code & "} notInt", tInt, fCall)
+    let res = ex("{a: " & x.code & "} notInt", x.typ, fCall)
+    if e.m.sourceLang == "go" and x.typ.kind == tkInt and x.typ.intWidth.bits < 64 and
+       not x.typ.intWidth.signed:
+      return e.wrapTo(res, x.typ)   # Go `^x` on a uint8 is 255 - x
+    res
   of opPreIncrement, opPreDecrement, opPostIncrement, opPostDecrement:
     # in expression position: the update becomes a statement of its own
     let x = e.expr(n.unaryOperand)
@@ -1391,7 +1488,34 @@ proc ifExpr(e: Emitter, n: XLangNode, expected: TType): Ex =
   e.pre.add "  " & v & " = " & y.code
   ex(v, t)
 
+proc denseElements(e: Emitter, elems: seq[XLangNode], expected: TType): seq[XLangNode] =
+  ## Go `[N]T{a, 5: b}`: the elements at their indices, each gap and the
+  ## tail up to N the zero value (nil here; `listLiteral` fills it). The
+  ## elements as they are when a key or N is not a constant.
+  var keyed = false
+  for el in elems:
+    if el.kind == xnkAsgn: keyed = true
+  let size = if expected != nil and expected.size != nil: e.foldInt(expected.size)
+             else: none(BiggestInt)
+  if not keyed and (size.isNone or size.get <= elems.len): return elems
+  var at = 0
+  for el in elems:
+    var v = el
+    if el.kind == xnkAsgn:
+      let k = e.foldInt(el.asgnLeft)
+      if k.isNone or k.get < 0 or k.get > 1_000_000:
+        e.note "an array element keyed by a non-constant index not translated"
+        return elems
+      at = int(k.get)
+      v = el.asgnRight
+    while result.len <= at: result.add nil
+    result[at] = v
+    inc at
+  if size.isSome:
+    while result.len < int(size.get): result.add nil
+
 proc listLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
+  let elems = e.denseElements(elems, expected)
   if elems.len == 0:
     return Ex(code: "[]", typ: if expected != nil and expected.kind == tkSeq: expected
                               else: seqOf(tUnknown), form: fEmptyList)
@@ -1399,7 +1523,8 @@ proc listLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
   var parts: seq[string]
   var t: TType = elemT
   for el in elems:
-    var x = e.expr(el, elemT)
+    var x = if el.isNil: e.defaultValue(if elemT.isNil: tUnknown else: elemT)
+            else: e.expr(el, elemT)
     if elemT != nil: x = e.coerce(x, elemT)
     if x.form == fIf: x = e.hoist(x)
     if t.isNil or not t.isKnown: t = x.typ
@@ -1710,7 +1835,13 @@ proc setterFor(e: Emitter, lhs: XLangNode): (Option[Ex], FnInfo) =
 
 proc unpack(e: Emitter, targets: seq[XLangNode], rhs: XLangNode)
 
+proc exprStmt(e: Emitter, n: XLangNode)
+
 proc assign(e: Emitter, lhs, rhs: XLangNode) =
+  if lhs.isBlank:
+    # Go `_ = x`: only a call's effects remain (`_ = p[1]` is a bounds hint)
+    if rhs.kind == xnkCallExpr: e.exprStmt(rhs)
+    return
   if lhs.kind == xnkTupleExpr:
     e.unpack(lhs.elements, rhs)
     return
@@ -1772,7 +1903,21 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
       e.assign(lhs, XLangNode(kind: xnkBinaryExpr, binaryOp: baseOp,
                               binaryLeft: lhs, binaryRight: n.binaryRight))
       return
+  let saved = e.pre.len
   let target = e.assignTarget(n.binaryLeft)
+  if e.m.sourceLang == "go" and target.typ.kind == tkInt and target.typ.intWidth.bits < 64 and
+     op in {opAddAssign, opSubAssign, opMulAssign, opShiftLeftAssign}:
+    # `h *= prime` on a uint32 wraps: `h = h * prime`, wrapped (see `binary`)
+    let baseOp = case op
+      of opAddAssign: opAdd
+      of opSubAssign: opSub
+      of opMulAssign: opMul
+      else: opShiftLeft
+    if target.typ.wraps(baseOp):
+      e.pre.setLen saved
+      e.assign(n.binaryLeft, XLangNode(kind: xnkBinaryExpr, binaryOp: baseOp,
+                                       binaryLeft: n.binaryLeft, binaryRight: n.binaryRight))
+      return
   var r = e.expr(n.binaryRight, target.typ)
   let isF = target.typ.kind == tkFloat
   if isF: r = e.coerce(r, tFloat)
@@ -1874,7 +2019,6 @@ proc fieldsOf(e: Emitter, rhs: XLangNode, count: int): seq[XLangNode] =
   for f in v.typ.fields:
     result.add XLangNode(kind: xnkMemberAccessExpr, memberExpr: t, memberName: f.name)
 
-proc exprStmt(e: Emitter, n: XLangNode)
 
 proc destructure(e: Emitter, n: XLangNode) =
   ## `q, r := divmod(a, b)` and `a, b := 1, 2`: one declaration per name,
@@ -1954,7 +2098,17 @@ proc exprStmt(e: Emitter, n: XLangNode) =
             binaryLeft: n.unaryOperand,
             binaryRight: XLangNode(kind: xnkIntLit, literalValue: "1")))
           return
+      let saved = e.pre.len
       let x = e.assignTarget(n.unaryOperand)
+      if e.m.sourceLang == "go" and x.typ.kind == tkInt and x.typ.wraps(opAdd):
+        # `b++` on a byte wraps at 256
+        e.pre.setLen saved
+        e.compoundAssign(XLangNode(kind: xnkBinaryExpr,
+          binaryOp: if n.unaryOp in {opPreIncrement, opPostIncrement}: opAddAssign
+                    else: opSubAssign,
+          binaryLeft: n.unaryOperand,
+          binaryRight: XLangNode(kind: xnkIntLit, literalValue: "1")))
+        return
       e.flush()
       e.line x.code & (if n.unaryOp in {opPreIncrement, opPostIncrement}: " += 1" else: " -= 1")
       return

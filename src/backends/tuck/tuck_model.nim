@@ -11,7 +11,7 @@
 ## override) and interface conformance resolved, declared (`implements`) or
 ## structural (Go).
 
-import std/[strutils, tables, options, sets]
+import std/[strutils, tables, options, sets, unicode]
 import ../../core/xlangtypes
 import tuck_names, tuck_lib
 
@@ -42,6 +42,8 @@ type
     key*: TType    ## tkMap
     name*: string  ## tkNamed: the Tuck type name
     fields*: seq[tuple[name: string, typ: TType]]  ## tkRecord, in order
+    size*: XLangNode  ## tkSeq from a Go fixed-size array `[N]T`: N, whose
+                      ## zero value is N zero elements, not an empty Seq
 
 let
   tUnknown* = TType(kind: tkUnknown)
@@ -54,8 +56,33 @@ let
     ## Go's `error`: a str holding its message, "" for nil. The name only
     ## marks where a nil one prints as `<nil>`; it is a str everywhere else.
   tByte* = TType(kind: tkInt, name: "byte")
-    ## Go's `byte`: an int. The name only tells a `[]byte` from a `[]rune`,
-    ## which `string(...)` reads differently.
+    ## Go's `byte`: an int. The name tells a `[]byte` from a `[]rune`, which
+    ## `string(...)` reads differently, and gives the width arithmetic wraps
+    ## to (see `goIntType`).
+
+proc goIntType*(name: string): TType =
+  ## A Go integer type: an `int` whose name keeps the Go width, so that
+  ## arithmetic can wrap where Go's would (`uint32` hashes, `x << 31 >> 31`
+  ## on an int32). `int` and `int64` are plain `int`.
+  case name
+  of "byte", "uint8": tByte
+  of "int8", "int16", "int32", "uint16", "uint32", "uint64", "rune":
+    TType(kind: tkInt, name: name)
+  of "uint", "uintptr": TType(kind: tkInt, name: "uint64")
+  else: TType(kind: tkInt)
+
+proc intWidth*(t: TType): tuple[bits: int, signed: bool] =
+  ## The Go width of an int type: 64 and signed for a plain `int`.
+  if t.isNil or t.kind != tkInt: return (64, true)
+  case t.name
+  of "byte": (8, false)
+  of "uint16": (16, false)
+  of "uint32": (32, false)
+  of "uint64": (64, false)
+  of "int8": (8, true)
+  of "int16": (16, true)
+  of "int32", "rune": (32, true)
+  else: (64, true)
 
 proc seqOf*(t: TType): TType = TType(kind: tkSeq, elem: t)
 proc optOf*(t: TType): TType = TType(kind: tkOpt, elem: t)
@@ -263,11 +290,13 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if name.startsWith("*") or name.startsWith("&"):
     return m.mapNamed(name[1 .. ^1], args)
   let short = name.lastSegment
-  if m.sourceLang == "go" and name in ["byte", "uint8"]: return tByte
+  if m.sourceLang == "go" and name in ["byte", "uint8", "int8", "int16", "int32",
+                                       "uint16", "uint32", "uint64", "uint",
+                                       "uintptr", "rune"]:
+    return goIntType(name)
   if name in IntNames or short in IntNames: return tInt
   if m.sourceLang == "go":
     case name
-    of "rune": return tInt   # an alias of int32
     of "error": return tError
     of "strings.Builder":
       return tStr   # its text so far; WriteString appends
@@ -333,7 +362,12 @@ proc mapType*(m: Model, t: XLangNode): TType =
     var args = t.genericArgs
     m.mapNamed(t.genericTypeName, args)
   of xnkGenericName: m.mapNamed(t.genericNameIdentifier, t.genericNameArgs)
-  of xnkArrayType: seqOf(m.mapType(t.elementType))
+  of xnkArrayType:
+    let r = seqOf(m.mapType(t.elementType))
+    if m.sourceLang == "go" and t.arraySize.isSome and t.arraySize.get != nil and
+       t.arraySize.get.kind != xnkExternal_GoVariadic:
+      r.size = t.arraySize.get
+    r
   of xnkMapType: mapOf(m.mapType(t.keyType), m.mapType(t.valueType))
   of xnkPointerType, xnkReferenceType: m.mapType(t.referentType)
   of xnkQualifiedName: m.mapType(t.qualifiedRight)
@@ -513,6 +547,11 @@ proc literalType(n: XLangNode): TType =
 
 proc addConst(m: Model, src: string, typ: Option[XLangNode], value: XLangNode,
               owner: TypeInfo) =
+  var value = value
+  if m.sourceLang == "go" and value.kind == xnkCharLit:
+    # a rune constant is its code point
+    let code = if value.literalValue.len == 0: 0 else: int(value.literalValue.runeAt(0))
+    value = XLangNode(kind: xnkIntLit, literalValue: $code)
   var t = if typ.isSome: m.mapType(typ.get) else: literalType(value)
   if not t.isKnown: t = literalType(value)
   let base = if owner.isNil: valueName(src)
@@ -728,6 +767,175 @@ proc initializerType(m: Model, d: XLangNode): TType =
   else: discard
   result = tUnknown
 
+# --- Go constants ---------------------------------------------------------------
+# Go evaluates a constant declaration at compile time, and a library is full of
+# them (`runeErrorByte0 = t3 | (RuneError >> 12)`). Tuck's `const` takes a
+# literal, so the translation evaluates them too: every operator Go allows
+# over integer, string and bool constants, conversions to an integer type,
+# and `len` of a string constant.
+
+type GoConst = object
+  case kind: TKind
+  of tkInt: i: BiggestInt
+  of tkStr: s: string
+  of tkBool: b: bool
+  else: discard
+
+proc parseGoInt(raw: string): Option[BiggestInt] =
+  var s = raw.replace("_", "")
+  try:
+    if s.len > 2 and s[0] == '0' and s[1] in {'x', 'X'}: return some(fromHex[BiggestInt](s))
+    if s.len > 2 and s[0] == '0' and s[1] in {'b', 'B'}: return some(fromBin[BiggestInt](s))
+    if s.len > 2 and s[0] == '0' and s[1] in {'o', 'O'}: return some(fromOct[BiggestInt](s))
+    if s.len > 1 and s[0] == '0' and s.allCharsInSet({'0'..'7'}):
+      return some(fromOct[BiggestInt]("0o" & s[1 .. ^1]))
+    return some(parseBiggestInt(s))
+  except ValueError, OverflowDefect:
+    return none(BiggestInt)
+
+proc wrapInt*(v: BiggestInt, typeName: string): Option[BiggestInt] =
+  ## `v` converted to Go integer type `typeName`: wrapped to its width.
+  ## none for a name that is not a sized integer type.
+  let (bits, signed) = case typeName
+    of "int8": (8, true)
+    of "int16": (16, true)
+    of "int32", "rune": (32, true)
+    of "uint8", "byte": (8, false)
+    of "uint16": (16, false)
+    of "uint32": (32, false)
+    of "int", "int64", "uint", "uint64", "uintptr": (64, true)
+    else: (0, false)
+  if bits == 0: return none(BiggestInt)
+  if bits == 64: return some(v)
+  let size = BiggestInt(1) shl bits
+  var r = v and (size - 1)
+  if signed and r >= size div 2: r -= size
+  some(r)
+
+proc foldGo(m: Model, n: XLangNode, depth = 0): Option[GoConst] =
+  ## The value of Go constant expression `n`, none when it is not one (or
+  ## overflows an int64).
+  if n.isNil or depth > 64: return
+  case n.kind
+  of xnkIntLit:
+    let v = parseGoInt(n.literalValue)
+    if v.isSome: return some(GoConst(kind: tkInt, i: v.get))
+  of xnkCharLit:
+    let code = if n.literalValue.len == 0: 0 else: int(n.literalValue.runeAt(0))
+    return some(GoConst(kind: tkInt, i: code))
+  of xnkStringLit: return some(GoConst(kind: tkStr, s: n.literalValue))
+  of xnkBoolLit: return some(GoConst(kind: tkBool, b: n.boolValue))
+  of xnkIdentifier:
+    if n.identName in m.consts:
+      return m.foldGo(m.consts[n.identName].value, depth + 1)
+  of xnkArgument: return m.foldGo(n.argValue, depth + 1)
+  of xnkCallExpr:
+    if n.args.len != 1 or n.callee.kind != xnkIdentifier: return
+    let a = m.foldGo(n.args[0], depth + 1)
+    if a.isNone: return
+    let name = n.callee.identName
+    if name == "len" and a.get.kind == tkStr:
+      return some(GoConst(kind: tkInt, i: a.get.s.len))
+    if a.get.kind == tkInt:
+      let w = wrapInt(a.get.i, name)
+      if w.isSome: return some(GoConst(kind: tkInt, i: w.get))
+    if name == "string" and a.get.kind == tkStr: return a
+  of xnkUnaryExpr:
+    let a = m.foldGo(n.unaryOperand, depth + 1)
+    if a.isNone: return
+    let x = a.get
+    case n.unaryOp
+    of opUnaryPlus: return a
+    of opNegate:
+      if x.kind == tkInt and x.i != low(BiggestInt): return some(GoConst(kind: tkInt, i: -x.i))
+    of opBitNot:
+      if x.kind == tkInt: return some(GoConst(kind: tkInt, i: not x.i))
+    of opNot:
+      if x.kind == tkBool: return some(GoConst(kind: tkBool, b: not x.b))
+    else: discard
+  of xnkBinaryExpr:
+    let a = m.foldGo(n.binaryLeft, depth + 1)
+    let b = m.foldGo(n.binaryRight, depth + 1)
+    if a.isNone or b.isNone: return
+    let x = a.get
+    let y = b.get
+    if x.kind == tkStr and y.kind == tkStr:
+      case n.binaryOp
+      of opAdd: return some(GoConst(kind: tkStr, s: x.s & y.s))
+      of opEqual: return some(GoConst(kind: tkBool, b: x.s == y.s))
+      of opNotEqual: return some(GoConst(kind: tkBool, b: x.s != y.s))
+      else: return
+    if x.kind == tkBool and y.kind == tkBool:
+      case n.binaryOp
+      of opLogicalAnd: return some(GoConst(kind: tkBool, b: x.b and y.b))
+      of opLogicalOr: return some(GoConst(kind: tkBool, b: x.b or y.b))
+      else: return
+    if x.kind != tkInt or y.kind != tkInt: return
+    let (i, j) = (x.i, y.i)
+    template int(v: BiggestInt): untyped = some(GoConst(kind: tkInt, i: v))
+    template bool(v: bool): untyped = some(GoConst(kind: tkBool, b: v))
+    try:
+      case n.binaryOp
+      of opAdd: return int(i + j)
+      of opSub: return int(i - j)
+      of opMul: return int(i * j)
+      of opDiv, opIntDiv:
+        if j != 0: return int(i div j)
+      of opMod:
+        if j != 0: return int(i mod j)
+      of opBitAnd: return int(i and j)
+      of opBitOr: return int(i or j)
+      of opBitXor: return int(i xor j)
+      of opBitAndNot: return int(i and not j)
+      of opShiftLeft:
+        if j >= 0 and j < 63 and (i shl j) shr j == i: return int(i shl j)
+      of opShiftRight:
+        if j >= 0: return int(if j >= 63: (if i < 0: -1 else: 0) else: i shr j)
+      of opEqual: return bool(i == j)
+      of opNotEqual: return bool(i != j)
+      of opLess: return bool(i < j)
+      of opLessEqual: return bool(i <= j)
+      of opGreater: return bool(i > j)
+      of opGreaterEqual: return bool(i >= j)
+      else: discard
+    except OverflowDefect:
+      return
+  else: discard
+
+proc foldGoInt*(m: Model, n: XLangNode): Option[BiggestInt] =
+  ## The value of Go integer constant expression `n`, if it is one.
+  let c = m.foldGo(n)
+  if c.isSome and c.get.kind == tkInt: some(c.get.i) else: none(BiggestInt)
+
+proc goConstLiteral(c: GoConst): XLangNode =
+  case c.kind
+  of tkInt:
+    if c.i < 0:
+      XLangNode(kind: xnkUnaryExpr, unaryOp: opNegate,
+                unaryOperand: XLangNode(kind: xnkIntLit, literalValue: ($c.i)[1 .. ^1]))
+    else: XLangNode(kind: xnkIntLit, literalValue: $c.i)
+  of tkStr: XLangNode(kind: xnkStringLit, literalValue: c.s)
+  else: XLangNode(kind: xnkBoolLit, boolValue: c.b)
+
+proc foldGoConsts(m: Model) =
+  ## Go `const` declarations whose values are expressions, evaluated into
+  ## module consts. Declaration order does not matter in Go, so this runs to
+  ## a fixed point.
+  if m.sourceLang != "go": return
+  var changed = true
+  while changed:
+    changed = false
+    var keep: seq[XLangNode]
+    for g in m.globals:
+      if g.kind == xnkConstDecl and g.initializer.isSome:
+        let c = m.foldGo(g.initializer.get)
+        if c.isSome:
+          m.addConst(g.declName, g.declType, goConstLiteral(c.get), nil)
+          changed = true
+          continue
+      keep.add g
+    m.globals = keep
+
 proc promoteGlobals*(m: Model, written: HashSet[string]) =
   ## Module variables that nothing writes are not state. One with a literal
   ## value becomes a `const`; any other becomes a fn of no parameters that
@@ -934,6 +1142,7 @@ proc build*(file: XLangNode): Model =
   m.gatherModuleValues(decls)
   m.declareTypes(decls)
   m.collectDecls(decls)
+  m.foldGoConsts()
   for ti in m.types.values: m.flatten(ti)
   m.resolveConformance()
   m.assignNames()

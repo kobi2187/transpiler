@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Per-file state the converters read. A file is converted on one goroutine.
@@ -642,6 +643,28 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 			v, err := strconv.Unquote(n.Value)
 			if err != nil {
 				v = strings.Trim(n.Value, "`\"")
+			}
+			if !utf8.ValidString(v) {
+				// JSON text is UTF-8: a literal of arbitrary bytes (`"\xff"`)
+				// would arrive with each bad byte replaced by U+FFFD. Its
+				// bytes go across instead, as `string([]byte{...})`.
+				elems := []interface{}{}
+				for i := 0; i < len(v); i++ {
+					elems = append(elems, map[string]interface{}{
+						"kind": "xnkIntLit", "literalValue": strconv.Itoa(int(v[i]))})
+				}
+				return map[string]interface{}{
+					"kind":   "xnkCallExpr",
+					"callee": map[string]interface{}{"kind": "xnkIdentifier", "identName": "string"},
+					"args": []interface{}{map[string]interface{}{
+						"kind":     "xnkSequenceLiteral",
+						"elements": elems,
+						"collectionType": map[string]interface{}{
+							"kind":        "xnkArrayType",
+							"elementType": map[string]interface{}{"kind": "xnkNamedType", "typeName": "byte"},
+						},
+					}},
+				}
 			}
 			return map[string]interface{}{
 				"kind":         "xnkStringLit",
@@ -1461,6 +1484,15 @@ func convertCompositeLit(n *ast.CompositeLit, implied ast.Expr, stats *Statistic
 	case *ast.ArrayType:
 		elems := []interface{}{}
 		for _, e := range n.Elts {
+			if kv, ok := e.(*ast.KeyValueExpr); ok {
+				// `[N]T{i: v}`: an indexed element; the value's type is still T
+				elems = append(elems, map[string]interface{}{
+					"kind":      "xnkAsgn",
+					"asgnLeft":  convertToXLang(kv.Key, stats),
+					"asgnRight": convertExprWithType(kv.Value, u.Elt, stats),
+				})
+				continue
+			}
 			elems = append(elems, convertExprWithType(e, u.Elt, stats))
 		}
 		kind := "xnkSequenceLiteral"
