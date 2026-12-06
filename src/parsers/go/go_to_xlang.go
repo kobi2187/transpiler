@@ -297,6 +297,16 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 				}
 			}
 		}
+		// Compound assignment (`x += y`): XLang spells it as a binary
+		// expression with the assigning operator, as the other parsers do
+		if op, ok := compoundAssignOps[n.Tok]; ok && len(n.Lhs) == 1 && len(n.Rhs) == 1 {
+			return map[string]interface{}{
+				"kind":        "xnkBinaryExpr",
+				"binaryOp":    op,
+				"binaryLeft":  convertToXLang(n.Lhs[0], stats),
+				"binaryRight": convertToXLang(n.Rhs[0], stats),
+			}
+		}
 		// Regular assignment
 		if len(n.Lhs) > 0 && len(n.Rhs) > 0 {
 			return map[string]interface{}{
@@ -1158,14 +1168,34 @@ func convertTypeSpec(spec *ast.TypeSpec, stats *Statistics) map[string]interface
 	}
 }
 
+// compoundAssignOps maps Go's assigning operators to XLang's BinaryOp
+// spellings (xlangtypes.nim). `&^=` has no XLang operator.
+var compoundAssignOps = map[token.Token]string{
+	token.ADD_ASSIGN: "adda", token.SUB_ASSIGN: "suba", token.MUL_ASSIGN: "mula",
+	token.QUO_ASSIGN: "diva", token.REM_ASSIGN: "moda", token.AND_ASSIGN: "bitanda",
+	token.OR_ASSIGN: "bitora", token.XOR_ASSIGN: "bitxora", token.SHL_ASSIGN: "shla",
+	token.SHR_ASSIGN: "shra",
+}
+
 func convertCaseClause(clause *ast.CaseClause, stats *Statistics) map[string]interface{} {
 	values := []interface{}{}
 	for _, expr := range clause.List {
 		values = append(values, convertToXLang(expr, stats))
 	}
 
+	// A trailing `fallthrough` is the clause's flag, not a statement: Go
+	// allows it only as the last statement of a case.
+	stmts := clause.Body
+	fallsThrough := false
+	if n := len(stmts); n > 0 {
+		if br, ok := stmts[n-1].(*ast.BranchStmt); ok && br.Tok == token.FALLTHROUGH {
+			fallsThrough = true
+			stmts = stmts[:n-1]
+		}
+	}
+
 	body := []interface{}{}
-	for _, stmt := range clause.Body {
+	for _, stmt := range stmts {
 		body = append(body, convertToXLang(stmt, stats))
 	}
 
@@ -1187,7 +1217,7 @@ func convertCaseClause(clause *ast.CaseClause, stats *Statistics) map[string]int
 			"kind":      "xnkBlockStmt",
 			"blockBody": body,
 		},
-		"caseFallthrough": false,
+		"caseFallthrough": fallsThrough,
 	}
 }
 
