@@ -11,7 +11,7 @@
 ## override) and interface conformance resolved, declared (`implements`) or
 ## structural (Go).
 
-import std/[strutils, tables, options]
+import std/[strutils, tables, options, sets]
 import ../../core/xlangtypes
 import tuck_names
 
@@ -30,11 +30,14 @@ type
     tkSeq       ## Seq[elem]
     tkOpt       ## elem?
     tkNamed     ## a user type: object, interface or enum
+    tkRecord    ## an inline record `{a: int, b: str}`: a tuple, or the
+                ## results of a fn that returns several
 
   TType* = ref object
     kind*: TKind
     elem*: TType   ## tkSeq, tkOpt
     name*: string  ## tkNamed: the Tuck type name
+    fields*: seq[tuple[name: string, typ: TType]]  ## tkRecord, in order
 
 let
   tUnknown* = TType(kind: tkUnknown)
@@ -47,6 +50,8 @@ let
 proc seqOf*(t: TType): TType = TType(kind: tkSeq, elem: t)
 proc optOf*(t: TType): TType = TType(kind: tkOpt, elem: t)
 proc named*(name: string): TType = TType(kind: tkNamed, name: name)
+proc recordOf*(fields: seq[tuple[name: string, typ: TType]]): TType =
+  TType(kind: tkRecord, fields: fields)
 
 proc isKnown*(t: TType): bool =
   ## Fully known: no unknown anywhere inside.
@@ -54,6 +59,10 @@ proc isKnown*(t: TType): bool =
   case t.kind
   of tkUnknown: false
   of tkSeq, tkOpt: t.elem.isKnown
+  of tkRecord:
+    for f in t.fields:
+      if not f.typ.isKnown: return false
+    true
   else: true
 
 proc isNumeric*(t: TType): bool = not t.isNil and t.kind in {tkInt, tkFloat}
@@ -72,6 +81,10 @@ proc `$`*(t: TType): string =
   of tkSeq: "Seq[" & $t.elem & "]"
   of tkOpt: $t.elem & "?"
   of tkNamed: t.name
+  of tkRecord:
+    var parts: seq[string]
+    for f in t.fields: parts.add f.name & ": " & $f.typ
+    "{" & parts.join(", ") & "}"
 
 proc sameType*(a, b: TType): bool =
   if a.isNil or b.isNil: return false
@@ -79,6 +92,13 @@ proc sameType*(a, b: TType): bool =
   case a.kind
   of tkSeq, tkOpt: sameType(a.elem, b.elem)
   of tkNamed: a.name == b.name
+  of tkRecord:
+    # structural, as Tuck's own inline records are
+    if a.fields.len != b.fields.len: return false
+    for i in 0 ..< a.fields.len:
+      if a.fields[i].name != b.fields[i].name or
+         not sameType(a.fields[i].typ, b.fields[i].typ): return false
+    true
   else: true
 
 # =============================================================================
@@ -112,6 +132,8 @@ type
     inherited*: bool        ## a copy flattened in from a base class
     implementsIface*: bool  ## implements an interface member
     selfName*: string       ## the receiver's own name (Go `func (r Rect)`), read as `self`
+    isGlobal*: bool         ## a module variable nothing writes, read by calling
+                            ## this fn (`promoteGlobals`)
 
   FieldInfo* = object
     src*: string
@@ -207,6 +229,7 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     return m.mapNamed(name[1 .. ^1], args)
   let short = name.lastSegment
   if name in IntNames or short in IntNames: return tInt
+  if m.sourceLang == "go" and name == "rune": return tInt   # Go: an alias of int32
   if name in FloatNames or short in FloatNames: return tFloat
   if name in StrNames or short in StrNames: return tStr
   if name in BoolNames or short in BoolNames: return tBool
@@ -219,6 +242,25 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if short in m.types: return named(m.types[short].name)
   if name in m.aliases: return m.mapType(m.aliases[name])
   tUnknown
+
+proc recordType(m: Model, elems: seq[XLangNode]): TType =
+  ## A tuple type as an inline record. Its fields are the elements' names
+  ## when every element has one (Go named results), else `v0`, `v1`, ...
+  ## A field shares the call namespace with fns, so it steps around std's.
+  var named = elems.len > 0
+  for x in elems:
+    if x.kind != xnkParameter or x.paramName.len == 0 or x.paramName == "_":
+      named = false
+  var taken: NameSet
+  var fields: seq[tuple[name: string, typ: TType]]
+  for i, x in elems:
+    let t = if x.kind == xnkParameter:
+              (if x.paramType.isSome: m.mapType(x.paramType.get) else: tUnknown)
+            else: m.mapType(x)
+    var base = if named: valueName(x.paramName) else: "v" & $i
+    if base in TuckStdFnNames: base = base & "Value"
+    fields.add (taken.fresh(base), t)
+  recordOf(fields)
 
 proc mapType*(m: Model, t: XLangNode): TType =
   ## A source type node as a Tuck type. Integers of every width map to `int`
@@ -236,6 +278,10 @@ proc mapType*(m: Model, t: XLangNode): TType =
   of xnkPointerType, xnkReferenceType: m.mapType(t.referentType)
   of xnkQualifiedName: m.mapType(t.qualifiedRight)
   of xnkDistinctType: m.mapType(t.distinctBaseType)
+  of xnkTupleType: m.recordType(t.tupleTypeElements)
+  of xnkTupleExpr:
+    # some parsers write a tuple type as a tuple of types
+    m.recordType(t.elements)
   of xnkUnionType:
     # `T | None` and friends: the non-void member
     for u in t.unionTypes:
@@ -317,10 +363,7 @@ proc paramsOf(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
 
 proc retOf(m: Model, r: Option[XLangNode]): TType =
   if r.isNone: return tVoid
-  let n = r.get
-  if n.kind == xnkTupleExpr or n.kind == xnkTupleType:
-    return tUnknown   # multiple results: unsupported, reported where used
-  m.mapType(n)
+  m.mapType(r.get)   # several results: an inline record (`recordType`)
 
 proc declareType(m: Model, node: XLangNode, kind: TypeKind, src: string) =
   if src.len == 0 or src in m.types: return
@@ -582,6 +625,49 @@ proc collectDecls(m: Model, decls: seq[XLangNode]) =
       discard
     else:
       m.topLevelStmts.add d
+
+proc initializerType(m: Model, d: XLangNode): TType =
+  ## The type of a module variable, from its declaration or its initializer.
+  if d.declType.isSome:
+    result = m.mapType(d.declType.get)
+    if result.isKnown: return
+  if d.initializer.isNone: return tUnknown
+  let v = d.initializer.get
+  result = literalType(v)
+  if result.isKnown: return
+  case v.kind
+  of xnkSequenceLiteral, xnkArrayLiteral:
+    if v.collectionType.isSome: return m.mapType(v.collectionType.get)
+  of xnkCallExpr:
+    if v.isConstructor: return m.mapType(v.callee)
+  else: discard
+  result = tUnknown
+
+proc promoteGlobals*(m: Model, written: HashSet[string]) =
+  ## Module variables that nothing writes are not state. One with a literal
+  ## value becomes a `const`; any other becomes a fn of no parameters that
+  ## returns its value, which Tuck's value semantics make the same thing.
+  ## A written one stays in `globals`: Tuck has no module-level mutable state.
+  var keep: seq[XLangNode]
+  for g in m.globals:
+    if g.declName in written or g.initializer.isNone or g.declName == "_":
+      keep.add g
+      continue
+    let v = g.initializer.get
+    if v.isConstLiteral:
+      m.addConst(g.declName, g.declType, v, nil)
+      continue
+    let t = m.initializerType(g)
+    if not t.isKnown:
+      keep.add g
+      continue
+    let f = m.newFn(fkFree, nil, g.declName, @[], t,
+                    XLangNode(kind: xnkBlockStmt, blockBody: @[
+                      XLangNode(kind: xnkReturnStmt, returnExpr: some(v))]), g)
+    f.isGlobal = true
+    f.name = m.taken.fresh(valueName(g.declName))
+    m.addFreeFn f
+  m.globals = keep
 
 # =============================================================================
 # Inheritance flattening and conformance

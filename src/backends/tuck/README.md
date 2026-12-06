@@ -113,11 +113,12 @@ The header of each file lists the ones it hit.
 | `null`, `x == null`, `a ?? b` | Values are never absent. `null` is read as the expected type's zero value, so for an int, string, float or bool, `x == null` tests for that zero value and `a ?? b` is `if a == zero: b else: a`. For an object, a comparison folds to `false`/`true` and `a ?? b` is `a`. `a?.b` is `a.b`. |
 | exceptions | `throw` → `printError` + `{code: 1} exit`. `try` runs its body inline; `catch` blocks are dropped; `finally` runs after. |
 | constructor chaining (`base(...)`, `this(...)`) | not translated (reported) |
-| static and module-level mutable variables | not translated: Tuck has no global mutable state. Literal constants become `const`. |
+| module-level variables | one that nothing writes is not state: with a literal value it becomes a `const`, with any other a fn of no parameters returning the value (`var primes = []int{2, 3}` → `fn primes() -> Seq[int]`, read as `{} primes`). One that is written is not translated: Tuck has no global mutable state. Static class variables likewise. |
 | labelled `break` / `continue` | treated as plain |
-| tuple assignment, multiple return values | not translated |
+| several results, tuples | an inline record: `func divmod(a, b int) (int, int)` → `fn divmod(...) -> {v0: int, v1: int}`, fields named after named results when there are any. `q, r := divmod(a, b)` binds the record to a temp and reads each field; `a, b = b, a` reads every value into a temp first when a target is also read. `_` binds nothing. |
 | `break` and `continue` in one switch arm | the `break` leaves the enclosing loop (reported) |
 | integer widths, unsigned types | all `int` |
+| Go rune literals, `rune` | `int` code points (`'a'` → `97`), as in Go |
 | float printing | `12.0`, where Go prints `12` |
 | library calls | console printing, `Math`, `strconv`, string and list basics are mapped to Tuck's std. Any other external call becomes a typed `pending` fn. |
 | lambdas, generics, async, LINQ, comprehensions, events, ... | not lowered: each value becomes a `pending` stub (`untranslatedX`) and the construct is reported |
@@ -149,10 +150,11 @@ SKIP. Go cases need `go`.
 
 These limit what reaches the backend from real sources; none is the backend's.
 
-- Go: a tuple assignment keeps only its first target, and `x, err := f()` its
-  first name. `for k, v := range` loses `v`. A composite literal arrives as an
-  untyped array of assignments. Named results are lost. (`+=` and friends, and
-  `fallthrough`, were fixed alongside this backend.)
+- Go: fixed alongside this backend: tuple assignment and `x, err := f()`
+  kept only their first name, `for k, v := range` lost `v`, composite literals
+  arrived as untyped arrays of assignments, named results, grouped
+  declarations and `iota` were lost, literals arrived undecoded, and `+=` and
+  `fallthrough` were dropped.
 - Python: function bodies arrive empty.
 - TypeScript: `typescript_json_to_xlang.nim` does not compile
   (`convertTypeParameter` is undeclared).

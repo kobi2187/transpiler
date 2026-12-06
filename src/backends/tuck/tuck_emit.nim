@@ -22,7 +22,7 @@
 ## block, which Tuck checks, builds and runs (it logs when reached). So the
 ## output always type-checks, and every gap is listed in one place.
 
-import std/[strutils, tables, sets, options, algorithm, hashes]
+import std/[strutils, tables, sets, options, algorithm, hashes, unicode]
 import ../../core/xlangtypes
 import ../../core/apply_to_kids
 import tuck_names, tuck_model
@@ -174,6 +174,10 @@ proc concrete(t: TType): TType =
   ## A type a stub signature can spell: unknown parts guessed as int.
   if t.isNil or t.kind == tkUnknown: return tInt
   if t.kind in {tkSeq, tkOpt}: return TType(kind: t.kind, elem: concrete(t.elem))
+  if t.kind == tkRecord:
+    var fs: seq[tuple[name: string, typ: TType]]
+    for f in t.fields: fs.add (f.name, concrete(f.typ))
+    return recordOf(fs)
   t
 
 proc hole(e: Emitter, what: string, expected: TType, n: XLangNode = nil): Ex =
@@ -234,6 +238,11 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   of tkVoid: ex("0", tInt)
   of tkSeq: Ex(code: "[]", typ: t, form: fEmptyList)
   of tkOpt: ex("none", t)
+  of tkRecord:
+    var parts: seq[string]
+    for f in t.fields:
+      parts.add f.name & ": " & e.asPayload(e.defaultValue(f.typ, depth + 1)).code
+    ex("{" & parts.join(", ") & "}", t, fCall)
   of tkNamed:
     let ti = e.m.userType(t)
     if ti.isNil or depth > 8: return e.hole("default " & t.name, t)
@@ -290,33 +299,19 @@ proc tuckString(s: string): string =
     else: result.add c
   result.add "\""
 
-proc decodeEscapes(s: string): string =
-  ## Source-language escapes, for parsers that hand literals over undecoded
-  ## (Go's keeps the source text between the quotes).
-  var i = 0
-  while i < s.len:
-    if s[i] == '\\' and i + 1 < s.len:
-      inc i
-      case s[i]
-      of 'n': result.add '\n'
-      of 't': result.add '\t'
-      of 'r': result.add '\r'
-      of '0': result.add '\0'
-      of '\\': result.add '\\'
-      of '"': result.add '"'
-      of '\'': result.add '\''
-      else:
-        result.add '\\'
-        result.add s[i]
-    else:
-      result.add s[i]
-    inc i
+proc charIsInt(e: Emitter): bool =
+  ## Go's rune literal is an integer constant (`'a'` is 97); elsewhere a char
+  ## literal is read as a one-character str.
+  e.m.sourceLang == "go"
 
-proc stringValue(e: Emitter, raw: string): string =
-  if e.m.sourceLang == "go":
-    if raw.len >= 2 and raw[0] == '`' and raw[^1] == '`': return raw[1 .. ^2]
-    return decodeEscapes(raw)
-  raw
+proc charLiteral(e: Emitter, value: string): Ex =
+  ## A char literal. `value` is the decoded character, as every parser writes
+  ## literal values.
+  if e.charIsInt:
+    let code = if value.len == 0: 0 else: int(value.runeAt(0))
+    ex($code, tInt)
+  else:
+    ex(tuckString(value), tStr)
 
 proc intLiteral(raw: string): string =
   var s = raw.replace("_", "")
@@ -385,6 +380,10 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
     let c = e.m.classConsts[e.cls.src & "." & src]
     return ex(c.name, c.typ)
   if src in e.m.consts: return ex(e.m.consts[src].name, e.m.consts[src].typ)
+  for f in e.m.fns.getOrDefault(src, @[]):
+    if f.isGlobal:
+      e.calls(f)
+      return ex("{} " & f.name, f.ret, fCall)
   case src
   of "true": return ex("true", tBool)
   of "false": return ex("false", tBool)
@@ -747,6 +746,10 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     of "math.e": return ex("2.718281828459045", tFloat)
     else: discard
   let recv = e.expr(base)
+  if recv.typ.kind == tkRecord:
+    for f in recv.typ.fields:
+      if f.name == name:
+        return ex(e.asReceiver(recv).code & "." & name, f.typ, fChain)
   let rti = e.m.userType(recv.typ)
   if rti != nil:
     let f = e.fieldRef(rti, e.asReceiver(recv), name)
@@ -963,6 +966,23 @@ proc listLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
   e.useImport "seq"
   ex("[" & parts.join(", ") & "]", seqOf(if t.isNil: tUnknown else: t), fAtom)
 
+proc recordLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
+  ## A tuple as an inline record, `{v0: a, v1: b}`, its fields named by the
+  ## record type the place expects (a fn's several results), else `v0`, ...
+  var fields: seq[tuple[name: string, typ: TType]]
+  var parts: seq[string]
+  let fit = expected != nil and expected.kind == tkRecord and
+            expected.fields.len == elems.len
+  for i, x in elems:
+    let want = if fit: expected.fields[i].typ else: nil
+    var v = e.expr(x, want)
+    if want != nil: v = e.coerce(v, want)
+    v = e.asPayload(v)
+    let name = if fit: expected.fields[i].name else: "v" & $i
+    fields.add (name, if want != nil and want.isKnown: want else: v.typ)
+    parts.add name & ": " & v.code
+  ex("{" & parts.join(", ") & "}", recordOf(fields), fCall)
+
 proc castExpr(e: Emitter, n: XLangNode): Ex =
   let target = e.m.mapType(n.castType)
   let x = e.expr(n.castExpr, target)
@@ -1016,8 +1036,8 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
     if expected != nil and expected.kind == tkFloat: ex(v & ".0", tFloat)
     else: ex(v, tInt)
   of xnkFloatLit: ex(floatLiteral(n.literalValue), tFloat)
-  of xnkStringLit: ex(tuckString(e.stringValue(n.literalValue)), tStr)
-  of xnkCharLit: ex(tuckString(e.stringValue(n.literalValue)), tStr)
+  of xnkStringLit: ex(tuckString(n.literalValue), tStr)
+  of xnkCharLit: e.charLiteral(n.literalValue)
   of xnkBoolLit: ex(if n.boolValue: "true" else: "false", tBool)
   of xnkNilLit, xnkNoneLit:
     if expected != nil and expected.kind == tkOpt: ex("none", expected)
@@ -1056,6 +1076,7 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
     e.ifExpr(XLangNode(kind: xnkIfStmt, ifCondition: n.extTernaryCondition,
                        ifBody: n.extTernaryThen, elseBody: some(n.extTernaryElse)), expected)
   of xnkArrayLiteral, xnkSequenceLiteral: e.listLiteral(n.elements, expected)
+  of xnkTupleExpr: e.recordLiteral(n.elements, expected)
   of xnkListExpr: e.listLiteral(n.legacyElements, expected)
   of xnkArrayLit: e.listLiteral(n.legacyArrayElements, expected)
   of xnkImplicitArrayCreation: e.listLiteral(n.implicitArrayElements, expected)
@@ -1123,11 +1144,11 @@ proc setterFor(e: Emitter, lhs: XLangNode): (Option[Ex], FnInfo) =
   if f.isNil: return (none(Ex), nil)
   (some(recv), f)
 
+proc unpack(e: Emitter, targets: seq[XLangNode], rhs: XLangNode)
+
 proc assign(e: Emitter, lhs, rhs: XLangNode) =
   if lhs.kind == xnkTupleExpr:
-    e.note "tuple assignment not translated"
-    e.flush()
-    e.line "# untranslated: tuple assignment"
+    e.unpack(lhs.elements, rhs)
     return
   let (recv, setter) = e.setterFor(lhs)
   if setter != nil:
@@ -1213,6 +1234,112 @@ proc localDecl(e: Emitter, n: XLangNode) =
   e.flush()
   e.line (if mutable: "var " else: "let ") & name &
          (if annotate: ": " & $concrete(t) else: "") & " = " & v.code
+
+# --- tuples: several names bound or assigned at once ---------------------------
+
+proc isBlank(n: XLangNode): bool =
+  n.kind == xnkIdentifier and n.identName == "_"
+
+proc mentions(n: XLangNode, names: HashSet[string]): bool =
+  ## Whether `n` reads any of `names` (by source name; over-approximate).
+  if n.isNil: return false
+  var found = false
+  var root = n
+  visit(root, proc(k: var XLangNode) =
+    if k.kind == xnkIdentifier and k.identName in names: found = true)
+  found
+
+proc ident(src: string): XLangNode = XLangNode(kind: xnkIdentifier, identName: src)
+
+proc bindTemp(e: Emitter, x: Ex): XLangNode =
+  ## Evaluate `x` once into a temp, and return an identifier that reads it.
+  ## The identifier's source name starts with a space, which no source name
+  ## does, so it never shadows one.
+  let name = e.temp(if x.typ.kind == tkRecord: "results" else: "tmp")
+  let key = " " & name
+  e.flush()
+  if x.form == fEmptyList:
+    e.line "let " & name & ": " & $concrete(x.typ) & " = []"
+  else:
+    e.line "let " & name & " = " & x.code
+  e.scopes[^1][key] = Local(name: name, typ: x.typ)
+  ident(key)
+
+proc fieldsOf(e: Emitter, rhs: XLangNode, count: int): seq[XLangNode] =
+  ## The `count` values of a tuple-valued `rhs` (a call returning several
+  ## results), each a read of a temp's field; empty when `rhs` is not one.
+  let saved = e.pre.len
+  let v = e.expr(rhs)
+  if v.typ.kind != tkRecord or v.typ.fields.len != count:
+    e.pre.setLen saved
+    return
+  let t = e.bindTemp(v)
+  for f in v.typ.fields:
+    result.add XLangNode(kind: xnkMemberAccessExpr, memberExpr: t, memberName: f.name)
+
+proc exprStmt(e: Emitter, n: XLangNode)
+
+proc destructure(e: Emitter, n: XLangNode) =
+  ## `q, r := divmod(a, b)` and `a, b := 1, 2`: one declaration per name,
+  ## `_` skipped. Every value is read before any name is bound.
+  let vars = n.extDestructVars
+  let src = n.extDestructSource
+  if n.extDestructKind notin ["tuple", "array", ""] or vars.len == 0:
+    e.note "destructuring (" & n.extDestructKind & ") not translated"
+    e.flush()
+    e.line "# untranslated: destructuring"
+    return
+  var vals: seq[XLangNode]
+  if src.kind == xnkTupleExpr and src.elements.len == vars.len:
+    vals = src.elements
+    if vals.len > 1 and src.mentions(toHashSet(vars)):
+      for i in 0 ..< vals.len:
+        if vars[i] != "_":
+          vals[i] = e.bindTemp(e.expr(vals[i]))
+  else:
+    vals = e.fieldsOf(src, vars.len)
+    if vals.len == 0:
+      e.note "destructuring of a value that is not a tuple of " & $vars.len & " not translated"
+      for v in vars:
+        if v != "_":
+          let h = e.hole("destructuring", tUnknown)
+          let name = e.declare(v, h.typ)
+          e.flush()
+          e.line (if v in e.mutated: "var " else: "let ") & name & " = " & h.code
+      return
+  for i, v in vars:
+    if v == "_":
+      if src.kind == xnkTupleExpr and vals[i].kind != xnkIdentifier: e.exprStmt(vals[i])
+      continue
+    e.localDecl(XLangNode(kind: xnkVarDecl, declName: v, initializer: some(vals[i])))
+
+proc unpack(e: Emitter, targets: seq[XLangNode], rhs: XLangNode) =
+  ## `a, b = b, a` and `x, err = f()`: every value is read before any target
+  ## is written, as the source evaluates them.
+  var vals: seq[XLangNode]
+  if rhs.kind == xnkTupleExpr and rhs.elements.len == targets.len:
+    vals = rhs.elements
+    var written: HashSet[string]
+    for t in targets:
+      let r = rootName(t)
+      if r.len > 0 and r != "_": written.incl r
+    if vals.len > 1 and rhs.mentions(written):
+      for i in 0 ..< vals.len:
+        if not targets[i].isBlank:
+          vals[i] = e.bindTemp(e.expr(vals[i]))
+  else:
+    vals = e.fieldsOf(rhs, targets.len)
+    if vals.len == 0:
+      e.note "tuple assignment from a value that is not a tuple of " & $targets.len &
+             " not translated"
+      e.flush()
+      e.line "# untranslated: tuple assignment"
+      return
+  for i, t in targets:
+    if t.isBlank:
+      if rhs.kind == xnkTupleExpr and vals[i].kind != xnkIdentifier: e.exprStmt(vals[i])
+    else:
+      e.assign(t, vals[i])
 
 proc exprStmt(e: Emitter, n: XLangNode) =
   ## An expression evaluated for its effect.
@@ -1336,11 +1463,20 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
   of xnkVarDecl, xnkLetDecl:
     head = e.declare(n.foreachVar.declName, elemT)
   of xnkTupleExpr:
-    var names: seq[string]
-    for i, v in n.foreachVar.elements:
-      let vn = if v.kind == xnkIdentifier: v.identName else: "item" & $i
-      names.add e.declare(vn, if i == 0 and n.foreachVar.elements.len == 2: tInt else: elemT)
-    head = names.join(", ")
+    # Go's `for i, v := range xs`, either side possibly `_`
+    let vs = n.foreachVar.elements
+    if vs.len == 2 and vs[0].isBlank:
+      head = e.declare(if vs[1].isBlank: "item" else: vs[1].identName, elemT)
+    else:
+      var names: seq[string]
+      for i, v in vs:
+        if v.isBlank and i > 0:
+          names.add "_"   # Tuck's wildcard binds nothing
+          continue
+        let vn = if v.kind == xnkIdentifier and not v.isBlank: v.identName
+                 else: "item" & $i
+        names.add e.declare(vn, if i == 0 and vs.len == 2: tInt else: elemT)
+      head = names.join(", ")
   else:
     head = e.declare("item", elemT)
   if it.typ.kind == tkSeq: e.useImport "seq"
@@ -1412,7 +1548,8 @@ proc casePattern(e: Emitter, v: XLangNode, subjT: TType): Option[string] =
   ## enum variant. Anything else needs an if-chain.
   case v.kind
   of xnkIntLit: some(intLiteral(v.literalValue))
-  of xnkStringLit, xnkCharLit: some(tuckString(e.stringValue(v.literalValue)))
+  of xnkStringLit: some(tuckString(v.literalValue))
+  of xnkCharLit: some(e.charLiteral(v.literalValue).code)
   of xnkUnaryExpr:
     if v.unaryOp == opNegate and v.unaryOperand.kind == xnkIntLit:
       some("-" & intLiteral(v.unaryOperand.literalValue))
@@ -1623,6 +1760,8 @@ proc stmt(e: Emitter, n: XLangNode) =
     for s in n.blockBody: e.stmt(s)
   of xnkVarDecl, xnkLetDecl, xnkConstDecl: e.localDecl(n)
   of xnkAsgn: e.assign(n.asgnLeft, n.asgnRight)
+  of xnkExternal_Destructure: e.destructure(n)
+  of xnkTupleUnpacking: e.unpack(n.unpackTargets, n.unpackExpr)
   of xnkIfStmt: e.ifStmt(n)
   of xnkWhileStmt: e.whileStmt(n)
   of xnkForeachStmt: e.foreachStmt(n)
@@ -1770,6 +1909,14 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
     if t != nil:
       let n = rootName(t)
       if n.len > 0: r.incl n
+    if k.kind == xnkTupleUnpacking:
+      for x in k.unpackTargets:
+        let n = rootName(x)
+        if n.len > 0: r.incl n
+    if k.kind == xnkAsgn and k.asgnLeft.kind == xnkTupleExpr:
+      for x in k.asgnLeft.elements:
+        let n = rootName(x)
+        if n.len > 0: r.incl n
     if k.kind == xnkCallExpr and k.callee.kind == xnkMemberAccessExpr and
        k.callee.memberName in mutators:
       let n = rootName(k.callee.memberExpr)
@@ -1889,8 +2036,33 @@ proc mainFn(m: Model): FnInfo =
     for f in ti.statics:
       if f.name == "main": return f
 
+proc writtenAnywhere(e: Emitter): HashSet[string] =
+  ## Every source name any code in the module writes, or takes the address
+  ## of. Locals included: a module variable a local shadows stays a variable,
+  ## which is the safe side.
+  let m = e.m
+  var bodies: seq[XLangNode] = m.topLevelStmts
+  for fs in m.fns.values:
+    for f in fs:
+      bodies.add f.body
+      bodies.add f.initializers
+  for ti in m.types.values:
+    for f in ti.methods & ti.statics & ti.ctors:
+      bodies.add f.body
+      bodies.add f.initializers
+  var written: HashSet[string]
+  for b in bodies:
+    if b.isNil: continue
+    written.incl e.computeMutated(b)
+    walk(b, proc(k: XLangNode) =
+      if k.kind == xnkUnaryExpr and k.unaryOp == opAddressOf:
+        let r = rootName(k.unaryOperand)
+        if r.len > 0: written.incl r)
+  written
+
 proc emitModule*(e: Emitter, header: seq[string]): string =
   let m = e.m
+  m.promoteGlobals(e.writtenAnywhere)
   # scripts: statements outside any fn become main's body when there is none
   if m.topLevelStmts.len > 0:
     if m.mainFn.isNil:
