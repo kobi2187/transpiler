@@ -78,6 +78,18 @@ proc expectIndentedBlock(p: Parser): bool =
   else:
     false
 
+proc closeAnnotations(p: Parser, indents: int) =
+  ## Consume the dedents matching the indents a `| label:` annotation list
+  ## opened. Left unconsumed, the first one ends the enclosing block, and
+  ## every declaration after the first in a class, interface or module body
+  ## is lost.
+  var n = indents
+  while n > 0:
+    p.skipNewlines()
+    if not p.check(tkDedent): break
+    discard p.advance()
+    dec n
+
 proc atBlockEnd(p: Parser): bool =
   ## Check if we're at the end of an indented block
   p.check(tkDedent) or p.check(tkEOF)
@@ -997,9 +1009,11 @@ proc parseFuncDecl(p: Parser, isAsync: bool = false, isStatic: bool = false): XL
   var visibility = "public"
 
   # Parse field annotations
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1032,6 +1046,7 @@ proc parseFuncDecl(p: Parser, isAsync: bool = false, isStatic: bool = false): XL
     else:
       p.errors.add("Unknown field label in function: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkFuncDecl, funcName: name, params: params,
             returnType: returnType, body: body, isAsync: isAsync,
@@ -1048,9 +1063,11 @@ proc parseMethodDecl(p: Parser, isAsync: bool = false): XLangNode =
   var body: XLangNode = nil
 
   # Parse field annotations
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1083,6 +1100,7 @@ proc parseMethodDecl(p: Parser, isAsync: bool = false): XLangNode =
     else:
       p.errors.add("Unknown field label in method: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkMethodDecl, methodName: name, receiver: receiver,
             mparams: params, mreturnType: returnType, mbody: body,
@@ -1097,9 +1115,11 @@ proc parseClassDecl(p: Parser): XLangNode =
   var members: seq[XLangNode] = @[]
 
   # Parse field annotations
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1134,6 +1154,7 @@ proc parseClassDecl(p: Parser): XLangNode =
     else:
       p.errors.add("Unknown field label in class: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkClassDecl, typeNameDecl: name,
             baseTypes: baseTypes, members: members)
@@ -1146,9 +1167,11 @@ proc parseStructDecl(p: Parser): XLangNode =
   var baseTypes: seq[XLangNode] = @[]
   var members: seq[XLangNode] = @[]
 
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1179,6 +1202,7 @@ proc parseStructDecl(p: Parser): XLangNode =
     else:
       p.errors.add("Unknown field label in struct: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkStructDecl, typeNameDecl: name,
             baseTypes: baseTypes, members: members)
@@ -1191,9 +1215,11 @@ proc parseInterfaceDecl(p: Parser): XLangNode =
   var baseTypes: seq[XLangNode] = @[]
   var members: seq[XLangNode] = @[]
 
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1224,6 +1250,7 @@ proc parseInterfaceDecl(p: Parser): XLangNode =
     else:
       p.errors.add("Unknown field label in interface: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkInterfaceDecl, typeNameDecl: name,
             baseTypes: baseTypes, members: members)
@@ -1235,9 +1262,11 @@ proc parseEnumDecl(p: Parser): XLangNode =
 
   var members: seq[XLangNode] = @[]
 
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1263,6 +1292,7 @@ proc parseEnumDecl(p: Parser): XLangNode =
     else:
       p.errors.add("Unknown field label in enum: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkEnumDecl, enumName: name, enumMembers: members)
 
@@ -1281,9 +1311,11 @@ proc parseCtorDecl(p: Parser): XLangNode =
   var initializers: seq[XLangNode] = @[]
   var body: XLangNode = nil
 
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1316,6 +1348,7 @@ proc parseCtorDecl(p: Parser): XLangNode =
     else:
       p.errors.add("Unknown field label in constructor: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkConstructorDecl, constructorParams: params,
             constructorInitializers: initializers, constructorBody: body)
@@ -1339,9 +1372,11 @@ proc parseIteratorDecl(p: Parser): XLangNode =
   var returnType: Option[XLangNode] = none(XLangNode)
   var body: XLangNode = nil
 
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1367,6 +1402,7 @@ proc parseIteratorDecl(p: Parser): XLangNode =
     else:
       p.errors.add("Unknown field label in iterator: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkIteratorDecl, iteratorName: name, iteratorParams: params,
             iteratorReturnType: returnType, iteratorBody: body)
@@ -1439,9 +1475,11 @@ proc parseModule(p: Parser): XLangNode =
   var sourceLang = ""
   var decls: seq[XLangNode] = @[]
 
+  var annotationIndents = 0
   while p.check(tkPipe) or p.check(tkIndent):
     if p.check(tkIndent):
       discard p.advance()
+      inc annotationIndents
       continue
 
     let (label, hasValue) = p.parseFieldLabel()
@@ -1467,6 +1505,7 @@ proc parseModule(p: Parser): XLangNode =
     else:
       p.errors.add("Unknown field label in module: " & label)
       p.skipNewlines()
+  p.closeAnnotations(annotationIndents)
 
   XLangNode(kind: xnkFile, fileName: fullName, sourceLang: sourceLang, moduleDecls: decls)
 
