@@ -410,6 +410,68 @@ fn seqCopy[T]({dst: Seq[T], src: Seq[T]}) -> Seq[T]:
     {items: out, index: i, value: src[i]} setAt
     i += 1
   return out""", [], ["seq"]),
+  # --- Go's wrapping integers ----------------------------------------------------
+  # A Go uint64 (and int64 bit pattern) lives in an `int`. Tuck's int and u64
+  # arithmetic is overflow-checked, so the wrapping forms work on 32-bit
+  # halves, where nothing can overflow; division, comparison and printing go
+  # through `~u64`, which keeps every bit.
+  "wrapAdd": lib("""
+fn wrapAdd({a: int, b: int}) -> int:
+  let alo = {a: a, b: 4294967295} andInt
+  let blo = {a: b, b: 4294967295} andInt
+  let ahi = {a: a, by: 32} shiftRightLogicalInt
+  let bhi = {a: b, by: 32} shiftRightLogicalInt
+  let lo = alo + blo
+  let carry = {a: lo, by: 32} shiftRightLogicalInt
+  let hi = {a: ahi + bhi + carry, b: 4294967295} andInt
+  let top = {a: hi, by: 32} shiftLeftInt
+  let low = {a: lo, b: 4294967295} andInt
+  return {a: top, b: low} orInt""", [], ["bits"]),
+  "wrapNeg": lib("""
+fn wrapNeg({a: int}) -> int:
+  let flipped = {a: a} notInt
+  return {a: flipped, b: 1} wrapAdd""", ["wrapAdd"], ["bits"]),
+  "wrapSub": lib("""
+fn wrapSub({a: int, b: int}) -> int:
+  let nb = {a: b} wrapNeg
+  return {a: a, b: nb} wrapAdd""", ["wrapNeg", "wrapAdd"], []),
+  "mulLo32": lib("""
+fn mulLo32({x: int, y: int}) -> int:
+  let p1 = (x /i 65536) * y
+  let p0 = (x % 65536) * y
+  let up = {a: p1, by: 16} shiftLeftInt
+  return {a: up, b: p0} wrapAdd""", ["wrapAdd"], ["bits"]),
+  "wrapMul": lib("""
+fn wrapMul({a: int, b: int}) -> int:
+  let alo = {a: a, b: 4294967295} andInt
+  let blo = {a: b, b: 4294967295} andInt
+  let ahi = {a: a, by: 32} shiftRightLogicalInt
+  let bhi = {a: b, by: 32} shiftRightLogicalInt
+  let low = {x: alo, y: blo} mulLo32
+  let c1 = {x: ahi, y: blo} mulLo32
+  let c2 = {x: alo, y: bhi} mulLo32
+  let cross = {a: c1 + {a: c2, b: 4294967295} andInt, b: 4294967295} andInt
+  let up = {a: cross, by: 32} shiftLeftInt
+  return {a: low, b: up} wrapAdd""", ["mulLo32", "wrapAdd"], ["bits"]),
+  "u64Div": lib("""
+fn u64Div({a: int, b: int}) -> int:
+  let q = (a ~u64) /i (b ~u64)
+  return q ~int"""),
+  "u64Mod": lib("""
+fn u64Mod({a: int, b: int}) -> int:
+  let r = (a ~u64) % (b ~u64)
+  return r ~int"""),
+  "u64Less": lib("""
+fn u64Less({a: int, b: int}) -> bool:
+  return (a ~u64) < (b ~u64)"""),
+  "u64Str": lib("""
+fn u64Str({a: int}) -> str:
+  let u = a ~u64
+  return u.toStr"""),
+  "u64Float": lib("""
+fn u64Float({a: int}) -> f64:
+  let u = a ~u64
+  return u ~f64"""),
   "intMin": lib("""
 fn intMin({a: int, b: int}) -> int:
   if a < b:

@@ -118,7 +118,10 @@ The header of each file lists the ones it hit.
 | labelled `break` / `continue` | treated as plain |
 | several results, tuples | an inline record: `func divmod(a, b int) (int, int)` → `fn divmod(...) -> {v0: int, v1: int}`, fields named after named results when there are any. `q, r := divmod(a, b)` binds the record to a temp and reads each field; `a, b = b, a` reads every value into a temp first when a target is also read. `_` binds nothing. |
 | `break` and `continue` in one switch arm | the `break` leaves the enclosing loop (reported) |
-| integer widths, unsigned types | all `int` |
+| integer widths, unsigned types | all `int`. From Go, the type keeps its width and the arithmetic wraps as Go's does: `+ - * <<` on `uint8/16/32` and `* <<` on `int8/16/32` are masked (rune `+ -` are not: code points stay far from the edge), unary `-` and `^` on an unsigned wrap, `uint32(x)` and the other conversions wrap or sign-extend. A `uint64` (or `uint`) is its bit pattern in an `int`: `+ - *` go through wrapping helpers, `/ %` and `< <= > >=` are unsigned, `>>` is logical, and it prints unsigned. Signed `int`/`int64` overflow is a runtime error in Tuck where Go wraps. |
+| Go constants | evaluated at translation time when Go could (integer, string and bool operators, conversions, `len` of a constant string), so `runeErrorByte0 = t3 \| (RuneError >> 12)` is a plain `const`. An untyped float constant beside an int (`u >= 1e9`) is an int constant. |
+| Go fixed-size arrays | `[N]T` is a Seq of N zero values; a keyed literal (`[16]T{0: a, 4: b}`) is dense and padded to N. |
+| `math/bits` | `TrailingZeros`, `LeadingZeros`, `OnesCount`, `Len`, `ReverseBytes`, `RotateLeft` (64-bit forms) through Tuck's `std/bits`. |
 | Go rune literals, `rune` | `int` code points (`'a'` → `97`), as in Go |
 | float printing | `12.0`, where Go prints `12` |
 | library calls | console printing, `Math`, string and list basics are mapped to Tuck's std. Any other external call becomes a typed `pending` fn. |

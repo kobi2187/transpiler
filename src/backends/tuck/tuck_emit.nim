@@ -135,6 +135,16 @@ proc lookup(e: Emitter, src: string): Option[Local] =
     if src in e.scopes[i]: return some(e.scopes[i][src])
   none(Local)
 
+proc goIntConstant(e: Emitter, n: XLangNode, want: TType): Option[Ex] =
+  ## Go's untyped float constant where an int is wanted (`u >= 1e9`,
+  ## `q*1e9` with `u` a uint) is an integer constant, if its value is one.
+  if e.m.sourceLang != "go" or want.isNil or want.kind != tkInt or n.kind != xnkFloatLit:
+    return
+  try:
+    let f = parseFloat(n.literalValue.replace("_", ""))
+    if abs(f) < 9.0e18 and f == float(int64(f)): return some(ex($int64(f), want))
+  except ValueError: discard
+
 proc foldInt(e: Emitter, n: XLangNode): Option[BiggestInt] =
   ## The value of Go integer constant expression `n`, unless a name in it is
   ## a local (a local `s1` shadows a package const `s1`).
@@ -175,7 +185,11 @@ proc stub(e: Emitter, base: string, params: seq[tuple[name: string, typ: TType]]
     if same: return key
     key = name & $n
     inc n
-  if key in e.m.taken and key notin e.stubs:
+  var members = false   # a member fn of that name is the same call to Tuck
+  for ti in e.m.types.values:
+    for f in ti.methods:
+      if f.name == key: members = true
+  if (key in e.m.taken or members) and key notin e.stubs:
     key = e.m.taken.fresh(key & "Stub")
   else:
     e.m.taken.incl key
@@ -323,6 +337,7 @@ proc coerce(e: Emitter, x: Ex, target: TType): Ex =
   if target.kind == tkFloat and x.typ.kind == tkInt:
     if x.form == fAtom and x.code.len > 0 and x.code.allCharsInSet({'0'..'9', '-'}):
       return ex(x.code & ".0", tFloat)
+    if x.typ.name == "uint64": return e.libCall("u64Float", @[x], tFloat)
     let r = if x.form in {fAtom, fChain}: x else: e.hoist(x)
     return ex(r.code & " ~f64", tFloat, fUnary)
   if target.kind == tkNamed and x.typ.kind == tkNamed and target.name != x.typ.name:
@@ -388,7 +403,9 @@ proc intLiteral(raw: string): string =
     if s.len > 2 and s[0] == '0' and s[1] in {'o', 'O'}: return $fromOct[BiggestInt](s)
     return $parseBiggestInt(s)
   except ValueError:
-    return "0"
+    # past int64: a Go uint64 constant, held as its bit pattern
+    try: return $cast[BiggestInt](parseBiggestUInt(s))
+    except ValueError: return "0"
 
 proc floatLiteral(raw: string): string =
   var s = raw.replace("_", "")
@@ -623,6 +640,8 @@ proc toStr(e: Emitter, x: Ex): Ex =
   if x.typ.kind == tkStr and x.typ.name == "error":
     return e.libCall("errText", @[x], tStr)   # a nil error prints `<nil>`
   if x.typ.kind == tkStr: return x
+  if x.typ.kind == tkInt and x.typ.name == "uint64":
+    return e.libCall("u64Str", @[x], tStr)   # its unsigned value
   if x.typ.kind == tkSeq and e.m.sourceLang == "go":
     return e.libCall("fmtSeq", @[x], tStr)   # `[1 2 3]`, as fmt prints a slice
   e.useImport "str"
@@ -768,6 +787,18 @@ proc intResult(l, r: Ex): TType =
   if l.typ.kind == tkInt and l.typ.name.len > 0: l.typ
   elif r.typ.kind == tkInt and r.typ.name.len > 0: r.typ
   else: tInt
+
+proc u64Op(t: TType, op: BinaryOp): string =
+  ## The helper Go uint64 arithmetic `op` needs, "" for none: Tuck's own is
+  ## overflow-checked and signed.
+  if t.isNil or t.kind != tkInt or t.name != "uint64": return ""
+  case op
+  of opAdd: "wrapAdd"
+  of opSub: "wrapSub"
+  of opMul: "wrapMul"
+  of opDiv, opIntDiv: "u64Div"
+  of opMod: "u64Mod"
+  else: ""
 
 proc wraps(t: TType, op: BinaryOp): bool =
   ## Whether Go int arithmetic `op` on `t` can leave `t`'s range. `rune`
@@ -956,6 +987,33 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
         e.flush()
         e.line xs.code & " = " & c.code
         return some(ex("", tVoid))
+  of "bits":
+    # math/bits on 64-bit words, through std/bits (u64): `uint` is 64 bits
+    let one = case name
+      of "TrailingZeros", "TrailingZeros64": "trailingZeros"
+      of "LeadingZeros", "LeadingZeros64": "leadingZeros"
+      of "OnesCount", "OnesCount64": "popCount"
+      of "Len", "Len64": "leadingZeros"
+      of "ReverseBytes", "ReverseBytes64": "byteSwap"
+      else: ""
+    if one.len > 0 and args.len == 1:
+      e.useImport "bits"
+      let x = arg(0, tInt)
+      let w = if x.form in {fAtom, fChain}: x else: e.hoist(x)
+      let c = ex("{a: " & e.asReceiver(w).code & " ~u64} " & one, tInt, fCall)
+      if name.startsWith("Len"):
+        return some(ex("64 - " & e.hoist(c).code, tInt, fBin, 1))
+      if one == "byteSwap": return some(ex(e.hoist(c).code & " ~int", tInt, fUnary))
+      return some(c)
+    if name in ["RotateLeft", "RotateLeft64"] and args.len == 2:
+      # a negative count rotates right; rotateLeft takes it modulo 64
+      e.useImport "bits"
+      let x = arg(0, tInt)
+      let w = if x.form in {fAtom, fChain}: x else: e.hoist(x)
+      let k = e.asPayload(arg(1, tInt))
+      let c = e.hoist(ex("{a: " & e.asReceiver(w).code & " ~u64, by: " & k.code &
+                         "} rotateLeft", tInt, fCall))
+      return some(ex(c.code & " ~int", tInt, fUnary))
   of "bytealg":
     # the runtime's internal byte search, as `strings` exposes it
     if name in ["IndexByteString", "LastIndexByteString"] and args.len == 2:
@@ -1266,6 +1324,21 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     return e.stubCall(name, some(recv), @[], expected, "." & name)
   e.hole("member " & name & " of " & $recv.typ, expected)
 
+proc operands(e: Emitter, n: XLangNode, expected: TType): (Ex, Ex) =
+  ## Both sides of an arithmetic operator. In Go a float constant beside an
+  ## int is an int constant (`q*1e9`), so it is read with the other side's
+  ## type; a literal has no effects, so reading it second changes nothing.
+  if e.m.sourceLang == "go" and n.binaryLeft.kind == xnkFloatLit and
+     n.binaryRight.kind != xnkFloatLit:
+    let r = e.expr(n.binaryRight, expected)
+    let l = e.expr(n.binaryLeft, if r.typ.kind == tkInt: r.typ else: expected)
+    return (l, r)
+  let l = e.expr(n.binaryLeft, expected)
+  let rWant = if e.m.sourceLang == "go" and l.typ.kind == tkInt and
+                 n.binaryRight.kind == xnkFloatLit: l.typ
+              else: expected
+  (l, e.expr(n.binaryRight, rWant))
+
 proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
   let op = n.binaryOp
   case op
@@ -1324,6 +1397,12 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
   of opLess, opLessEqual, opGreater, opGreaterEqual:
     var l = e.expr(n.binaryLeft)
     var r = e.expr(n.binaryRight, l.typ)
+    if e.m.sourceLang == "go" and intResult(l, r).name == "uint64":
+      # unsigned order: `a > b` is `b < a`, `a <= b` is `not (b < a)`
+      let swap = op in {opGreater, opLessEqual}
+      let c = e.libCall("u64Less", if swap: @[r, l] else: @[l, r], tBool)
+      if op in {opLess, opGreater}: return c
+      return ex("not " & e.hoist(c).code, tBool, fUnary)
     if l.typ.kind == tkFloat: r = e.coerce(r, tFloat)
     if r.typ.kind == tkFloat: l = e.coerce(l, tFloat)
     let sym = case op
@@ -1333,8 +1412,7 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
               else: " >= "
     ex(e.asOperand(l, 0, false).code & sym & e.asOperand(r, 0, true).code, tBool, fBin, 0)
   of opAdd, opSub, opMul, opDiv, opMod, opIntDiv, opConcat:
-    var l = e.expr(n.binaryLeft, expected)
-    var r = e.expr(n.binaryRight, expected)
+    var (l, r) = e.operands(n, expected)
     if op in {opAdd, opConcat} and (l.typ.kind == tkStr or r.typ.kind == tkStr or op == opConcat):
       l = e.toStr(l)
       r = e.toStr(r)
@@ -1361,6 +1439,11 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       return e.hole("floor division of floats", tFloat)
     if t.kind == tkInt and e.m.sourceLang == "go":
       let it = intResult(l, r)
+      let helper = it.u64Op(op)
+      if helper.len > 0: return e.libCall(helper, @[l, r], it)
+      if op == opMul and it.intWidth.bits == 32:
+        # two 32-bit values can multiply past 2^63: the low bits, then wrapped
+        return e.wrapTo(e.libCall("wrapMul", @[l, r], it), it)
       let res = ex(e.asOperand(l, prec, false).code & sym & e.asOperand(r, prec, true).code,
                    it, fBin, prec)
       return (if it.wraps(op): e.wrapTo(res, it) else: res)
@@ -1416,6 +1499,8 @@ proc unary(e: Emitter, n: XLangNode, expected: TType): Ex =
     let o = if x.form in {fAtom, fChain}: x
             elif x.form in {fCall, fIf}: e.hoist(x)
             else: ex("(" & x.code & ")", x.typ)
+    if e.m.sourceLang == "go" and x.typ.kind == tkInt and x.typ.name == "uint64":
+      return e.libCall("wrapNeg", @[x], x.typ)
     let neg = ex("-" & o.code, x.typ, fUnary)
     if e.m.sourceLang == "go" and x.typ.kind == tkInt and x.typ.intWidth.bits < 64 and
        not x.typ.intWidth.signed:
@@ -1708,7 +1793,9 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
     let v = intLiteral(n.literalValue)
     if expected != nil and expected.kind == tkFloat: ex(v & ".0", tFloat)
     else: ex(v, tInt)
-  of xnkFloatLit: ex(floatLiteral(n.literalValue), tFloat)
+  of xnkFloatLit:
+    let asInt = e.goIntConstant(n, expected)
+    if asInt.isSome: asInt.get else: ex(floatLiteral(n.literalValue), tFloat)
   of xnkStringLit: ex(tuckString(n.literalValue), tStr)
   of xnkCharLit: e.charLiteral(n.literalValue)
   of xnkBoolLit: ex(if n.boolValue: "true" else: "false", tBool)
@@ -1905,15 +1992,19 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
       return
   let saved = e.pre.len
   let target = e.assignTarget(n.binaryLeft)
-  if e.m.sourceLang == "go" and target.typ.kind == tkInt and target.typ.intWidth.bits < 64 and
-     op in {opAddAssign, opSubAssign, opMulAssign, opShiftLeftAssign}:
+  if e.m.sourceLang == "go" and target.typ.kind == tkInt and target.typ.name.len > 0 and
+     op in {opAddAssign, opSubAssign, opMulAssign, opShiftLeftAssign, opDivAssign,
+            opModAssign}:
     # `h *= prime` on a uint32 wraps: `h = h * prime`, wrapped (see `binary`)
     let baseOp = case op
       of opAddAssign: opAdd
       of opSubAssign: opSub
       of opMulAssign: opMul
+      of opDivAssign: opDiv
+      of opModAssign: opMod
       else: opShiftLeft
-    if target.typ.wraps(baseOp):
+    if target.typ.wraps(baseOp) or target.typ.u64Op(baseOp).len > 0 or
+       (baseOp == opMul and target.typ.intWidth.bits == 32):
       e.pre.setLen saved
       e.assign(n.binaryLeft, XLangNode(kind: xnkBinaryExpr, binaryOp: baseOp,
                                        binaryLeft: n.binaryLeft, binaryRight: n.binaryRight))
@@ -2100,7 +2191,8 @@ proc exprStmt(e: Emitter, n: XLangNode) =
           return
       let saved = e.pre.len
       let x = e.assignTarget(n.unaryOperand)
-      if e.m.sourceLang == "go" and x.typ.kind == tkInt and x.typ.wraps(opAdd):
+      if e.m.sourceLang == "go" and x.typ.kind == tkInt and
+         (x.typ.wraps(opAdd) or x.typ.u64Op(opAdd).len > 0):
         # `b++` on a byte wraps at 256
         e.pre.setLen saved
         e.compoundAssign(XLangNode(kind: xnkBinaryExpr,

@@ -791,7 +791,9 @@ proc parseGoInt(raw: string): Option[BiggestInt] =
       return some(fromOct[BiggestInt]("0o" & s[1 .. ^1]))
     return some(parseBiggestInt(s))
   except ValueError, OverflowDefect:
-    return none(BiggestInt)
+    # past int64: a Go uint64 constant, held as its bit pattern
+    try: return some(cast[BiggestInt](parseBiggestUInt(s)))
+    except ValueError, OverflowDefect: return none(BiggestInt)
 
 proc wrapInt*(v: BiggestInt, typeName: string): Option[BiggestInt] =
   ## `v` converted to Go integer type `typeName`: wrapped to its width.
