@@ -30,6 +30,8 @@ type
     tkSeq       ## Seq[elem]
     tkOpt       ## elem?
     tkNamed     ## a user type: object, interface or enum
+    tkFn        ## a fn value: a named `fnsig` (`name`), its params as
+                ## `fields` (v0, v1, ...), its result as `elem`
     tkMap       ## Map[key, elem]: the `Map` helper type (tuck_lib)
     tkRecord    ## an inline record `{a: int, b: str}`: a tuple, or the
                 ## results of a fn that returns several
@@ -66,6 +68,10 @@ proc isKnown*(t: TType): bool =
   of tkUnknown: false
   of tkSeq, tkOpt: t.elem.isKnown
   of tkMap: t.key.isKnown and t.elem.isKnown
+  of tkFn:
+    for f in t.fields:
+      if not f.typ.isKnown: return false
+    t.elem.isNil or t.elem.kind == tkVoid or t.elem.isKnown
   of tkRecord:
     for f in t.fields:
       if not f.typ.isKnown: return false
@@ -89,6 +95,7 @@ proc `$`*(t: TType): string =
   of tkOpt: $t.elem & "?"
   of tkNamed: t.name
   of tkMap: "Map[" & $t.key & ", " & $t.elem & "]"
+  of tkFn: t.name
   of tkRecord:
     var parts: seq[string]
     for f in t.fields: parts.add f.name & ": " & $f.typ
@@ -100,6 +107,7 @@ proc sameType*(a, b: TType): bool =
   case a.kind
   of tkSeq, tkOpt: sameType(a.elem, b.elem)
   of tkMap: sameType(a.key, b.key) and sameType(a.elem, b.elem)
+  of tkFn: a.name == b.name
   of tkNamed: a.name == b.name
   of tkRecord:
     # structural, as Tuck's own inline records are
@@ -194,6 +202,7 @@ type
     topLevelStmts*: seq[XLangNode]                ## script code outside any fn
     globals*: seq[XLangNode]                      ## module mutable vars (unsupported)
     taken*: NameSet                               ## every module-level Tuck name
+    fnSigs*: OrderedTable[string, TType]          ## shape → its `fnsig` (tkFn)
     warnings*: seq[string]
 
 proc newModel*(): Model =
@@ -285,6 +294,23 @@ proc recordType(m: Model, elems: seq[XLangNode]): TType =
     fields.add (taken.fresh(base), t)
   recordOf(fields)
 
+proc fnSig*(m: Model, params: seq[TType], ret: TType): TType =
+  ## The `fnsig` for a fn of this shape, declared once per shape and named
+  ## from it (`FnIntToInt`). Param names do not matter to a fnsig.
+  var fields: seq[tuple[name: string, typ: TType]]
+  var parts: seq[string]
+  for i, p in params:
+    fields.add (name: "v" & $i, typ: p)
+    parts.add typeName(($p).replace("[", "Of").replace("]", "").replace(", ", "And"))
+  let r = if ret.isNil: tVoid else: ret
+  let key = parts.join(",") & "->" & $r
+  if key in m.fnSigs: return m.fnSigs[key]
+  var base = "Fn" & parts.join("And") & (if r.kind == tkVoid: "" else: "To" &
+             typeName(($r).replace("[", "Of").replace("]", "").replace(", ", "And")))
+  if not base.validIdentifier: base = "Fn" & $m.fnSigs.len
+  result = TType(kind: tkFn, fields: fields, elem: r, name: m.taken.fresh(base))
+  m.fnSigs[key] = result
+
 proc mapType*(m: Model, t: XLangNode): TType =
   ## A source type node as a Tuck type. Integers of every width map to `int`
   ## and floats to `f64`: mixing widths is an error in Tuck, and a translation
@@ -303,6 +329,13 @@ proc mapType*(m: Model, t: XLangNode): TType =
   of xnkQualifiedName: m.mapType(t.qualifiedRight)
   of xnkDistinctType: m.mapType(t.distinctBaseType)
   of xnkTupleType: m.recordType(t.tupleTypeElements)
+  of xnkFuncType:
+    var ps: seq[TType]
+    for p in t.funcParams:
+      ps.add(if p.kind == xnkParameter:
+               (if p.paramType.isSome: m.mapType(p.paramType.get) else: tUnknown)
+             else: m.mapType(p))
+    m.fnSig(ps, if t.funcReturnType.isSome: m.mapType(t.funcReturnType.get) else: tVoid)
   of xnkTupleExpr:
     # some parsers write a tuple type as a tuple of types
     m.recordType(t.elements)
@@ -371,7 +404,7 @@ proc pickOverload*(cands: seq[FnInfo], argc: int): FnInfo =
 # Collection
 # =============================================================================
 
-proc paramsOf(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
+proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
   var names: NameSet
   names.incl "self"
   for i, p in ps:

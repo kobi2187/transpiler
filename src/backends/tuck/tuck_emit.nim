@@ -52,6 +52,8 @@ type
     lines: seq[string]
     directIo: bool
     callees: seq[FnInfo]
+    sigCalls: seq[string]   ## fnsigs it calls through: it may reach any fn
+                            ## stored in one (`sigRefs`)
 
   Stub = object
     name: string
@@ -78,6 +80,8 @@ type
     mutated: HashSet[string]
     mutators: HashSet[string]
     loopDepth: int
+    sigRefs: Table[string, seq[FnInfo]]   ## fnsig → fns taken as its values
+    lifted: seq[FnInfo]                   ## lambdas lifted to fns, to emit
 
 const
   SeqAppendNames = ["Add", "add", "append", "push", "Push", "addLast", "AddLast",
@@ -269,6 +273,7 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   of tkStr: ex("\"\"", tStr)
   of tkBool: ex("false", tBool)
   of tkVoid: ex("0", tInt)
+  of tkFn: e.hole("nil fn value", t)   # Tuck has no absent fn
   of tkSeq: Ex(code: "[]", typ: t, form: fEmptyList)
   of tkMap:
     e.useLib "Map"
@@ -386,6 +391,8 @@ proc floatLiteral(raw: string): string =
 
 proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex
 proc assign(e: Emitter, lhs, rhs: XLangNode)
+proc fnRef(e: Emitter, f: FnInfo): Ex
+proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex
 proc assignTarget(e: Emitter, lhs: XLangNode): Ex
 proc rootName(n: XLangNode): string
 
@@ -437,6 +444,8 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
     if f.isGlobal:
       e.calls(f)
       return ex("{} " & f.name, f.ret, fCall)
+  if e.m.fns.getOrDefault(src, @[]).len == 1:
+    return e.fnRef(e.m.fns[src][0])   # a fn named as a value
   case src
   of "true": return ex("true", tBool)
   of "false": return ex("false", tBool)
@@ -521,6 +530,27 @@ proc writeBack(e: Emitter, call: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
   if f.origRet.kind == tkVoid: ex("", tVoid)
   elif f.origRet.kind == tkRecord: ex(t, f.origRet)
   else: ex(t & ".v0", f.origRet, fChain)
+
+proc fnType(e: Emitter, f: FnInfo): TType =
+  var ps: seq[TType]
+  for p in f.params: ps.add p.typ
+  e.m.fnSig(ps, f.ret)
+
+proc fnRef(e: Emitter, f: FnInfo): Ex =
+  ## `:name`, a fn as a value.
+  let t = e.fnType(f)
+  e.sigRefs.mgetOrPut(t.name, @[]).add f
+  ex(":" & f.name, t)
+
+proc callThrough(e: Emitter, fnVal: Ex, args: seq[XLangNode]): Ex =
+  ## A call through a fn value: its fnsig names the payload's fields.
+  let t = fnVal.typ
+  if e.cur != nil and t.name notin e.cur.sigCalls: e.cur.sigCalls.add t.name
+  var params: seq[ParamInfo]
+  for f in t.fields: params.add ParamInfo(src: f.name, name: f.name, typ: f.typ)
+  let pl = if params.len == 0: "{}" else: e.payload(params, args)
+  let target = if fnVal.form in {fAtom, fChain}: fnVal else: e.hoist(fnVal)
+  ex(pl & " " & target.code, t.elem, fCall)
 
 proc callFn(e: Emitter, f: FnInfo, args: seq[XLangNode]): Ex =
   ## A call to a module-level fn (free, static or constructor).
@@ -804,6 +834,33 @@ proc goFormat(e: Emitter, args: seq[XLangNode]): Ex =
   if next < args.len: e.note "extra arguments to a format dropped"
   e.concat(parts)
 
+proc goStringsFn(name: string): (string, int, TType) =
+  ## Go `strings` fns over strs only: (helper, arity, result).
+  case name
+  of "Contains": ("strContains", 2, tBool)
+  of "Index": ("strIndex", 2, tInt)
+  of "LastIndex": ("strLastIndex", 2, tInt)
+  of "HasPrefix": ("strHasPrefix", 2, tBool)
+  of "HasSuffix": ("strHasSuffix", 2, tBool)
+  of "ToLower": ("strToLower", 1, tStr)
+  of "ToUpper": ("strToUpper", 1, tStr)
+  of "TrimSpace": ("strTrimSpace", 1, tStr)
+  of "Fields": ("strFields", 1, seqOf(tStr))
+  of "Split": ("strSplit", 2, seqOf(tStr))
+  of "ReplaceAll": ("strReplaceAll", 3, tStr)
+  else: ("", 0, tVoid)
+
+proc goFnValue(e: Emitter, pkg, name: string): Option[Ex] =
+  ## A Go library fn named as a value (`strings.ToUpper` passed along): the
+  ## helper that stands for it.
+  if pkg != "strings": return
+  let (helper, arity, ret) = goStringsFn(name)
+  if helper.len == 0: return
+  e.useLib helper
+  var ps: seq[TType]
+  for i in 0 ..< arity: ps.add tStr
+  some(ex(":" & helper, e.m.fnSig(ps, ret)))
+
 proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
                      expected: TType): Option[Ex] =
   proc arg(i: int, t: TType = nil): Ex =
@@ -845,19 +902,7 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
                             recordOf(@[(name: "v0", typ: tInt), (name: "v1", typ: tStr)])))
     if name == "Itoa" and args.len == 1: return some(e.toStr(arg(0, tInt)))
   of "strings":
-    let sig = case name
-      of "Contains": ("strContains", 2, tBool)
-      of "Index": ("strIndex", 2, tInt)
-      of "LastIndex": ("strLastIndex", 2, tInt)
-      of "HasPrefix": ("strHasPrefix", 2, tBool)
-      of "HasSuffix": ("strHasSuffix", 2, tBool)
-      of "ToLower": ("strToLower", 1, tStr)
-      of "ToUpper": ("strToUpper", 1, tStr)
-      of "TrimSpace": ("strTrimSpace", 1, tStr)
-      of "Fields": ("strFields", 1, seqOf(tStr))
-      of "Split": ("strSplit", 2, seqOf(tStr))
-      of "ReplaceAll": ("strReplaceAll", 3, tStr)
-      else: ("", 0, tVoid)
+    let sig = goStringsFn(name)
     if sig[0].len > 0 and args.len == sig[1]:
       var xs: seq[Ex]
       for i in 0 ..< args.len: xs.add arg(i, tStr)
@@ -969,6 +1014,9 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   of xnkIdentifier:
     let name = callee.identName
     if name == "$" and args.len == 1: return e.toStr(e.expr(args[0].argOf))
+    let local = e.lookup(name)
+    if local.isSome and local.get.typ.kind == tkFn:
+      return e.callThrough(ex(local.get.name, local.get.typ), args)
     if e.lookup(name).isNone:
       # an implicit-`this` method or a static of the enclosing class
       if e.cls != nil:
@@ -1011,6 +1059,12 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if rti != nil:
       let f = pickOverload(rti.findMethods(name), args.len)
       if f != nil: return e.callMethod(recv, f, args)
+      let fi = rti.findField(name)
+      if fi >= 0 and rti.fields[fi].typ.kind == tkFn:
+        # a fn stored in a field: `{..} obj.field`
+        let r = e.asReceiver(recv)
+        return e.callThrough(ex(r.code & "." & rti.fields[fi].name, rti.fields[fi].typ, fChain),
+                             args)
     if e.m.sourceLang == "go":
       if name == "Error" and args.len == 0 and recv.typ.kind == tkStr: return recv
       let b = e.goBuilderCall(base, recv, name, args)
@@ -1047,6 +1101,9 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
   let dn = dottedName(base)
   if dn.len > 0 and e.lookup(dn.split('.')[0]).isNone and ti.isNil and
      not (e.inMember and e.cls.findField(dn.split('.')[0]) >= 0):
+    if e.m.sourceLang == "go":
+      let v = e.goFnValue(dn, name)
+      if v.isSome: return v.get
     case (dn & "." & name).toLowerAscii
     of "math.pi": return ex("3.141592653589793", tFloat)
     of "math.e": return ex("2.718281828459045", tFloat)
@@ -1329,6 +1386,52 @@ proc mapLiteral(e: Emitter, n: XLangNode, expected: TType): Ex =
     values.add v.code
   ex("{keys: [" & keys.join(", ") & "], values: [" & values.join(", ") & "]} Map", t, fCall)
 
+proc declaredIn(n: XLangNode): HashSet[string] =
+  ## Every name a lambda binds itself: parameters and locals.
+  var names: HashSet[string]
+  walkAll(n, proc(k: XLangNode) =
+    case k.kind
+    of xnkParameter: names.incl k.paramName
+    of xnkVarDecl, xnkLetDecl, xnkConstDecl: names.incl k.declName
+    of xnkExternal_Destructure:
+      for v in k.extDestructVars: names.incl v
+    of xnkForeachStmt:
+      walkAll(k.foreachVar, proc(x: XLangNode) =
+        if x.kind == xnkIdentifier: names.incl x.identName)
+    else: discard)
+  names
+
+proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex =
+  ## A lambda that captures nothing is a fn of its own, lifted to module level
+  ## and passed as `:name`. One that captures a local has no Tuck spelling:
+  ## Tuck has no closures.
+  let own = declaredIn(n)
+  var captured: seq[string]
+  walkAll(n.lambdaBody, proc(k: XLangNode) =
+    if k.kind == xnkIdentifier and k.identName notin own and
+       e.lookup(k.identName).isSome and k.identName notin captured:
+      captured.add k.identName)
+  if captured.len > 0:
+    return e.hole("closure capturing " & captured.join(", "), expected)
+  var params = e.m.paramsOf(n.lambdaParams, false)
+  if expected != nil and expected.kind == tkFn and expected.fields.len == params.len:
+    for i in 0 ..< params.len:
+      if not params[i].typ.isKnown: params[i].typ = expected.fields[i].typ
+  var ret = if n.lambdaReturnType.isSome: e.m.mapType(n.lambdaReturnType.get)
+            elif expected != nil and expected.kind == tkFn: expected.elem
+            else: tVoid
+  var body = n.lambdaBody
+  if body != nil and body.kind != xnkBlockStmt:
+    # an expression lambda: its value is its result
+    body = XLangNode(kind: xnkBlockStmt, blockBody: @[
+      if ret.kind == tkVoid: body
+      else: XLangNode(kind: xnkReturnStmt, returnExpr: some(body))])
+  let base = (if e.fn != nil: e.fn.name else: "lambda") & "Fn"
+  let f = FnInfo(src: " " & base, name: e.m.taken.fresh(base), kind: fkFree,
+                 params: params, ret: ret, body: body, node: n)
+  e.lifted.add f
+  e.fnRef(f)
+
 proc sliceExpr(e: Emitter, n: XLangNode, expected: TType): Ex =
   ## `xs[lo:hi]`, `s[lo:hi]`: a copy (Go's slice shares the array; a Tuck
   ## Seq is a value).
@@ -1438,6 +1541,7 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
     let idx = if i.form in {fCall, fIf}: e.hoist(i) else: i
     ex(e.asReceiver(b).code & "[" & idx.code & "]", elemT, fChain)
   of xnkCallExpr: e.call(n, expected)
+  of xnkLambdaExpr: e.lambda(n, expected)
   of xnkSliceExpr: e.sliceExpr(n, expected)
   of xnkBinaryExpr: e.binary(n, expected)
   of xnkUnaryExpr: e.unary(n, expected)
@@ -1445,7 +1549,10 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
   of xnkExternal_Ternary:
     e.ifExpr(XLangNode(kind: xnkIfStmt, ifCondition: n.extTernaryCondition,
                        ifBody: n.extTernaryThen, elseBody: some(n.extTernaryElse)), expected)
-  of xnkArrayLiteral, xnkSequenceLiteral: e.listLiteral(n.elements, expected)
+  of xnkArrayLiteral, xnkSequenceLiteral:
+    # a literal that writes its own type (Go `[]string{}`) says what it holds
+    let t = if n.collectionType.isSome: e.m.mapType(n.collectionType.get) else: nil
+    e.listLiteral(n.elements, if t != nil and t.kind == tkSeq: t else: expected)
   of xnkTupleExpr: e.recordLiteral(n.elements, expected)
   of xnkMapLiteral: e.mapLiteral(n, expected)
   of xnkListExpr: e.listLiteral(n.legacyElements, expected)
@@ -1646,7 +1753,7 @@ proc localDecl(e: Emitter, n: XLangNode) =
     t = v.typ
   let mutable = n.kind == xnkVarDecl and n.declName in e.mutated or
                 n.kind != xnkVarDecl and n.declName in e.mutated
-  let annotate = v.form == fEmptyList or
+  let annotate = v.form == fEmptyList or t.kind == tkFn or   # `:f` alone is f's own shape
                  (declared != nil and declared.isKnown and not sameType(declared, v.typ))
   let name = e.declare(n.declName, t)
   e.flush()
@@ -2618,6 +2725,11 @@ proc settleEffects(e: Emitter) =
           o.fn.io = true
           changed = true
           break
+      for sig in o.sigCalls:
+        for c in e.sigRefs.getOrDefault(sig, @[]):
+          if c.io and not o.fn.io:
+            o.fn.io = true
+            changed = true
     for ti in e.m.types.values:
       if ti.kind != tyObject: continue
       for f in ti.methods:
@@ -2702,6 +2814,13 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
         e.note "abstract method " & ti.src & "." & f.src & " left pending"
     for s in ti.staticVars:
       e.note "static variable " & ti.src & "." & s & " not translated"
+  # lambdas lifted while emitting (which may lift more)
+  var nLifted = 0
+  while nLifted < e.lifted.len:
+    let f = e.lifted[nLifted]
+    inc nLifted
+    e.outs.add e.emitFnBody(f)
+    m.fns[f.src & $nLifted] = @[f]
   e.settleEffects()
   var byFn = initTable[FnInfo, FnOut]()
   for o in e.outs: byFn[o.fn] = o
@@ -2731,6 +2850,17 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       o.add "const " & c.name & " = " & v.code
     e.cur = saved
     o.add ""
+  # fn types: `[io]` when a fn stored in one does I/O, so a call through it may
+  for sig in m.fnSigs.values:
+    var ps: seq[string]
+    for f in sig.fields: ps.add f.name & ": " & $concrete(f.typ)
+    var io = false
+    for f in e.sigRefs.getOrDefault(sig.name, @[]):
+      if f.io: io = true
+    o.add "fnsig " & sig.name & " = {" & ps.join(", ") & "} -> " &
+          (if sig.elem.isNil or sig.elem.kind == tkVoid: "void" else: $concrete(sig.elem)) &
+          (if io: " [io]" else: "")
+  if m.fnSigs.len > 0: o.add ""
   # enums
   for ti in m.types.values:
     if ti.kind == tyEnum:
