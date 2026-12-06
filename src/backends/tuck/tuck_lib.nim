@@ -208,6 +208,14 @@ fn errText({err: str}) -> str:
   if err == "":
     return "<nil>"
   return err""", [], []),
+  "fmtSeq": lib("""
+fn fmtSeq[T]({items: Seq[T]}) -> str:
+  var parts: Seq[str] = []
+  for x in items:
+    let text = x.toStr
+    parts = parts.push {value: text}
+  let inner = {parts: parts, sep: " "} joinStr
+  return "[" + inner + "]""""),
   # --- Go strconv -------------------------------------------------------------
   "strAtoi": lib("""
 fn strAtoi({s: str}) -> {v0: int, v1: str}:
@@ -249,6 +257,51 @@ fn fmtHex({n: int}) -> str:
     out = out + parts[k]
     k -= 1
   return out"""),
+  # --- maps ------------------------------------------------------------------------
+  # A Go map as two parallel Seqs: lookups are linear, iteration is in
+  # insertion order (Go's is unspecified, so that is one of its orders).
+  "Map": lib("""
+type Map[K, V] = {keys: Seq[K], values: Seq[V]}""", [], ["seq"]),
+  "mapIndex": lib("""
+fn mapIndex[K, V]({m: Map[K, V], key: K}) -> int:
+  for i, k in m.keys:
+    if k == key:
+      return i
+  return -1""", ["Map"], ["seq"]),
+  "mapGet": lib("""
+fn mapGet[K, V]({m: Map[K, V], key: K, zero: V}) -> V:
+  let i = {m: m, key: key} mapIndex
+  if i < 0:
+    return zero
+  return m.values[i]""", ["mapIndex"], ["seq"]),
+  "mapLookup": lib("""
+fn mapLookup[K, V]({m: Map[K, V], key: K, zero: V}) -> {v0: V, v1: bool}:
+  let i = {m: m, key: key} mapIndex
+  if i < 0:
+    return {v0: zero, v1: false}
+  return {v0: m.values[i], v1: true}""", ["mapIndex"], ["seq"]),
+  "mapSet": lib("""
+fn mapSet[K, V]({m: Map[K, V], key: K, value: V}) -> Map[K, V]:
+  var out = m
+  let i = {m: m, key: key} mapIndex
+  if i >= 0:
+    {items: out.values, index: i, value: value} setAt
+    return out
+  out.keys = out.keys.push {value: key}
+  out.values = out.values.push {value: value}
+  return out""", ["mapIndex"], ["seq"]),
+  "mapDelete": lib("""
+fn mapDelete[K, V]({m: Map[K, V], key: K}) -> Map[K, V]:
+  let i = {m: m, key: key} mapIndex
+  if i < 0:
+    return m
+  var keys: Seq[K] = []
+  var values: Seq[V] = []
+  for j, k in m.keys:
+    if j != i:
+      keys = keys.push {value: k}
+      values = values.push {value: m.values[j]}
+  return {keys: keys, values: values} Map""", ["mapIndex"], ["seq"]),
   # --- sequences ----------------------------------------------------------------
   "seqSlice": lib("""
 fn seqSlice[T]({items: Seq[T], lo: int, hi: int}) -> Seq[T]:
@@ -262,6 +315,17 @@ fn seqFilled[T]({value: T, count: int}) -> Seq[T]:
   for i in 1 .. count:
     out = out.push {value: value}
   return out""", [], ["seq"]),
+  "seqSorted": lib("""
+fn seqSorted[T]({items: Seq[T]}) -> Seq[T]:
+  var out = items
+  for i in 1 .. (out.len - 1):
+    let x = out[i]
+    var j = i - 1
+    for j >= 0 and out[j] > x:
+      {items: out, index: j + 1, value: out[j]} setAt
+      j -= 1
+    {items: out, index: j + 1, value: x} setAt
+  return out""", [], ["seq"]),
 }.toTable
 
 proc libNames*(): seq[string] =
@@ -273,6 +337,16 @@ proc paramNames*(name: string): seq[string] =
   let a = head.find("({")
   let b = head.find("})")
   if a < 0 or b < 0: return
-  for part in head[a + 2 ..< b].split(","):
-    let p = part.strip
-    if p.len > 0: result.add p.split(":")[0].strip
+  # split at the commas outside brackets: `m: Map[K, V], key: K`
+  var depth = 0
+  var cur = ""
+  for c in head[a + 2 ..< b] & ",":
+    case c
+    of '[', '{', '(': inc depth; cur.add c
+    of ']', '}', ')': dec depth; cur.add c
+    of ',':
+      if depth == 0:
+        if cur.strip.len > 0: result.add cur.split(":")[0].strip
+        cur = ""
+      else: cur.add c
+    else: cur.add c

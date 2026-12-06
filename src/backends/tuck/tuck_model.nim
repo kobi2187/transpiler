@@ -30,12 +30,14 @@ type
     tkSeq       ## Seq[elem]
     tkOpt       ## elem?
     tkNamed     ## a user type: object, interface or enum
+    tkMap       ## Map[key, elem]: the `Map` helper type (tuck_lib)
     tkRecord    ## an inline record `{a: int, b: str}`: a tuple, or the
                 ## results of a fn that returns several
 
   TType* = ref object
     kind*: TKind
-    elem*: TType   ## tkSeq, tkOpt
+    elem*: TType   ## tkSeq, tkOpt; tkMap: the value type
+    key*: TType    ## tkMap
     name*: string  ## tkNamed: the Tuck type name
     fields*: seq[tuple[name: string, typ: TType]]  ## tkRecord, in order
 
@@ -53,6 +55,7 @@ let
 proc seqOf*(t: TType): TType = TType(kind: tkSeq, elem: t)
 proc optOf*(t: TType): TType = TType(kind: tkOpt, elem: t)
 proc named*(name: string): TType = TType(kind: tkNamed, name: name)
+proc mapOf*(key, value: TType): TType = TType(kind: tkMap, key: key, elem: value)
 proc recordOf*(fields: seq[tuple[name: string, typ: TType]]): TType =
   TType(kind: tkRecord, fields: fields)
 
@@ -62,6 +65,7 @@ proc isKnown*(t: TType): bool =
   case t.kind
   of tkUnknown: false
   of tkSeq, tkOpt: t.elem.isKnown
+  of tkMap: t.key.isKnown and t.elem.isKnown
   of tkRecord:
     for f in t.fields:
       if not f.typ.isKnown: return false
@@ -84,6 +88,7 @@ proc `$`*(t: TType): string =
   of tkSeq: "Seq[" & $t.elem & "]"
   of tkOpt: $t.elem & "?"
   of tkNamed: t.name
+  of tkMap: "Map[" & $t.key & ", " & $t.elem & "]"
   of tkRecord:
     var parts: seq[string]
     for f in t.fields: parts.add f.name & ": " & $f.typ
@@ -94,6 +99,7 @@ proc sameType*(a, b: TType): bool =
   if a.kind != b.kind: return false
   case a.kind
   of tkSeq, tkOpt: sameType(a.elem, b.elem)
+  of tkMap: sameType(a.key, b.key) and sameType(a.elem, b.elem)
   of tkNamed: a.name == b.name
   of tkRecord:
     # structural, as Tuck's own inline records are
@@ -285,6 +291,7 @@ proc mapType*(m: Model, t: XLangNode): TType =
     m.mapNamed(t.genericTypeName, args)
   of xnkGenericName: m.mapNamed(t.genericNameIdentifier, t.genericNameArgs)
   of xnkArrayType: seqOf(m.mapType(t.elementType))
+  of xnkMapType: mapOf(m.mapType(t.keyType), m.mapType(t.valueType))
   of xnkPointerType, xnkReferenceType: m.mapType(t.referentType)
   of xnkQualifiedName: m.mapType(t.qualifiedRight)
   of xnkDistinctType: m.mapType(t.distinctBaseType)
@@ -648,6 +655,8 @@ proc initializerType(m: Model, d: XLangNode): TType =
   case v.kind
   of xnkSequenceLiteral, xnkArrayLiteral:
     if v.collectionType.isSome: return m.mapType(v.collectionType.get)
+  of xnkMapLiteral:
+    if v.mapLiteralType.isSome: return m.mapType(v.mapLiteralType.get)
   of xnkCallExpr:
     if v.isConstructor: return m.mapType(v.callee)
   else: discard

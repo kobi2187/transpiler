@@ -35,7 +35,7 @@ type
     fBin         ## binary operator at the top
     fUnary       ## `-x`, `not (x)`, `x ~f64`
     fIf          ## value `if c: a else: b`: only a whole RHS
-    fEmptyList   ## `[]`: needs its type from the binding
+    fEmptyList   ## `[]`, an empty Map: needs its type from the binding
 
   Ex = object
     code: string
@@ -174,6 +174,7 @@ proc concrete(t: TType): TType =
   ## A type a stub signature can spell: unknown parts guessed as int.
   if t.isNil or t.kind == tkUnknown: return tInt
   if t.kind in {tkSeq, tkOpt}: return TType(kind: t.kind, elem: concrete(t.elem))
+  if t.kind == tkMap: return mapOf(concrete(t.key), concrete(t.elem))
   if t.kind == tkRecord:
     var fs: seq[tuple[name: string, typ: TType]]
     for f in t.fields: fs.add (f.name, concrete(f.typ))
@@ -197,7 +198,7 @@ proc hole(e: Emitter, what: string, expected: TType, n: XLangNode = nil): Ex =
 proc hoist(e: Emitter, x: Ex): Ex =
   let name = e.temp()
   if x.form == fEmptyList:
-    e.pre.add "let " & name & ": " & $concrete(x.typ) & " = []"
+    e.pre.add "let " & name & ": " & $concrete(x.typ) & " = " & x.code
   else:
     e.pre.add "let " & name & " = " & x.code
   ex(name, x.typ)
@@ -239,6 +240,26 @@ proc asCondition(e: Emitter, x: Ex): Ex =
 # Types and defaults
 # =============================================================================
 
+proc helper(e: Emitter, name, body: string) =
+  if name notin e.helpers: e.helpers[name] = body
+
+proc useLib(e: Emitter, name: string) =
+  ## Write helper `name` (and every helper it calls) into this file.
+  if name in e.helpers: return
+  let l = LibFns[name]
+  e.helper(name, l.src)
+  for i in l.imports: e.useImport i
+  for d in l.deps: e.useLib d
+
+proc libCall(e: Emitter, name: string, args: seq[Ex], ret: TType): Ex =
+  ## A call to helper `name`, `args` in its parameter order.
+  e.useLib name
+  let ps = paramNames(name)
+  var parts: seq[string]
+  for i, a in args:
+    parts.add ps[i] & ": " & e.asPayload(a).code
+  ex("{" & parts.join(", ") & "} " & name, ret, fCall)
+
 proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   ## Tuck has no uninitialised `var`: every declaration gets a value.
   if t.isNil: return e.hole("default value", tInt)
@@ -249,6 +270,9 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   of tkBool: ex("false", tBool)
   of tkVoid: ex("0", tInt)
   of tkSeq: Ex(code: "[]", typ: t, form: fEmptyList)
+  of tkMap:
+    e.useLib "Map"
+    Ex(code: "{keys: [], values: []} Map", typ: t, form: fEmptyList)
   of tkOpt: ex("none", t)
   of tkRecord:
     var parts: seq[string]
@@ -362,6 +386,7 @@ proc floatLiteral(raw: string): string =
 
 proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex
 proc assign(e: Emitter, lhs, rhs: XLangNode)
+proc assignTarget(e: Emitter, lhs: XLangNode): Ex
 
 proc isBlank(n: XLangNode): bool =
   n.kind == xnkIdentifier and n.identName == "_"
@@ -493,12 +518,12 @@ proc stubCall(e: Emitter, name: string, recv: Option[Ex], args: seq[XLangNode],
   for i, p in params: parts.add p.name & ": " & vals[i]
   ex("{" & parts.join(", ") & "} " & stubName, ret, fCall)
 
-proc libCall(e: Emitter, name: string, args: seq[Ex], ret: TType): Ex
-
 proc toStr(e: Emitter, x: Ex): Ex =
   if x.typ.kind == tkStr and x.typ.name == "error":
     return e.libCall("errText", @[x], tStr)   # a nil error prints `<nil>`
   if x.typ.kind == tkStr: return x
+  if x.typ.kind == tkSeq and e.m.sourceLang == "go":
+    return e.libCall("fmtSeq", @[x], tStr)   # `[1 2 3]`, as fmt prints a slice
   e.useImport "str"
   let r = e.asReceiver(x)
   ex(r.code & ".toStr", tStr, fChain)
@@ -518,26 +543,6 @@ proc printCall(e: Emitter, fnName: string, args: seq[XLangNode]): Ex =
   e.markIo()
   let text = e.asPayload(e.joinedText(args))
   ex("{text: " & text.code & "} " & fnName, tVoid, fCall)
-
-proc helper(e: Emitter, name, body: string) =
-  if name notin e.helpers: e.helpers[name] = body
-
-proc useLib(e: Emitter, name: string) =
-  ## Write helper `name` (and every helper it calls) into this file.
-  if name in e.helpers: return
-  let l = LibFns[name]
-  e.helper(name, l.src)
-  for i in l.imports: e.useImport i
-  for d in l.deps: e.useLib d
-
-proc libCall(e: Emitter, name: string, args: seq[Ex], ret: TType): Ex =
-  ## A call to helper `name`, `args` in its parameter order.
-  e.useLib name
-  let ps = paramNames(name)
-  var parts: seq[string]
-  for i, a in args:
-    parts.add ps[i] & ": " & e.asPayload(a).code
-  ex("{" & parts.join(", ") & "} " & name, ret, fCall)
 
 proc mathCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType): Option[Ex] =
   ## `Math.Sqrt`, `math.Pow`, `abs`, `min`, `max` and friends.
@@ -649,6 +654,9 @@ proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType
   of "len":
     if args.len == 1:
       let x = e.expr(args[0].argOf)
+      if x.typ.kind == tkMap:
+        e.useImport "seq"
+        return some(ex(e.asReceiver(x).code & ".keys.len", tInt, fChain))
       if x.typ.kind == tkSeq: e.useImport "seq"
       return some(ex(e.asReceiver(x).code & ".len", tInt, fChain))
   of "str", "String":
@@ -774,6 +782,15 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
       for a in args: ps.add e.toStr(e.expr(a.argOf))
       return some(e.concat(ps))
     else: discard
+  of "sort":
+    if name in ["Strings", "Ints", "Float64s"] and args.len == 1:
+      # sorts in place: the slice is assigned its sorted copy
+      let xs = e.assignTarget(args[0].argOf)
+      if xs.typ.kind == tkSeq:
+        let c = e.libCall("seqSorted", @[xs], xs.typ)
+        e.flush()
+        e.line xs.code & " = " & c.code
+        return some(ex("", tVoid))
   of "errors":
     if name == "New" and args.len == 1: return some(arg(0, tStr))
     if name == "Is" and args.len == 2:
@@ -825,7 +842,18 @@ proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType):
     if args.len == 1:
       let x = e.expr(args[0].argOf)
       if x.typ.kind == tkInt: return some(x)
+  of "delete":
+    if args.len == 2:
+      let m = e.assignTarget(args[0].argOf)
+      if m.typ.kind == tkMap:
+        let k = e.coerce(e.expr(args[1].argOf, m.typ.key), m.typ.key)
+        let c = e.libCall("mapDelete", @[m, k], m.typ)
+        e.flush()
+        e.line m.code & " = " & c.code
+        return some(ex("", tVoid))
   of "make":
+    if args.len >= 1 and args[0].argOf.kind == xnkMapType:
+      return some(e.defaultValue(e.m.mapType(args[0].argOf)))
     if args.len >= 1 and args[0].argOf.kind == xnkArrayType:
       let t = e.m.mapType(args[0].argOf)
       let n = if args.len >= 2: args[1].argOf else: nil
@@ -1219,6 +1247,46 @@ proc recordLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
     parts.add name & ": " & v.code
   ex("{" & parts.join(", ") & "}", recordOf(fields), fCall)
 
+# --- Go maps: the `Map` helper type --------------------------------------------
+
+proc mapRead(e: Emitter, m: Ex, key: XLangNode, fn: string, ret: TType): Ex =
+  ## `m[k]` (`mapGet`: the zero value when absent), or `v, ok := m[k]`
+  ## (`mapLookup`).
+  let k = e.coerce(e.expr(key, m.typ.key), m.typ.key)
+  e.libCall(fn, @[m, k, e.defaultValue(m.typ.elem)], ret)
+
+proc mapTarget(e: Emitter, lhs: XLangNode): Option[(Ex, Ex)] =
+  ## For `m[k]` with `m` a map: the map, as an assignable place, and the key.
+  if lhs.kind != xnkIndexExpr or lhs.indexArgs.len != 1: return
+  let saved = e.pre.len
+  let m = e.assignTarget(lhs.indexExpr)
+  if m.typ.kind != tkMap:
+    e.pre.setLen saved
+    return
+  some((m, e.coerce(e.expr(lhs.indexArgs[0], m.typ.key), m.typ.key)))
+
+proc mapStore(e: Emitter, m, key, value: Ex) =
+  ## `m[k] = v`: a Map is a value, so the store is `m = {...} mapSet`.
+  let c = e.libCall("mapSet", @[m, key, value], m.typ)
+  e.flush()
+  e.line m.code & " = " & c.code
+
+proc mapLiteral(e: Emitter, n: XLangNode, expected: TType): Ex =
+  var t = if n.mapLiteralType.isSome: e.m.mapType(n.mapLiteralType.get) else: expected
+  if t.isNil or t.kind != tkMap: t = mapOf(tUnknown, tUnknown)
+  e.useLib "Map"
+  if n.entries.len == 0: return e.defaultValue(t)
+  var keys, values: seq[string]
+  for en in n.entries:
+    if en.kind != xnkDictEntry: return e.hole("map entry " & $en.kind, t)
+    let k = e.asPayload(e.coerce(e.expr(en.key, t.key), t.key))
+    let v = e.asPayload(e.coerce(e.expr(en.value, t.elem), t.elem))
+    if not t.key.isKnown: t.key = k.typ
+    if not t.elem.isKnown: t.elem = v.typ
+    keys.add k.code
+    values.add v.code
+  ex("{keys: [" & keys.join(", ") & "], values: [" & values.join(", ") & "]} Map", t, fCall)
+
 proc sliceExpr(e: Emitter, n: XLangNode, expected: TType): Ex =
   ## `xs[lo:hi]`, `s[lo:hi]`: a copy (Go's slice shares the array; a Tuck
   ## Seq is a value).
@@ -1317,6 +1385,8 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
   of xnkIndexExpr:
     let b = e.expr(n.indexExpr)
     if n.indexArgs.len != 1: return e.hole("multi-index", expected)
+    if b.typ.kind == tkMap:
+      return e.mapRead(b, n.indexArgs[0], "mapGet", b.typ.elem)
     let i = e.expr(n.indexArgs[0], tInt)
     if b.typ.kind == tkStr:
       e.useImport "str"
@@ -1335,6 +1405,7 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
                        ifBody: n.extTernaryThen, elseBody: some(n.extTernaryElse)), expected)
   of xnkArrayLiteral, xnkSequenceLiteral: e.listLiteral(n.elements, expected)
   of xnkTupleExpr: e.recordLiteral(n.elements, expected)
+  of xnkMapLiteral: e.mapLiteral(n, expected)
   of xnkListExpr: e.listLiteral(n.legacyElements, expected)
   of xnkArrayLit: e.listLiteral(n.legacyArrayElements, expected)
   of xnkImplicitArrayCreation: e.listLiteral(n.implicitArrayElements, expected)
@@ -1408,6 +1479,12 @@ proc assign(e: Emitter, lhs, rhs: XLangNode) =
   if lhs.kind == xnkTupleExpr:
     e.unpack(lhs.elements, rhs)
     return
+  let mt = e.mapTarget(lhs)
+  if mt.isSome:
+    let (m, k) = mt.get
+    let v = e.coerce(e.expr(rhs, m.typ.elem), m.typ.elem)
+    e.mapStore(m, k, v)
+    return
   let (recv, setter) = e.setterFor(lhs)
   if setter != nil:
     let c = e.callMethod(recv.get, setter, @[rhs])
@@ -1421,8 +1498,45 @@ proc assign(e: Emitter, lhs, rhs: XLangNode) =
   e.flush()
   e.line target.code & " = " & v.code
 
+proc bindTemp(e: Emitter, x: Ex): XLangNode =
+  ## Evaluate `x` once into a temp, and return an identifier that reads it.
+  ## The identifier's source name starts with a space, which no source name
+  ## does, so it never shadows one.
+  let name = e.temp(if x.typ.kind == tkRecord: "results" else: "tmp")
+  let key = " " & name
+  e.flush()
+  if x.form == fEmptyList:
+    e.line "let " & name & ": " & $concrete(x.typ) & " = " & x.code
+  else:
+    e.line "let " & name & " = " & x.code
+  e.scopes[^1][key] = Local(name: name, typ: x.typ)
+  ident(key)
+
+
 proc compoundAssign(e: Emitter, n: XLangNode) =
   let op = n.binaryOp
+  if n.binaryLeft.kind == xnkIndexExpr:
+    let saved = e.pre.len
+    let b = e.expr(n.binaryLeft.indexExpr)
+    e.pre.setLen saved
+    if b.typ.kind == tkMap:
+      # `m[k] += v` → `m[k] = m[k] + v`, through mapGet and mapSet, the key
+      # read once
+      var lhs = n.binaryLeft
+      let k = lhs.indexArgs[0]
+      if k.kind notin {xnkIdentifier, xnkIntLit, xnkStringLit, xnkCharLit, xnkBoolLit}:
+        lhs = XLangNode(kind: xnkIndexExpr, indexExpr: lhs.indexExpr,
+                        indexArgs: @[e.bindTemp(e.coerce(e.expr(k, b.typ.key), b.typ.key))])
+      let baseOp = case op
+        of opAddAssign, opConcatAssign: opAdd
+        of opSubAssign: opSub
+        of opMulAssign: opMul
+        of opDivAssign: opDiv
+        of opModAssign: opMod
+        else: opAdd
+      e.assign(lhs, XLangNode(kind: xnkBinaryExpr, binaryOp: baseOp,
+                              binaryLeft: lhs, binaryRight: n.binaryRight))
+      return
   let target = e.assignTarget(n.binaryLeft)
   var r = e.expr(n.binaryRight, target.typ)
   let isF = target.typ.kind == tkFloat
@@ -1506,25 +1620,19 @@ proc mentions(n: XLangNode, names: HashSet[string]): bool =
   found
 
 
-proc bindTemp(e: Emitter, x: Ex): XLangNode =
-  ## Evaluate `x` once into a temp, and return an identifier that reads it.
-  ## The identifier's source name starts with a space, which no source name
-  ## does, so it never shadows one.
-  let name = e.temp(if x.typ.kind == tkRecord: "results" else: "tmp")
-  let key = " " & name
-  e.flush()
-  if x.form == fEmptyList:
-    e.line "let " & name & ": " & $concrete(x.typ) & " = []"
-  else:
-    e.line "let " & name & " = " & x.code
-  e.scopes[^1][key] = Local(name: name, typ: x.typ)
-  ident(key)
-
 proc fieldsOf(e: Emitter, rhs: XLangNode, count: int): seq[XLangNode] =
   ## The `count` values of a tuple-valued `rhs` (a call returning several
   ## results), each a read of a temp's field; empty when `rhs` is not one.
   let saved = e.pre.len
-  let v = e.expr(rhs)
+  var v: Ex
+  if count == 2 and rhs.kind == xnkIndexExpr and rhs.indexArgs.len == 1:
+    let m = e.expr(rhs.indexExpr)
+    if m.typ.kind == tkMap:
+      v = e.mapRead(m, rhs.indexArgs[0], "mapLookup",
+                    recordOf(@[(name: "v0", typ: m.typ.elem), (name: "v1", typ: tBool)]))
+    else:
+      e.pre.setLen saved
+  if v.typ.isNil: v = e.expr(rhs)
   if v.typ.kind != tkRecord or v.typ.fields.len != count:
     e.pre.setLen saved
     return
@@ -1601,6 +1709,17 @@ proc exprStmt(e: Emitter, n: XLangNode) =
   case n.kind
   of xnkUnaryExpr:
     if n.unaryOp in {opPreIncrement, opPostIncrement, opPreDecrement, opPostDecrement}:
+      if n.unaryOperand.kind == xnkIndexExpr:
+        let saved = e.pre.len
+        let b = e.expr(n.unaryOperand.indexExpr)
+        e.pre.setLen saved
+        if b.typ.kind == tkMap:
+          e.compoundAssign(XLangNode(kind: xnkBinaryExpr,
+            binaryOp: if n.unaryOp in {opPreIncrement, opPostIncrement}: opAddAssign
+                      else: opSubAssign,
+            binaryLeft: n.unaryOperand,
+            binaryRight: XLangNode(kind: xnkIntLit, literalValue: "1")))
+          return
       let x = e.assignTarget(n.unaryOperand)
       e.flush()
       e.line x.code & (if n.unaryOp in {opPreIncrement, opPostIncrement}: " += 1" else: " -= 1")
@@ -1721,6 +1840,33 @@ proc rangeString(e: Emitter, n: XLangNode, src: Ex) =
   dec e.loopDepth
   e.popScope()
 
+proc rangeMap(e: Emitter, n: XLangNode, src: Ex) =
+  ## `for k, v := range m`: over the keys, in insertion order, reading each
+  ## value by position. The scope is pushed by the caller.
+  e.useImport "seq"
+  let m = if src.form == fAtom: src else: e.hoist(src)
+  e.flush()
+  let v = n.foreachVar
+  var kName, vName = ""
+  if v.kind == xnkTupleExpr:
+    if v.elements.len >= 1 and not v.elements[0].isBlank: kName = v.elements[0].identName
+    if v.elements.len >= 2 and not v.elements[1].isBlank: vName = v.elements[1].identName
+  elif v.kind == xnkIdentifier and not v.isBlank:
+    kName = v.identName
+  let pos = e.temp("pos")
+  let key = if kName.len > 0: e.declare(kName, m.typ.key) else: "_"
+  e.line "for " & pos & ", " & key & " in " & m.code & ".keys:"
+  if vName.len > 0:
+    e.ind += 2
+    let name = e.declare(vName, m.typ.elem)
+    e.line (if vName in e.mutated: "var " else: "let ") & name & " = " & m.code &
+           ".values[" & pos & "]"
+    e.ind -= 2
+  inc e.loopDepth
+  e.emitBlock(n.foreachBody)
+  dec e.loopDepth
+  e.popScope()
+
 proc foreachStmt(e: Emitter, n: XLangNode) =
   var iter = n.foreachIter
   # Python `range(...)` and similar
@@ -1740,6 +1886,9 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
   if it.typ.kind == tkStr: elemT = tStr
   if it.typ.kind == tkStr and e.m.sourceLang == "go":
     e.rangeString(n, src)
+    return
+  if it.typ.kind == tkMap:
+    e.rangeMap(n, src)
     return
   var head: string
   case n.foreachVar.kind
@@ -2184,6 +2333,12 @@ proc computeMutators(m: Model): HashSet[string] =
           changed = true
   muts
 
+proc isInPlaceCall(callee: XLangNode): bool =
+  ## Go library calls that change their first argument: the translation
+  ## assigns it (`delete(m, k)` → `m = {...} mapDelete`).
+  let d = dottedName(callee)
+  d in ["delete", "sort.Strings", "sort.Ints", "sort.Float64s"]
+
 proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
   ## Source names of locals and params the body writes: assigned, updated,
   ## or the receiver of a mutating call.
@@ -2193,6 +2348,9 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
     let t = isUpdate(k)
     if t != nil:
       let n = rootName(t)
+      if n.len > 0: r.incl n
+    if k.kind == xnkCallExpr and k.args.len > 0 and isInPlaceCall(k.callee):
+      let n = rootName(k.args[0].argOf)
       if n.len > 0: r.incl n
     if k.kind == xnkTupleUnpacking:
       for x in k.unpackTargets:

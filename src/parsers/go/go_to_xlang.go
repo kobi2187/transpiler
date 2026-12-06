@@ -379,7 +379,15 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		// Walk the else chain to collect elif branches
 		current := n.Else
 		for current != nil {
-			if elseIf, ok := current.(*ast.IfStmt); ok {
+			if elseIf, ok := current.(*ast.IfStmt); ok && elseIf.Init != nil {
+				// `else if x := f(); c`: its init runs only on this path, so the
+				// rest of the chain nests under the else
+				elseBody = map[string]interface{}{
+					"kind":      "xnkBlockStmt",
+					"blockBody": []interface{}{convertToXLang(elseIf, stats)},
+				}
+				break
+			} else if ok {
 				// This is an elif branch
 				elifBranches = append(elifBranches, map[string]interface{}{
 					"condition": convertToXLang(elseIf.Cond, stats),
@@ -397,13 +405,13 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 			}
 		}
 
-		return map[string]interface{}{
+		return withInit(n.Init, map[string]interface{}{
 			"kind":         "xnkIfStmt",
 			"ifCondition":  convertToXLang(n.Cond, stats),
 			"ifBody":       convertToXLang(n.Body, stats),
 			"elifBranches": elifBranches,
 			"elseBody":     elseBody,
-		}
+		}, stats)
 
 	case *ast.ForStmt:
 		if n.Init == nil && n.Post == nil {
@@ -505,19 +513,19 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		// Check if this is a tagless switch (switch without expression)
 		if n.Tag == nil {
 			stats.Constructs["xnkExternal_GoTaglessSwitch"]++
-			return map[string]interface{}{
+			return withInit(n.Init, map[string]interface{}{
 				"kind":                    "xnkExternal_GoTaglessSwitch",
 				"extGoTaglessSwitchCases": cases,
-			}
+			}, stats)
 		}
 
 		// Regular switch with expression
 		stats.Constructs["xnkSwitchStmt"]++
-		return map[string]interface{}{
+		return withInit(n.Init, map[string]interface{}{
 			"kind":        "xnkSwitchStmt",
 			"switchExpr":  convertToXLang(n.Tag, stats),
 			"switchCases": cases,
-		}
+		}, stats)
 
 	case *ast.DeferStmt:
 		stats.Constructs["xnkDeferStmt"]++
@@ -980,6 +988,18 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 	}
 
 	return nil
+}
+
+// withInit puts the init statement of `if init; c` or `switch init; x` ahead
+// of the statement, in a block of their own.
+func withInit(init ast.Stmt, node map[string]interface{}, stats *Statistics) map[string]interface{} {
+	if init == nil {
+		return node
+	}
+	return map[string]interface{}{
+		"kind":      "xnkBlockStmt",
+		"blockBody": []interface{}{convertToXLang(init, stats), node},
+	}
 }
 
 func convertFunc(n *ast.FuncDecl, stats *Statistics) map[string]interface{} {
