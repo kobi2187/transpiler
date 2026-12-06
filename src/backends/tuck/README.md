@@ -135,6 +135,11 @@ The header of each file lists the ones it hit.
 | Go `nil` slices and maps | `xs == nil` is `xs.len == 0` (reported): an empty slice and a nil one are the same here. |
 | function types and values | a `fnsig` per shape (`func(int) int` → `fnsig FnIntToInt = {v0: int} -> int`, `[io]` when a fn stored in one does I/O); a fn named as a value is `:name`, a call through one `{v0: x} f`. A lambda that captures nothing is lifted to a fn of its own (`mainFn`). Tuck has no closures, so one that captures locals is converted where it can be: a local closure (`mul := func(x int) int { return x * k }`) that is only ever called and never writes what it captures is lifted with its captures as extra parameters (`{x: x, k: k} scaleMul`), each call passing their values as they stand; `sort.Slice` / `sort.SliceStable` lift the less fn the same way and sort a permutation of indices (stable). Any other capturing lambda is a `pending` stub. |
 | `fmt.Print`, `fmt.Sprint` | a space between two operands only when neither is a string, as Go writes them. |
+| C# text of a `double`, a `bool` | as .NET writes them: the same shortest round-trip digits Tuck prints, laid out as `7`, `0.0001`, `1E-05`, `1E+17`, `-0`, `NaN`, `Infinity`, and `True`/`False` (`csFloatStr`, `csBoolStr`). |
+| C# `string` methods | `Contains`, `StartsWith`, `EndsWith`, `IndexOf`, `LastIndexOf`, `Substring`, `ToUpper`/`ToLower` (ASCII), `Trim` (ASCII space), `Replace`, `Split`, `string.Join`, `string.IsNullOrEmpty`/`IsNullOrWhiteSpace`. Offsets are byte offsets, which agree with C#'s UTF-16 offsets on ASCII text; comparisons are ordinal. |
+| C# `StringBuilder` | a `str`, its text so far: `new StringBuilder(s)` is `s`, `Append(x)` is `sb = sb + x`, `AppendLine`, `Clear`, `ToString()` and `Length`. |
+| C# `List<T>`, `Dictionary<K, V>` | a `Seq` and a `Map`: `new List<T>()` is `[]` and a collection initializer a list literal. `Add`, `Insert`, `RemoveAt`, `Remove`, `AddRange`, `Clear`, `Sort`, `Reverse` assign the receiver its new value; `Contains`, `IndexOf`, `Count`. On a dictionary: `ContainsKey`, `Add`, `Remove`, `Clear`, `Count`, `Keys`, `Values`, `d[k]`. `Sort` on strings is ordinal where .NET's default compares by culture. |
+| C# interface properties | `string Name { get; }` in an interface is a getter fn the implementing objects define (`fn name`), as a computed property in an object is; a setter adds `setName`. An object that implements one with an auto-property (a field) does not satisfy the interface (reported). |
 | generics, async, LINQ, comprehensions, events, ... | not lowered: each value becomes a `pending` stub (`untranslatedX`) and the construct is reported |
 
 A `pending` fn checks and builds. `tuck ch` lists every one. When a stub is
@@ -151,14 +156,17 @@ end to end:
 3. `tuck b`
 4. run, comparing stdout and the exit code with `expected/NAME.out`
 
-The cases come in three forms: XLang text (`.xlang`), Go (`.go`), and raw
-`.xljs` for the source-specific kinds that no parser building here produces.
+The cases come in four forms: XLang text (`.xlang`), Go (`.go`), C# (`.cs`,
+through the Roslyn parser, built from a copy of its sources so its tracked
+`obj/` is untouched), and raw `.xljs` for source-specific kinds no parser
+produces.
 `make_lowering_xljs.py` writes the raw one. `--bless` rewrites the expected
 files, and their diff is the review of an emitter change.
 
 The script needs `nim` on PATH. For stages 2-4 it uses the Tuck compiler from
 `$TUCK`, else `tuck` on PATH, else `../tuck/tuck`; without one those stages
-SKIP. Go cases need `go`.
+SKIP. Go cases need `go`, C# cases `dotnet`. The expected output of every Go
+and C# case is the source program's own output, byte for byte.
 
 ## Tuck compiler defects worked around
 
@@ -178,6 +186,10 @@ reproduces with a few lines of hand-written Tuck.
   build; the emitter always writes the constructor (`... Map`).
 - The `.push {key}` field shorthand fails when the element type is a type
   parameter; the emitter always writes `{value: v}`.
+- A zero-parameter call through an interface used as the receiver of another
+  call (`s.area.toStr`, `s: Shape`) reaches the Nim emitter unlowered and
+  trips its assertion ("an interface call reached the emitter unlowered").
+  The emitter binds such a call to a `let` before calling on it.
 
 ## Parser defects seen while testing
 
@@ -190,6 +202,11 @@ These limit what reaches the backend from real sources; none is the backend's.
   `fallthrough` were dropped, the init statement of `if init; c` and
   `switch init; x` was dropped, `nil`/`true`/`false` arrived as identifiers,
   and the `...` of a call `f(xs...)` was lost (it is now a `spread` unary).
+- C#: fixed alongside this backend: numeric literals arrived as strings,
+  compound assignments (`+=`) lost their operator, `new T(...)` and its
+  initializers were untyped, `var` locals had no type (the semantic model now
+  supplies one), and return, parameter, foreach, cast and other written types
+  were raw text (`"List<string>"`) rather than type nodes.
 - Python: function bodies arrive empty.
 - TypeScript: `typescript_json_to_xlang.nim` does not compile
   (`convertTypeParameter` is undeclared).

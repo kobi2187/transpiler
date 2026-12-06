@@ -51,11 +51,7 @@ partial class Program
         {
             ["kind"] = "xnkCastExpr",
             ["castExpr"] = ConvertExpression(cast.Expression),
-            ["castType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = cast.Type.ToString()
-            }
+            ["castType"] = LocalType(cast.Type)
         };
     }
     static JObject ConvertElementAccess(ElementAccessExpressionSyntax elemAccess)
@@ -90,11 +86,7 @@ partial class Program
                 ["callee"] = new JObject
                 {
                     ["kind"] = "xnkArrayType",
-                    ["elementType"] = new JObject
-                    {
-                        ["kind"] = "xnkNamedType",
-                        ["typeName"] = arrayCreate.Type.ElementType.ToString()
-                    }
+                    ["elementType"] = LocalType(arrayCreate.Type.ElementType)
                 },
                 ["args"] = new JArray()
             };
@@ -181,11 +173,7 @@ partial class Program
                     {
                         ["kind"] = "xnkVarDecl",
                         ["declName"] = variable.Identifier.Text,
-                        ["declType"] = new JObject
-                        {
-                            ["kind"] = "xnkNamedType",
-                            ["typeName"] = usingStmt.Declaration.Type.ToString()
-                        },
+                        ["declType"] = LocalType(usingStmt.Declaration.Type),
                         ["initializer"] = JValue.CreateNull()
                     },
                     ["cleanupHint"] = "Dispose"
@@ -275,10 +263,11 @@ partial class Program
         {
             ["kind"] = "xnkTypeAssertion",
             ["assertExpr"] = ConvertExpression(isPattern.Expression),
-            ["assertType"] = new JObject
+            ["assertType"] = isPattern.Pattern switch
             {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = isPattern.Pattern.ToString()
+                TypePatternSyntax tp => ConvertType(tp.Type),
+                DeclarationPatternSyntax dp => ConvertType(dp.Type),
+                _ => new JObject { ["kind"] = "xnkNamedType", ["typeName"] = isPattern.Pattern.ToString() }
             }
         };
     }
@@ -289,11 +278,7 @@ partial class Program
         {
             ["kind"] = "xnkVarDecl",
             ["declName"] = declExpr.Designation.ToString(),
-            ["declType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = declExpr.Type.ToString()
-            },
+            ["declType"] = LocalType(declExpr.Type),
             ["initializer"] = null
         };
     }
@@ -316,11 +301,7 @@ partial class Program
         {
             ["kind"] = "xnkGenericName",
             ["genericNameIdentifier"] = genericName.Identifier.Text,
-            ["genericNameArgs"] = new JArray(genericName.TypeArgumentList.Arguments.Select(arg => new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = arg.ToString()
-            }))
+            ["genericNameArgs"] = new JArray(genericName.TypeArgumentList.Arguments.Select(arg => ConvertType(arg)))
         };
     }
     static JObject ConvertTypeOf(TypeOfExpressionSyntax typeOf)
@@ -328,11 +309,7 @@ partial class Program
         return new JObject
         {
             ["kind"] = "xnkTypeOfExpr",
-            ["typeOfType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = typeOf.Type.ToString()
-            }
+            ["typeOfType"] = LocalType(typeOf.Type)
         };
     }
     static JObject ConvertBase(BaseExpressionSyntax baseExpr)
@@ -367,11 +344,7 @@ partial class Program
             {
                 ["kind"] = "xnkParameter",
                 ["paramName"] = p.Identifier.Text,
-                ["paramType"] = p.Type != null ? new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = p.Type.ToString()
-                } : JValue.CreateNull(),
+                ["paramType"] = p.Type != null ? LocalType(p.Type) : JValue.CreateNull(),
                 ["defaultValue"] = JValue.CreateNull()
             })
             : lambda is SimpleLambdaExpressionSyntax simple
@@ -379,11 +352,7 @@ partial class Program
             {
                 ["kind"] = "xnkParameter",
                 ["paramName"] = simple.Parameter.Identifier.Text,
-                ["paramType"] = simple.Parameter.Type != null ? new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = simple.Parameter.Type.ToString()
-                } : JValue.CreateNull(),
+                ["paramType"] = simple.Parameter.Type != null ? LocalType(simple.Parameter.Type) : JValue.CreateNull(),
                 ["defaultValue"] = JValue.CreateNull()
             }}
             : Enumerable.Empty<JObject>();
@@ -770,6 +739,11 @@ partial class Program
     }
     static JObject ConvertImplicitObjectCreation(ImplicitObjectCreationExpressionSyntax implicitObjCreate)
     {
+        // `new(...)`: the semantic model knows the type the context gives it
+        var implied = semanticModel?.GetTypeInfo(implicitObjCreate).Type;
+        if (implied != null && implied.TypeKind != TypeKind.Error)
+            return ConvertCreation(TypeFromSymbol(implied), implicitObjCreate.ArgumentList,
+                                   implicitObjCreate.Initializer, implied);
         // C# 9.0 target-typed new: new() { ... } or new(args)
         // The type is inferred from context, so we use a placeholder
         return new JObject
@@ -875,11 +849,7 @@ partial class Program
         return new JObject
         {
             ["kind"] = "xnkExternal_StackAlloc",
-            ["extStackAllocType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = stackAlloc.Type.ToString()
-            },
+            ["extStackAllocType"] = LocalType(stackAlloc.Type),
             ["extStackAllocSize"] = stackAlloc.Initializer != null
         ? ConvertInitializer(stackAlloc.Initializer)
         : JValue.CreateNull()
@@ -976,11 +946,7 @@ partial class Program
         return new JObject
         {
             ["kind"] = "xnkSizeOfExpr",
-            ["sizeOfType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = sizeOf.Type.ToString()
-            }
+            ["sizeOfType"] = LocalType(sizeOf.Type)
         };
     }
     static JObject ConvertArrayType(ArrayTypeSyntax arrayType)
@@ -988,11 +954,7 @@ partial class Program
         return new JObject
         {
             ["kind"] = "xnkArrayType",
-            ["elementType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = arrayType.ElementType.ToString()
-            },
+            ["elementType"] = ConvertType(arrayType.ElementType),
             ["arraySize"] = JValue.CreateNull()  // C# arrays don't have compile-time size in type
         };
     }
@@ -1015,11 +977,7 @@ partial class Program
             {
                 ["kind"] = "xnkVarDecl",
                 ["declName"] = v.Identifier.Text,
-                ["declType"] = new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = fixedStmt.Declaration.Type.ToString()
-                },
+                ["declType"] = LocalType(fixedStmt.Declaration.Type),
                 ["initializer"] = v.Initializer != null ? ConvertExpression(v.Initializer.Value) : JValue.CreateNull()
             })),
             ["extFixedBody"] = ConvertStatement(fixedStmt.Statement)
@@ -1035,18 +993,10 @@ partial class Program
             {
                 ["kind"] = "xnkParameter",
                 ["paramName"] = p.Identifier.Text,
-                ["paramType"] = new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = p.Type?.ToString() ?? "auto"
-                },
+                ["paramType"] = (p.Type != null ? LocalType(p.Type) : new JObject { ["kind"] = "xnkNamedType", ["typeName"] = "auto" }),
                 ["defaultValue"] = JValue.CreateNull()
             })),
-            ["extLocalFuncReturnType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = localFunc.ReturnType.ToString()
-            },
+            ["extLocalFuncReturnType"] = LocalType(localFunc.ReturnType),
             ["extLocalFuncBody"] = localFunc.Body != null ? ConvertBlock(localFunc.Body) : JValue.CreateNull()
         };
     }
@@ -1106,11 +1056,7 @@ partial class Program
             ["kind"] = "xnkExternal_Interface",
             ["extInterfaceName"] = interfaceDecl.Identifier.Text,
             ["extInterfaceBaseTypes"] = interfaceDecl.BaseList != null
-                ? new JArray(interfaceDecl.BaseList.Types.Select(t => new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = t.Type.ToString()
-                }))
+                ? new JArray(interfaceDecl.BaseList.Types.Select(t => LocalType(t.Type)))
                 : new JArray(),
             ["extInterfaceMembers"] = members
         };
@@ -1135,11 +1081,7 @@ partial class Program
             ["kind"] = "xnkStructDecl",
             ["typeNameDecl"] = structDecl.Identifier.Text,
             ["baseTypes"] = structDecl.BaseList != null
-                ? new JArray(structDecl.BaseList.Types.Select(t => new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = t.Type.ToString()
-                }))
+                ? new JArray(structDecl.BaseList.Types.Select(t => LocalType(t.Type)))
                 : new JArray(),
             ["members"] = members
         };
@@ -1154,17 +1096,9 @@ partial class Program
             {
                 ["kind"] = "xnkParameter",
                 ["paramName"] = p.Identifier.Text,
-                ["paramType"] = new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = p.Type?.ToString() ?? "auto"
-                }
+                ["paramType"] = (p.Type != null ? LocalType(p.Type) : new JObject { ["kind"] = "xnkNamedType", ["typeName"] = "auto" })
             })),
-            ["extDelegateReturnType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = delegateDecl.ReturnType.ToString()
-            }
+            ["extDelegateReturnType"] = LocalType(delegateDecl.ReturnType)
         };
     }
     // Class member converters for advanced members
@@ -1200,18 +1134,10 @@ partial class Program
             {
                 ["kind"] = "xnkParameter",
                 ["paramName"] = p.Identifier.Text,
-                ["paramType"] = new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = p.Type?.ToString() ?? "auto"
-                },
+                ["paramType"] = (p.Type != null ? LocalType(p.Type) : new JObject { ["kind"] = "xnkNamedType", ["typeName"] = "auto" }),
                 ["defaultValue"] = JValue.CreateNull()
             })),
-            ["extOperatorReturnType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = operatorDecl.ReturnType.ToString()
-            },
+            ["extOperatorReturnType"] = LocalType(operatorDecl.ReturnType),
             ["extOperatorBody"] = bodyJson
         };
     }
@@ -1257,17 +1183,9 @@ partial class Program
             ["extConversionIsImplicit"] = conversionOp.ImplicitOrExplicitKeyword.Text == "implicit",
             ["extConversionParamName"] = paramName,
             ["extConversionFromType"] = conversionOp.ParameterList.Parameters.Count > 0
-                ? new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = conversionOp.ParameterList.Parameters[0].Type?.ToString() ?? "unknown"
-                }
+                ? (conversionOp.ParameterList.Parameters[0].Type != null ? LocalType(conversionOp.ParameterList.Parameters[0].Type) : new JObject { ["kind"] = "xnkNamedType", ["typeName"] = "unknown" })
                 : new JObject { ["kind"] = "xnkNamedType", ["typeName"] = "unknown" },
-            ["extConversionToType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = conversionOp.Type.ToString()
-            },
+            ["extConversionToType"] = LocalType(conversionOp.Type),
             ["extConversionBody"] = bodyJson
         };
     }
@@ -1335,20 +1253,12 @@ partial class Program
         return new JObject
         {
             ["kind"] = "xnkExternal_Indexer",
-            ["extIndexerType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = indexer.Type.ToString()
-            },
+            ["extIndexerType"] = LocalType(indexer.Type),
             ["extIndexerParams"] = new JArray(indexer.ParameterList.Parameters.Select(p => new JObject
             {
                 ["kind"] = "xnkParameter",
                 ["paramName"] = p.Identifier.Text,
-                ["paramType"] = new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = p.Type?.ToString() ?? "auto"
-                },
+                ["paramType"] = (p.Type != null ? LocalType(p.Type) : new JObject { ["kind"] = "xnkNamedType", ["typeName"] = "auto" }),
                 ["defaultValue"] = JValue.CreateNull()
             })),
             ["extIndexerGetter"] = getterBody,
@@ -1371,11 +1281,7 @@ partial class Program
         {
             ["kind"] = "xnkExternal_Event",
             ["extEventName"] = firstVar.Identifier.Text,
-            ["extEventType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = eventField.Declaration.Type.ToString()
-            }
+            ["extEventType"] = LocalType(eventField.Declaration.Type)
         };
     }
     static JObject ConvertEventDeclaration(EventDeclarationSyntax eventDecl)
@@ -1386,11 +1292,7 @@ partial class Program
         {
             ["kind"] = "xnkExternal_Event",
             ["extEventName"] = eventDecl.Identifier.Text,
-            ["extEventType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = eventDecl.Type.ToString()
-            },
+            ["extEventType"] = LocalType(eventDecl.Type),
             ["extEventAdd"] = addAccessor != null
         ? (addAccessor.Body != null ? ConvertBlock(addAccessor.Body) : (addAccessor.ExpressionBody != null ? ConvertExpression(addAccessor.ExpressionBody.Expression) : JValue.CreateNull()))
         : JValue.CreateNull(),
@@ -1502,11 +1404,7 @@ partial class Program
             ["extRecordName"] = record.Identifier.Text,
             ["extRecordParams"] = recordParams,
             ["extRecordBaseTypes"] = record.BaseList != null
-                ? new JArray(record.BaseList.Types.Select(t => new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = t.Type.ToString()
-                }))
+                ? new JArray(record.BaseList.Types.Select(t => LocalType(t.Type)))
                 : new JArray(),
             ["extRecordMembers"] = members
         };
@@ -1626,6 +1524,148 @@ partial class Program
         {
             ["kind"] = "xnkTupleType",
             ["tupleTypeElements"] = elements
+        };
+    }
+
+    // --- types from the semantic model ------------------------------------------
+
+    /// An XLang type node for a Roslyn type symbol: what `var` stands for, or
+    /// what `new()` builds. Keyword types keep their C# spelling (`int`,
+    /// `string`), generic types their arguments, arrays their element type.
+    static JObject TypeFromSymbol(ITypeSymbol t)
+    {
+        if (t is IArrayTypeSymbol arr)
+            return new JObject
+            {
+                ["kind"] = "xnkArrayType",
+                ["elementType"] = TypeFromSymbol(arr.ElementType),
+                ["arraySize"] = JValue.CreateNull()
+            };
+        if (t is INamedTypeSymbol named)
+        {
+            if (named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+                return new JObject
+                {
+                    ["kind"] = "xnkGenericName",
+                    ["genericNameIdentifier"] = "Nullable",
+                    ["genericNameArgs"] = new JArray(TypeFromSymbol(named.TypeArguments[0]))
+                };
+            if (named.IsTupleType)
+                return new JObject
+                {
+                    ["kind"] = "xnkTupleType",
+                    ["tupleTypeElements"] = new JArray(named.TupleElements.Select(e => TypeFromSymbol(e.Type)))
+                };
+            if (named.IsGenericType)
+                return new JObject
+                {
+                    ["kind"] = "xnkGenericName",
+                    ["genericNameIdentifier"] = named.Name,
+                    ["genericNameArgs"] = new JArray(named.TypeArguments.Select(TypeFromSymbol))
+                };
+        }
+        var keyword = t.SpecialType switch
+        {
+            SpecialType.System_Int32 => "int",
+            SpecialType.System_Int64 => "long",
+            SpecialType.System_Int16 => "short",
+            SpecialType.System_Byte => "byte",
+            SpecialType.System_SByte => "sbyte",
+            SpecialType.System_UInt16 => "ushort",
+            SpecialType.System_UInt32 => "uint",
+            SpecialType.System_UInt64 => "ulong",
+            SpecialType.System_Double => "double",
+            SpecialType.System_Single => "float",
+            SpecialType.System_Decimal => "decimal",
+            SpecialType.System_String => "string",
+            SpecialType.System_Char => "char",
+            SpecialType.System_Boolean => "bool",
+            SpecialType.System_Object => "object",
+            SpecialType.System_Void => "void",
+            _ => t.Name
+        };
+        return new JObject { ["kind"] = "xnkNamedType", ["typeName"] = keyword };
+    }
+
+    /// The declared type of a local: its own when written, the semantic
+    /// model's when it is `var`.
+    static JObject LocalType(TypeSyntax written)
+    {
+        if (written.IsVar && semanticModel != null)
+        {
+            var t = semanticModel.GetTypeInfo(written).Type;
+            if (t != null && t.TypeKind != TypeKind.Error) return TypeFromSymbol(t);
+        }
+        return ConvertType(written);
+    }
+
+    static bool IsMapType(ITypeSymbol? t) =>
+        t != null && t.AllInterfaces.Concat(new[] { t as INamedTypeSymbol }).Any(i =>
+            i != null && (i.Name == "IDictionary" || i.Name == "IReadOnlyDictionary"));
+
+    /// `new T(args) { ... }`. A collection initializer of a list is a
+    /// sequence literal, of a dictionary a map literal; an object initializer
+    /// (`{ X = 1 }`) becomes named arguments to the construction.
+    static JObject ConvertCreation(JObject type, ArgumentListSyntax? argList,
+                                   InitializerExpressionSyntax? init, ITypeSymbol? symbol)
+    {
+        var args = argList != null
+            ? new JArray(argList.Arguments.Select(arg => ConvertExpression(arg.Expression)))
+            : new JArray();
+        if (init != null && init.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.CollectionInitializerExpression))
+        {
+            if (IsMapType(symbol))
+            {
+                var entries = new JArray();
+                foreach (var e in init.Expressions)
+                    if (e is InitializerExpressionSyntax pair && pair.Expressions.Count == 2)
+                        entries.Add(new JObject
+                        {
+                            ["kind"] = "xnkDictEntry",
+                            ["key"] = ConvertExpression(pair.Expressions[0]),
+                            ["value"] = ConvertExpression(pair.Expressions[1])
+                        });
+                return new JObject { ["kind"] = "xnkMapLiteral", ["entries"] = entries, ["mapLiteralType"] = type };
+            }
+            return new JObject
+            {
+                ["kind"] = "xnkSequenceLiteral",
+                ["elements"] = new JArray(init.Expressions.Select(ConvertExpression)),
+                ["collectionType"] = type
+            };
+        }
+        if (init != null && IsMapType(symbol))
+        {
+            // `new Dictionary<K, V> { ["a"] = 1 }`
+            var entries = new JArray();
+            foreach (var e in init.Expressions)
+                if (e is AssignmentExpressionSyntax a && a.Left is ImplicitElementAccessSyntax ie &&
+                    ie.ArgumentList.Arguments.Count == 1)
+                    entries.Add(new JObject
+                    {
+                        ["kind"] = "xnkDictEntry",
+                        ["key"] = ConvertExpression(ie.ArgumentList.Arguments[0].Expression),
+                        ["value"] = ConvertExpression(a.Right)
+                    });
+            return new JObject { ["kind"] = "xnkMapLiteral", ["entries"] = entries, ["mapLiteralType"] = type };
+        }
+        if (init != null && init.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.ObjectInitializerExpression))
+        {
+            foreach (var e in init.Expressions)
+                if (e is AssignmentExpressionSyntax a && a.Left is IdentifierNameSyntax id)
+                    args.Add(new JObject
+                    {
+                        ["kind"] = "xnkArgument",
+                        ["argName"] = id.Identifier.Text,
+                        ["argValue"] = ConvertExpression(a.Right)
+                    });
+        }
+        return new JObject
+        {
+            ["kind"] = "xnkCallExpr",
+            ["callee"] = type,
+            ["args"] = args,
+            ["isConstructor"] = true
         };
     }
 }

@@ -425,11 +425,7 @@ partial class Program
             ["kind"] = "xnkClassDecl",
             ["typeNameDecl"] = cls.Identifier.Text,
             ["baseTypes"] = cls.BaseList != null
-                ? new JArray(cls.BaseList.Types.Select(t => new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = t.Type.ToString()
-                }))
+                ? new JArray(cls.BaseList.Types.Select(t => LocalType(t.Type)))
                 : new JArray(),
             ["members"] = members,
             // Inline modifier fields
@@ -471,10 +467,6 @@ partial class Program
     {
         // Properly convert types
         // Debug: check what type we're dealing with
-        if (type.ToString().Contains("?"))
-        {
-            Console.Error.WriteLine($"DEBUG: Type '{type}' is {type.GetType().Name}");
-        }
 
         return type switch
         {
@@ -485,11 +477,7 @@ partial class Program
             QualifiedNameSyntax qualifiedName => ConvertQualifiedName(qualifiedName),
             TupleTypeSyntax tupleType => ConvertTupleType(tupleType),
             // Fallback: create a NamedType with the type's string representation
-            _ => new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = type.ToString()
-            }
+            _ => new JObject { ["kind"] = "xnkNamedType", ["typeName"] = type.ToString() }
         };
     }
 
@@ -520,8 +508,7 @@ partial class Program
             ["kind"] = "xnkParameter",
             ["paramName"] = p.Identifier.Text,
             ["paramType"] = p.Type != null ? ConvertType(p.Type) : JValue.CreateNull(),
-            ["defaultValue"] = p.Default != null ? ConvertExpression(p.Default.Value) : JValue.CreateNull(),
-            ["isThis"] = p.Modifiers.Any(m => m.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.ThisKeyword))
+            ["defaultValue"] = p.Default != null ? ConvertExpression(p.Default.Value) : JValue.CreateNull()
         });
 
         if (isExtensionMethod)
@@ -561,7 +548,7 @@ partial class Program
                 ["kind"] = "xnkExternal_ExtensionMethod",
                 ["extExtMethodName"] = method.Identifier.Text,
                 ["extExtMethodParams"] = new JArray(parameters),
-                ["extExtMethodReturnType"] = new JObject { ["kind"] = "xnkNamedType", ["typeName"] = method.ReturnType.ToString() },
+                ["extExtMethodReturnType"] = LocalType(method.ReturnType),
                 ["extExtMethodBody"] = bodyToken,
                 ["extExtMethodIsStatic"] = true,  // Extension methods are always static in C#
                 ["extExtMethodVisibility"] = ExtractVisibility(method.Modifiers)
@@ -604,7 +591,7 @@ partial class Program
                 ["kind"] = "xnkFuncDecl",
                 ["funcName"] = method.Identifier.Text,
                 ["params"] = new JArray(parameters),
-                ["returnType"] = new JObject { ["kind"] = "xnkNamedType", ["typeName"] = method.ReturnType.ToString() },
+                ["returnType"] = LocalType(method.ReturnType),
                 ["body"] = bodyToken,
                 ["isAsync"] = method.Modifiers.Any(m => m.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.AsyncKeyword)),
                 ["funcVisibility"] = ExtractVisibility(method.Modifiers),
@@ -739,7 +726,22 @@ partial class Program
 
         if (literal.Kind() == Microsoft.CodeAnalysis.CSharp.SyntaxKind.NumericLiteralExpression)
         {
-            xlangKind = "xnkNumberLit";
+            // an integer or a float literal, by the value's own type; the
+            // text keeps its spelling (hex, separators) minus any suffix
+            var v = literal.Token.Value;
+            bool isFloat = v is double || v is float || v is decimal;
+            var text = literal.Token.Text;
+            if (isFloat)
+                text = text.TrimEnd('f', 'F', 'd', 'D', 'm', 'M');
+            else if (!(text.StartsWith("0x") || text.StartsWith("0X")))
+                text = text.TrimEnd('u', 'U', 'l', 'L');
+            else
+                text = text.TrimEnd('u', 'U', 'l', 'L');
+            return new JObject
+            {
+                ["kind"] = isFloat ? "xnkFloatLit" : "xnkIntLit",
+                ["literalValue"] = text
+            };
         }
         else
         {
@@ -827,6 +829,24 @@ partial class Program
 
     static JObject ConvertAssignment(AssignmentExpressionSyntax assignment)
     {
+        var op = assignment.OperatorToken.Text;
+        if (op == "??=")
+            return new JObject
+            {
+                ["kind"] = "xnkBinaryExpr",
+                ["binaryLeft"] = ConvertExpression(assignment.Left),
+                ["binaryRight"] = ConvertExpression(assignment.Right),
+                ["binaryOp"] = "nullcoalescea"
+            };
+        if (op != "=")
+            // `x += 1`: a compound assignment is its own operator
+            return new JObject
+            {
+                ["kind"] = "xnkBinaryExpr",
+                ["binaryLeft"] = ConvertExpression(assignment.Left),
+                ["binaryRight"] = ConvertExpression(assignment.Right),
+                ["binaryOp"] = MapBinaryOpToSemantic(op)
+            };
         return new JObject
         {
             ["kind"] = "xnkAsgn",
@@ -912,18 +932,9 @@ partial class Program
 
     static JObject ConvertObjectCreation(ObjectCreationExpressionSyntax objCreate)
     {
-        return new JObject
-        {
-            ["kind"] = "xnkCallExpr",
-            ["callee"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = objCreate.Type.ToString()
-            },
-            ["args"] = objCreate.ArgumentList != null
-                ? new JArray(objCreate.ArgumentList.Arguments.Select(arg => ConvertExpression(arg.Expression)))
-                : new JArray()
-        };
+        var symbol = semanticModel?.GetTypeInfo(objCreate).Type;
+        return ConvertCreation(ConvertType(objCreate.Type), objCreate.ArgumentList,
+                               objCreate.Initializer, symbol);
     }
 
     // Statement converters
@@ -939,11 +950,7 @@ partial class Program
                 {
                     ["kind"] = "xnkVarDecl",
                     ["declName"] = variable.Identifier.Text,
-                    ["declType"] = new JObject
-                    {
-                        ["kind"] = "xnkNamedType",
-                        ["typeName"] = localDecl.Declaration.Type.ToString()
-                    },
+                    ["declType"] = LocalType(localDecl.Declaration.Type),
                     ["initializer"] = variable.Initializer != null
                         ? ConvertExpression(variable.Initializer.Value)
                         : JValue.CreateNull()
@@ -962,11 +969,7 @@ partial class Program
         {
             ["kind"] = "xnkVarDecl",
             ["declName"] = singleVar.Identifier.Text,
-            ["declType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = localDecl.Declaration.Type.ToString()
-            },
+            ["declType"] = LocalType(localDecl.Declaration.Type),
             ["initializer"] = singleVar.Initializer != null
                 ? ConvertExpression(singleVar.Initializer.Value)
                 : JValue.CreateNull()
@@ -1036,11 +1039,7 @@ partial class Program
                 {
                     ["kind"] = "xnkVarDecl",
                     ["declName"] = firstVar.Identifier.Text,
-                    ["declType"] = new JObject
-                    {
-                        ["kind"] = "xnkNamedType",
-                        ["typeName"] = forStmt.Declaration.Type.ToString()
-                    },
+                    ["declType"] = LocalType(forStmt.Declaration.Type),
                     ["initializer"] = firstVar.Initializer != null ? ConvertExpression(firstVar.Initializer.Value) : JValue.CreateNull()
                 };
             }
@@ -1086,11 +1085,7 @@ partial class Program
             {
                 ["kind"] = "xnkVarDecl",
                 ["declName"] = forEachStmt.Identifier.Text,
-                ["declType"] = new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = forEachStmt.Type.ToString()
-                },
+                ["declType"] = LocalType(forEachStmt.Type),
                 ["initializer"] = JValue.CreateNull()
             },
             ["foreachIter"] = ConvertExpression(forEachStmt.Expression),
@@ -1107,11 +1102,7 @@ partial class Program
             ["catchClauses"] = new JArray(tryStmt.Catches.Select(c => new JObject
             {
                 ["kind"] = "xnkCatchStmt",
-                ["catchType"] = c.Declaration != null ? new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = c.Declaration.Type.ToString()
-                } : JValue.CreateNull(),
+                ["catchType"] = c.Declaration != null ? LocalType(c.Declaration.Type) : JValue.CreateNull(),
                 ["catchVar"] = c.Declaration != null && !string.IsNullOrEmpty(c.Declaration.Identifier.Text)
                     ? c.Declaration.Identifier.Text
                     : JValue.CreateNull(),
@@ -1277,7 +1268,6 @@ partial class Program
             if (setAccessor != null)
             {
                 result["extPropHasSetter"] = true;
-                result["extPropIsInitOnly"] = false;
 
                 if (setAccessor.Body != null)
                 {
@@ -1299,7 +1289,6 @@ partial class Program
             {
                 // C# 9 init-only setter
                 result["extPropHasSetter"] = true;
-                result["extPropIsInitOnly"] = true;
 
                 if (initAccessor.Body != null)
                 {

@@ -270,6 +270,8 @@ const
               "Array", "seq", "Seq", "Vec", "vector", "Iterable", "Sequence",
               "MutableList", "Slice", "Span", "ReadOnlySpan", "ImmutableArray"]
   OptNames = ["Optional", "Option", "Nullable", "Maybe"]
+  MapNames = ["Dictionary", "IDictionary", "IReadOnlyDictionary", "SortedDictionary",
+              "Map", "HashMap", "TreeMap", "LinkedHashMap", "BTreeMap", "MutableMap"]
 
 proc lastSegment(name: string): string =
   ## `System.Collections.Generic.List` → `List`.
@@ -307,6 +309,8 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if name in VoidNames or short in VoidNames: return tVoid
   if short in SeqNames:
     return seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+  if short in MapNames and args.len == 2:
+    return mapOf(m.mapType(args[0]), m.mapType(args[1]))
   if short in OptNames and args.len > 0:
     return m.mapType(args[0])   # nullability is not modelled; see README
   if name in m.types: return named(m.types[name].name)
@@ -510,7 +514,7 @@ proc declareTypes(m: Model, decls: seq[XLangNode]) =
         m.aliases[d.typeDefName] = d.typeDefBody
     else: discard
 
-proc baseNameOf(t: XLangNode): string =
+proc baseNameOf*(t: XLangNode): string =
   case t.kind
   of xnkNamedType: t.typeName.lastSegment
   of xnkIdentifier: t.identName.lastSegment
@@ -580,6 +584,14 @@ proc collectProperty(m: Model, ti: TypeInfo, p: XLangNode) =
       m.addConst(p.extPropName, p.extPropType, p.extPropInitializer.get, ti)
     else:
       ti.staticVars.add p.extPropName
+    return
+  if ti.kind == tyInterface:
+    # an interface's property is a getter (and setter) its objects implement
+    let empty = XLangNode(kind: xnkBlockStmt)
+    ti.methods.add m.newFn(fkMethod, ti, p.extPropName, @[], t, empty, p)
+    if p.extPropHasSetter:
+      let prm = ParamInfo(src: "value", name: "value", typ: t)
+      ti.methods.add m.newFn(fkMethod, ti, "set" & p.extPropName, @[prm], tVoid, empty, p)
     return
   if auto:
     ti.fields.add FieldInfo(src: p.extPropName, typ: t,

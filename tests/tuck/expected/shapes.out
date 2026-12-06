@@ -1,6 +1,6 @@
-rect area 12.0
-circle 3.0
+rect area 12
+circle 3
 green
 big
-half 60 avg 6.0
+half 60 avg 6
 exit=120

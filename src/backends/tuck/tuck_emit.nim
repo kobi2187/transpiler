@@ -42,6 +42,7 @@ type
     typ: TType
     form: Form
     prec: int    ## fBin: -1 logical, 0 comparison, 1 additive, 2 multiplicative
+    ifaceRead: bool  ## `x.m`, a zero-parameter call through an interface
 
   Local = object
     name: string
@@ -237,6 +238,10 @@ proc asPayload(e: Emitter, x: Ex): Ex =
 
 proc asReceiver(e: Emitter, x: Ex): Ex =
   if x.form in {fCall, fIf, fBin, fUnary, fEmptyList}: return e.hoist(x)
+  # `s.area.toStr` with `s` an interface value reaches the Tuck compiler's
+  # Nim emitter with the inner call unlowered (an assertion); bound first, it
+  # lowers
+  if x.ifaceRead: return e.hoist(x)
   if x.form == fAtom and x.code.len > 0 and x.code[0] in {'0'..'9', '-'} and
      (x.code[0] == '-' or '.' in x.code):
     # `1.5.toStr` lexes as a broken number, and `-2.toStr` as `-(2.toStr)`
@@ -461,7 +466,9 @@ proc fieldRef(e: Emitter, ti: TypeInfo, base: Ex, src: string): Option[Ex] =
   for f in ti.findMethods(src):
     if f.params.len == 0:
       e.calls(f)
-      return some(ex(base.code & "." & f.name, f.ret, fChain))
+      var r = ex(base.code & "." & f.name, f.ret, fChain)
+      r.ifaceRead = ti.kind == tyInterface
+      return some(r)
   none(Ex)
 
 proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
@@ -610,7 +617,9 @@ proc callMethod(e: Emitter, recv: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
   e.calls(f)
   let r = e.asReceiver(recv)
   if f.params.len == 0:
-    return ex(r.code & "." & f.name, f.ret, fChain)
+    result = ex(r.code & "." & f.name, f.ret, fChain)
+    result.ifaceRead = f.owner != nil and f.owner.kind == tyInterface
+    return
   # plain values only: a list literal (or an operator over one) in a method
   # call's payload crashes the Tuck compiler's Nim lowering (a node id held
   # twice); a free fn's payload takes them
@@ -649,6 +658,10 @@ proc toStr(e: Emitter, x: Ex): Ex =
     return e.libCall("u64Str", @[x], tStr)   # its unsigned value
   if x.typ.kind == tkSeq and e.m.sourceLang == "go":
     return e.libCall("fmtSeq", @[x], tStr)   # `[1 2 3]`, as fmt prints a slice
+  if e.m.sourceLang == "csharp":
+    # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
+    if x.typ.kind == tkFloat: return e.libCall("csFloatStr", @[x], tStr)
+    if x.typ.kind == tkBool: return e.libCall("csBoolStr", @[x], tStr)
   e.useImport "str"
   let r = e.asReceiver(x)
   ex(r.code & ".toStr", tStr, fChain)
@@ -1186,6 +1199,109 @@ proc goBuilderCall(e: Emitter, base: XLangNode, recv: Ex, name: string,
                            binaryRight: piece))
   some(ex("", tVoid))
 
+# --- C#'s base library ------------------------------------------------------------
+# string, StringBuilder (a str: its text so far), List<T> (a Seq) and
+# Dictionary<K, V> (a Map), onto Tuck's std and the helpers in tuck_lib.
+# A method that changes its receiver assigns it its new value.
+
+const CsMutators = ["Append", "AppendLine", "Clear", "Insert", "RemoveAt", "Remove",
+                    "AddRange", "Sort", "Reverse", "Add"]
+
+proc csMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
+              args: seq[XLangNode]): Option[Ex] =
+  proc arg(i: int, t: TType = nil): Ex =
+    let x = e.expr(args[i].argOf, t)
+    if t.isNil: x else: e.coerce(x, t)
+  proc store(value: Ex): Option[Ex] =
+    ## the receiver assigned `value`; the call's own value is unused
+    let place = e.assignTarget(base)
+    e.flush()
+    e.line place.code & " = " & value.code
+    some(ex("", tVoid))
+  case recv.typ.kind
+  of tkStr:
+    # StringBuilder: a str that its calls append to
+    case name
+    of "Append":
+      if args.len == 1:
+        let piece = e.toStr(arg(0))
+        return store(e.concat(@[recv, piece]))
+    of "AppendLine":
+      if args.len <= 1:
+        var parts = @[recv]
+        if args.len == 1: parts.add e.toStr(arg(0))
+        parts.add ex("\"\\n\"", tStr)
+        return store(e.concat(parts))
+    of "Clear":
+      if args.len == 0: return store(ex("\"\"", tStr))
+    else: discard
+    let sig: (string, int, TType) = case name
+      of "Contains": ("strContains", 1, tBool)
+      of "StartsWith": ("strHasPrefix", 1, tBool)
+      of "EndsWith": ("strHasSuffix", 1, tBool)
+      of "IndexOf": ("strIndex", 1, tInt)
+      of "LastIndexOf": ("strLastIndex", 1, tInt)
+      of "ToUpper", "ToUpperInvariant": ("strToUpper", 0, tStr)
+      of "ToLower", "ToLowerInvariant": ("strToLower", 0, tStr)
+      of "Trim": ("strTrimSpace", 0, tStr)
+      of "Replace": ("strReplaceAll", 2, tStr)
+      of "Split": ("strSplit", 1, seqOf(tStr))
+      else: ("", 0, tVoid)
+    if sig[0].len > 0 and args.len == sig[1]:
+      var xs = @[recv]
+      for i in 0 ..< args.len: xs.add arg(i, tStr)
+      return some(e.libCall(sig[0], xs, sig[2]))
+    if name == "Substring" and args.len in 1..2:
+      let start = arg(0, tInt)
+      let st = if start.form in {fAtom, fChain}: start else: e.hoist(start)
+      let hi = if args.len == 1: ex(e.asReceiver(recv).code & ".len", tInt, fChain)
+               else: ex(e.asOperand(st, 1, false).code & " + " &
+                        e.asOperand(arg(1, tInt), 1, true).code, tInt, fBin, 1)
+      return some(e.libCall("strSlice", @[recv, st, hi], tStr))
+  of tkSeq:
+    let el = recv.typ.elem
+    case name
+    of "Contains":
+      if args.len == 1: return some(e.libCall("seqContains", @[recv, arg(0, el)], tBool))
+    of "IndexOf":
+      if args.len == 1: return some(e.libCall("seqIndexOf", @[recv, arg(0, el)], tInt))
+    of "Insert":
+      if args.len == 2:
+        return store(e.libCall("seqInsert", @[recv, arg(0, tInt), arg(1, el)], recv.typ))
+    of "RemoveAt":
+      if args.len == 1: return store(e.libCall("seqRemoveAt", @[recv, arg(0, tInt)], recv.typ))
+    of "Remove":
+      if args.len == 1: return store(e.libCall("seqRemove", @[recv, arg(0, el)], recv.typ))
+    of "AddRange":
+      if args.len == 1: return store(e.libCall("seqConcat", @[recv, arg(0, recv.typ)], recv.typ))
+    of "Clear":
+      if args.len == 0: return store(Ex(code: "[]", typ: recv.typ, form: fAtom))
+    of "Sort":
+      if args.len == 0: return store(e.libCall("seqSorted", @[recv], recv.typ))
+    of "Reverse":
+      if args.len == 0: return store(e.libCall("seqReversed", @[recv], recv.typ))
+    of "ToList", "ToArray":
+      if args.len == 0: return some(recv)
+    else: discard
+  of tkMap:
+    case name
+    of "ContainsKey":
+      if args.len == 1:
+        let i = e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt)
+        return some(ex(e.hoist(i).code & " >= 0", tBool, fBin, 0))
+    of "Add":
+      if args.len == 2:
+        return store(e.libCall("mapSet", @[recv, arg(0, recv.typ.key), arg(1, recv.typ.elem)],
+                               recv.typ))
+    of "Remove":
+      if args.len == 1:
+        return store(e.libCall("mapDelete", @[recv, arg(0, recv.typ.key)], recv.typ))
+    of "Clear":
+      if args.len == 0: return store(e.defaultValue(recv.typ))
+    else: discard
+  else: discard
+  none(Ex)
+
 proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
                    expected: TType): Option[Ex] =
   ## `Console.WriteLine`, `fmt.Println`, `System.out.println`, `Math.Sqrt`,
@@ -1194,6 +1310,19 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
     let g = e.goQualifiedCall(owner, name, args, expected)
     if g.isSome: return g
   let o = owner.toLowerAscii
+  if e.m.sourceLang == "csharp" and o in ["string", "system.string"]:
+    if name == "Join" and args.len == 2:
+      e.useImport "str"
+      let sep = e.asPayload(e.toStr(e.expr(args[0].argOf, tStr)))
+      var parts = e.expr(args[1].argOf)
+      if parts.typ.kind == tkSeq and parts.typ.elem.kind != tkStr:
+        parts = e.libCall("seqStrs", @[parts], seqOf(tStr))
+      return some(ex("{parts: " & e.asPayload(parts).code & ", sep: " & sep.code & "} joinStr",
+                     tStr, fCall))
+    if name in ["IsNullOrEmpty", "IsNullOrWhiteSpace"] and args.len == 1:
+      var s = e.expr(args[0].argOf, tStr)
+      if name == "IsNullOrWhiteSpace": s = e.libCall("strTrimSpace", @[s], tStr)
+      return some(ex(e.asOperand(s, 0, false).code & " == \"\"", tBool, fBin, 0))
   if o in ["console", "fmt", "system.out", "out"]:
     if name in PrintLineNames: return some(e.printCall("printLine", args))
     if name in PrintNames: return some(e.printCall("print", args))
@@ -1210,7 +1339,15 @@ proc dottedName(n: XLangNode): string =
   of xnkMemberAccessExpr:
     let b = dottedName(n.memberExpr)
     if b.len == 0: "" else: b & "." & n.memberName
+  of xnkNamedType:
+    # a type as a receiver: C#'s `string.Join`, `int.Parse`
+    if '<' in n.typeName: "" else: n.typeName
   else: ""
+
+proc ctorName(callee: XLangNode): string =
+  ## the type a `new` names, for a stub
+  result = dottedName(callee)
+  if result.len == 0: result = baseNameOf(callee)
 
 proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   let callee = n.callee
@@ -1222,8 +1359,24 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if callee.kind == xnkMemberAccessExpr:
       let t2 = e.m.typeOfDecl(callee.memberName)
       if t2 != nil: return e.construct(t2, args, expected)
-    return e.stubCall("new" & typeName(dottedName(callee)), none(Ex), args,
-                      expected, "new " & dottedName(callee))
+    let built = e.m.mapType(callee)
+    if built.kind in {tkStr, tkSeq, tkMap}:
+      # a library collection or a StringBuilder: empty, a copy of its one
+      # collection argument, or (an int argument) empty with a capacity
+      if args.len == 1:
+        let x = e.expr(args[0].argOf)
+        if built.kind == tkStr and x.typ.kind == tkStr: return x
+        if built.kind != tkStr and x.typ.kind == built.kind: return x
+        if x.typ.kind != tkInt: return e.stubCall("new" & typeName(ctorName(callee)),
+                                                  none(Ex), args, expected,
+                                                  "new " & ctorName(callee))
+        discard x   # a capacity: Tuck sizes its lists itself
+      elif args.len > 1:
+        return e.stubCall("new" & typeName(ctorName(callee)), none(Ex), args,
+                          expected, "new " & ctorName(callee))
+      return e.defaultValue(built)
+    return e.stubCall("new" & typeName(ctorName(callee)), none(Ex), args,
+                      expected, "new " & ctorName(callee))
   if e.m.sourceLang == "go" and callee.kind == xnkArrayType and args.len == 1:
     let t = e.m.mapType(callee)
     let x = e.expr(args[0].argOf, t)
@@ -1293,6 +1446,9 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       if name == "Error" and args.len == 0 and recv.typ.kind == tkStr: return recv
       let b = e.goBuilderCall(base, recv, name, args)
       if b.isSome: return b.get
+    if e.m.sourceLang == "csharp":
+      let c = e.csMethod(base, recv, name, args)
+      if c.isSome: return c.get
     let s = e.strMethod(recv, name, args)
     if s.isSome: return s.get
     let q = e.seqMethod(base, recv, name, args)
@@ -1344,6 +1500,15 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
   if name in LenNames and recv.typ.kind in {tkSeq, tkStr}:
     if recv.typ.kind == tkSeq: e.useImport "seq"
     return ex(e.asReceiver(recv).code & ".len", tInt, fChain)
+  if recv.typ.kind == tkMap:
+    # a C#/Java map's properties
+    case name
+    of "Count", "Length", "size":
+      e.useImport "seq"
+      return ex(e.asReceiver(recv).code & ".keys.len", tInt, fChain)
+    of "Keys", "keys": return ex(e.asReceiver(recv).code & ".keys", seqOf(recv.typ.key), fChain)
+    of "Values", "values": return ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain)
+    else: discard
   if rti.isNil and recv.typ.kind == tkUnknown:
     return e.stubCall(name, some(recv), @[], expected, "." & name)
   e.hole("member " & name & " of " & $recv.typ, expected)
@@ -3242,6 +3407,8 @@ proc newEmitter*(m: Model): Emitter =
   if m.sourceLang == "go":
     # a strings.Builder is a str the call appends to (goBuilderCall)
     for n in ["WriteString", "WriteByte", "WriteRune", "Reset"]: result.mutators.incl n
+  if m.sourceLang == "csharp":
+    for n in CsMutators: result.mutators.incl n   # csMethod
 
 proc mainFn(m: Model): FnInfo =
   for f in m.fns.getOrDefault("main", @[]) & m.fns.getOrDefault("Main", @[]):

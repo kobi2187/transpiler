@@ -408,6 +408,59 @@ fn seqPermute[T]({items: Seq[T], order: Seq[int]}) -> Seq[T]:
   for k in order:
     out = out.push {value: items[k]}
   return out""", [], ["seq"]),
+  "seqContains": lib("""
+fn seqContains[T]({items: Seq[T], value: T}) -> bool:
+  for x in items:
+    if x == value:
+      return true
+  return false""", [], ["seq"]),
+  "seqIndexOf": lib("""
+fn seqIndexOf[T]({items: Seq[T], value: T}) -> int:
+  for i, x in items:
+    if x == value:
+      return i
+  return -1""", [], ["seq"]),
+  "seqInsert": lib("""
+fn seqInsert[T]({items: Seq[T], index: int, value: T}) -> Seq[T]:
+  var out: Seq[T] = []
+  for i, x in items:
+    if i == index:
+      out = out.push {value: value}
+    out = out.push {value: x}
+  if index >= items.len:
+    out = out.push {value: value}
+  return out""", [], ["seq"]),
+  "seqRemoveAt": lib("""
+fn seqRemoveAt[T]({items: Seq[T], index: int}) -> Seq[T]:
+  var out: Seq[T] = []
+  for i, x in items:
+    if i != index:
+      out = out.push {value: x}
+  return out""", [], ["seq"]),
+  "seqRemove": lib("""
+fn seqRemove[T]({items: Seq[T], value: T}) -> Seq[T]:
+  var out: Seq[T] = []
+  var found = false
+  for x in items:
+    if not found and x == value:
+      found = true
+    else:
+      out = out.push {value: x}
+  return out""", [], ["seq"]),
+  "seqReversed": lib("""
+fn seqReversed[T]({items: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  var i = items.len - 1
+  for i >= 0:
+    out = out.push {value: items[i]}
+    i -= 1
+  return out""", [], ["seq"]),
+  "seqStrs": lib("""
+fn seqStrs[T]({items: Seq[T]}) -> Seq[str]:
+  var out: Seq[str] = []
+  for x in items:
+    out = out.push {value: x.toStr}
+  return out"""),
   "seqConcat": lib("""
 fn seqConcat[T]({a: Seq[T], b: Seq[T]}) -> Seq[T]:
   var out = a
@@ -484,6 +537,83 @@ fn u64Str({a: int}) -> str:
 fn u64Float({a: int}) -> f64:
   let u = a ~u64
   return u ~f64"""),
+  # --- C#'s formatting -------------------------------------------------------
+  # `double.ToString()`: the same shortest round-trip digits as Tuck's toStr,
+  # laid out as .NET does: `7`, `1E+17`, `1.25E-05`, `-0`, `NaN`, `Infinity`.
+  # Scientific when the leading digit's exponent is below -4 or at least 17.
+  "csFloatStr": lib("""
+fn csFloatStr({x: f64}) -> str:
+  let s = x.toStr
+  if s == "nan" or s == "-nan":
+    return "NaN"
+  if s == "inf":
+    return "Infinity"
+  if s == "-inf":
+    return "-Infinity"
+  var neg = false
+  var digits = ""
+  var before = 0
+  var point = false
+  var exp = 0
+  var expNeg = false
+  var inExp = false
+  for i in 0 .. (s.len - 1):
+    let c = {t: s, index: i} charAt
+    let b = {t: s, index: i} byteAt ^int
+    if inExp:
+      if c == "-":
+        expNeg = true
+      elif b >= 48 and b <= 57:
+        exp = exp * 10 + (b - 48)
+    elif c == "-":
+      neg = true
+    elif c == ".":
+      point = true
+    elif c == "e":
+      inExp = true
+    elif digits == "" and c == "0":
+      if point:
+        before -= 1
+    else:
+      digits = digits + c
+      if not point:
+        before += 1
+  if expNeg:
+    exp = 0 - exp
+  var n = digits.len
+  for n > 0 and ({t: digits, index: n - 1} charAt) == "0":
+    n -= 1
+  let sign = if neg: "-" else: ""
+  if n == 0:
+    return sign + "0"
+  let ds = {s: digits, lo: 0, hi: n} strSlice
+  let p = before + exp
+  let e = p - 1
+  if e < -4 or e >= 17:
+    var m = {t: ds, index: 0} charAt
+    if n > 1:
+      m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
+    let ea = if e < 0: 0 - e else: e
+    let pad = if ea < 10: "0" else: ""
+    let es = if e < 0: "-" else: "+"
+    return sign + m + "E" + es + pad + ea.toStr
+  if p <= 0:
+    var z = ""
+    for k in 0 .. (0 - p - 1):
+      z = z + "0"
+    return sign + "0." + z + ds
+  if p >= n:
+    var z = ""
+    for k in 0 .. (p - n - 1):
+      z = z + "0"
+    return sign + ds + z
+  return sign + ({s: ds, lo: 0, hi: p} strSlice) + "." + ({s: ds, lo: p, hi: n} strSlice)""",
+    ["strSlice"]),
+  "csBoolStr": lib("""
+fn csBoolStr({b: bool}) -> str:
+  if b:
+    return "True"
+  return "False"""", [], []),
   "intMin": lib("""
 fn intMin({a: int, b: int}) -> int:
   if a < b:

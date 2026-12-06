@@ -4,6 +4,9 @@
 # Each case in cases/ is a source program:
 #   NAME.xlang  the XLang text format, read by src/parsers/xlang/xlang_to_xljs
 #   NAME.go     Go, read by src/parsers/go (skipped when `go` is absent)
+#   NAME.cs     C#, read by src/parsers/csharp (Roslyn; skipped when `dotnet`
+#               is absent). The parser is built from a copy of its sources, so
+#               the tracked obj/ under src/parsers/csharp stays untouched
 #   NAME.xljs   XLang JSON as-is, for the source-specific (xnkExternal_*) kinds
 #               no parser that builds here produces; make_lowering_xljs.py
 #               writes lowering.xljs
@@ -64,6 +67,18 @@ if command -v go >/dev/null 2>&1; then
   (cd "$ROOT/src/parsers/go" && go build -o "$WORK/go-xlang-parser" go_to_xlang.go) \
     > "$WORK/build.log" 2>&1 && GO_PARSER="$WORK/go-xlang-parser"
 fi
+cs_parser() {
+  # builds the C# parser on first use; prints the dll, or fails
+  local out="$WORK/csparser/csharp-to-xlang.dll"
+  if [ ! -f "$out" ]; then
+    command -v dotnet >/dev/null 2>&1 || return 1
+    mkdir -p "$WORK/csharp-src"
+    cp "$ROOT/src/parsers/csharp/"*.cs "$ROOT/src/parsers/csharp/"*.csproj "$WORK/csharp-src/"
+    (cd "$WORK/csharp-src" && dotnet build -c Release -o "$WORK/csparser") \
+      > "$WORK/csbuild.log" 2>&1 || return 1
+  fi
+  echo "$out"
+}
 [ -n "$TUCK" ] || echo -e "${YELLOW}No Tuck compiler found: check, build and run stages SKIP${NC}"
 
 # --- one case ------------------------------------------------------------------
@@ -80,6 +95,10 @@ to_xljs() {
           cp "$src" "$dir/$name.go"
           "$GO_PARSER" "$dir/$name.go" > "$dir/parse.log" 2>&1 \
             || { echo "Go parse failed"; return 1; } ;;
+    *.cs) command -v dotnet >/dev/null 2>&1 || { echo "no dotnet"; return 2; }
+          local dll; dll="$(cs_parser)" || { echo "C# parser build failed"; return 1; }
+          dotnet "$dll" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" \
+            || { echo "C# parse failed"; return 1; } ;;
   esac
 }
 
@@ -134,7 +153,7 @@ run_case() {
 # --- all cases -----------------------------------------------------------------
 
 echo
-for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.xljs; do
+for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.xljs; do
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi

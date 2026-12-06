@@ -91,8 +91,8 @@ fn main() -> int [io]:
   var r = {w: 2, h: 3} newRect
   r.grow {by: 1}
   let a = r.area
-  {text: "rect area " + a.toStr} printLine
-  {text: c.name + " " + c.area.toStr} printLine
+  {text: "rect area " + {x: a} csFloatStr} printLine
+  {text: c.name + " " + {x: c.area} csFloatStr} printLine
   var k = {countValue: 0, label: "c"} Counter
   k.bump
   k.bump
@@ -119,5 +119,79 @@ fn main() -> int [io]:
     {text: "small"} printLine
   let half = total /i 2
   let avg = a /f 2.0
-  {text: "half " + half.toStr + " avg " + avg.toStr} printLine
+  {text: "half " + half.toStr + " avg " + {x: avg} csFloatStr} printLine
   return total % 256
+
+fn csFloatStr({x: f64}) -> str:
+  let s = x.toStr
+  if s == "nan" or s == "-nan":
+    return "NaN"
+  if s == "inf":
+    return "Infinity"
+  if s == "-inf":
+    return "-Infinity"
+  var neg = false
+  var digits = ""
+  var before = 0
+  var point = false
+  var exp = 0
+  var expNeg = false
+  var inExp = false
+  for i in 0 .. (s.len - 1):
+    let c = {t: s, index: i} charAt
+    let b = {t: s, index: i} byteAt ^int
+    if inExp:
+      if c == "-":
+        expNeg = true
+      elif b >= 48 and b <= 57:
+        exp = exp * 10 + (b - 48)
+    elif c == "-":
+      neg = true
+    elif c == ".":
+      point = true
+    elif c == "e":
+      inExp = true
+    elif digits == "" and c == "0":
+      if point:
+        before -= 1
+    else:
+      digits = digits + c
+      if not point:
+        before += 1
+  if expNeg:
+    exp = 0 - exp
+  var n = digits.len
+  for n > 0 and ({t: digits, index: n - 1} charAt) == "0":
+    n -= 1
+  let sign = if neg: "-" else: ""
+  if n == 0:
+    return sign + "0"
+  let ds = {s: digits, lo: 0, hi: n} strSlice
+  let p = before + exp
+  let e = p - 1
+  if e < -4 or e >= 17:
+    var m = {t: ds, index: 0} charAt
+    if n > 1:
+      m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
+    let ea = if e < 0: 0 - e else: e
+    let pad = if ea < 10: "0" else: ""
+    let es = if e < 0: "-" else: "+"
+    return sign + m + "E" + es + pad + ea.toStr
+  if p <= 0:
+    var z = ""
+    for k in 0 .. (0 - p - 1):
+      z = z + "0"
+    return sign + "0." + z + ds
+  if p >= n:
+    var z = ""
+    for k in 0 .. (p - n - 1):
+      z = z + "0"
+    return sign + ds + z
+  return sign + ({s: ds, lo: 0, hi: p} strSlice) + "." + ({s: ds, lo: p, hi: n} strSlice)
+
+fn strSlice({s: str, lo: int, hi: int}) -> str:
+  var bytes: Seq[u8] = []
+  for i in lo .. (hi - 1):
+    let b = {t: s, index: i} byteAt
+    bytes = bytes.push {value: b}
+  return {bytes: bytes} fromBytes
