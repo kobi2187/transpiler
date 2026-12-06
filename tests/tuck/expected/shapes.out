@@ -1,0 +1,6 @@
+rect area 12.0
+circle 3.0
+green
+big
+half 60 avg 6.0
+exit=120

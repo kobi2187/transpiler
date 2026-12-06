@@ -1,0 +1,144 @@
+# Java-style classes: inheritance, a ctor chain, statics, nested loops with
+# `break`, list growth. `bump` mutates the Inventory it is given; Tuck objects
+# are values, so main's `inv` does not see that `add` (total 16; Java: 17).
+module zoo
+| source: java
+| body:
+  class Animal
+    | kind: class
+    | members:
+      name: string
+      legs: int = 4
+
+      ctor
+        | params:
+          name: string
+        | body:
+          self.name = name
+
+      func describe
+        | returns: string
+        | body:
+          return name + " has " + legs + " legs"
+
+      func sound
+        | returns: string
+        | body:
+          return "..."
+
+  class Bird
+    | kind: class
+    | base: Animal
+    | members:
+      canFly: bool = true
+
+      ctor
+        | params:
+          name: string
+        | body:
+          self.name = name
+          self.legs = 2
+
+      func sound
+        | returns: string
+        | body:
+          return "tweet"
+
+  class Inventory
+    | kind: class
+    | members:
+      items: List<int> = []
+      total: int = 0
+
+      func add
+        | params:
+          v: int
+        | body:
+          items.add(v)
+          total = total + v
+
+      func largest
+        | returns: int
+        | body:
+          var best = 0
+          foreach v in items:
+            if v > best:
+              best = v
+          return best
+
+  class MathUtil
+    | kind: class
+    | members:
+      static func square
+        | params:
+          x: int
+        | returns: int
+        | body:
+          return x * x
+
+      static func clamp
+        | params:
+          x: int
+          lo: int
+          hi: int
+        | returns: int
+        | body:
+          if x < lo:
+            return lo
+          if x > hi:
+            return hi
+          return x
+
+  static func firstPairSum
+    | params:
+      xs: List<int>
+      target: int
+    | returns: int
+    | body:
+      var found = -1
+      var i = 0
+      while i < xs.length:
+        var j = i + 1
+        while j < xs.length:
+          if xs[i] + xs[j] == target:
+            found = i * 10 + j
+            break
+          j = j + 1
+        if found >= 0:
+          break
+        i = i + 1
+      return found
+
+  static func bump
+    | params:
+      inv: Inventory
+      n: int
+    | returns: int
+    | body:
+      inv.add(n)
+      return inv.total
+
+  func main
+    | returns: int
+    | body:
+      let a = Animal("cat")
+      let b = Bird("robin")
+      print(a.describe())
+      print(b.describe(), b.sound(), b.canFly)
+      var inv = Inventory()
+      inv.add(5)
+      inv.add(9)
+      inv.add(2)
+      let t = bump(inv, 1)
+      print("largest", inv.largest(), "total", inv.total, "t", t)
+      var xs: List<int> = [3, 8, 1, 6]
+      xs[2] = 4
+      let p = firstPairSum(xs, 10)
+      let sq = MathUtil.square(5)
+      let c = MathUtil.clamp(sq, 0, 20)
+      print("pair", p, "sq", sq, "clamped", c)
+      let ratio = sq / 2.0
+      let neg = -c
+      if not (p == 23):
+        return 1
+      return c + neg + inv.total
