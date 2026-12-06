@@ -1,4 +1,4 @@
-import std/json
+import std/[json, jsonutils, macros, strutils, tables]
 import xlangtypes
 
 
@@ -23,6 +23,39 @@ proc setDefaultEnumFields(node: var XLangNode) =
   else:
     # Recursively process all child nodes based on kind
     discard  # Handled by normal parsing
+
+macro defaultNodeOfKind(k: typed): untyped =
+  ## `case k` with one arm per kind, each building `XLangNode(kind: <that kind>)`:
+  ## a runtime discriminator cannot pick a branch whose fields have defaults.
+  let impl = getTypeImpl(k)
+  result = nnkCaseStmt.newTree(k)
+  for i in 1..<impl.len:
+    let sym = impl[i]
+    result.add nnkOfBranch.newTree(sym, quote do: XLangNode(kind: `sym`))
+
+var defaultFieldsCache: Table[XLangNodeKind, JsonNode]
+
+proc defaultFields(kind: XLangNodeKind): JsonNode =
+  ## Every field of `kind`'s branch at its zero value (Options none, refs nil),
+  ## as the JSON the loader expects.
+  if kind notin defaultFieldsCache:
+    let node: XLangNode = defaultNodeOfKind(kind)
+    defaultFieldsCache[kind] = node.toJson(ToJsonOptions(enumMode: joptEnumString))
+  defaultFieldsCache[kind]
+
+proc fillMissingFields(j: JsonNode, kindStr: string) =
+  ## A producer may omit a field at its zero value (the xlang text format does,
+  ## and a field added to xlangtypes after a parser was written is absent from
+  ## that parser's output). std/json's `to` refuses a missing key, so fill each
+  ## one from the kind's defaults. Present keys are never touched.
+  var kind: XLangNodeKind
+  try:
+    kind = parseEnum[XLangNodeKind](kindStr)
+  except ValueError:
+    return  # an unknown kind fails in `to`, with its own message
+  for key, val in defaultFields(kind).pairs:
+    if key != "kind" and not j.hasKey(key):
+      j[key] = val.copy()
 
 proc parseXLangJson*(filePath: string): XLangNode =
   ## Parse XLang AST from a JSON file
@@ -74,10 +107,21 @@ proc parseXLangJson*(filePath: string): XLangNode =
           if not j.hasKey("fieldModifiers"):
             j["fieldModifiers"] = newJNull()
 
+        # Import fields added after several parsers were written:
+        # a plain `import path` binds the module as a namespace
+        if kindStr == "xnkImport":
+          if not j.hasKey("importKind"):
+            j["importKind"] = %"ikNamespace"
+          if not j.hasKey("importBindings"):
+            j["importBindings"] = newJArray()
+
         # Fix Go type case default - extTypeCaseTypes can be null for default case
         if kindStr == "xnkExternal_GoTypeCase":
           if j.hasKey("extTypeCaseTypes") and j["extTypeCaseTypes"].kind == JNull:
             j["extTypeCaseTypes"] = newJArray()
+
+        # Everything else still missing takes its zero value
+        fillMissingFields(j, kindStr)
 
       for key, val in j.mpairs:
         addDefaultsToJson(val)
