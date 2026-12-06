@@ -98,7 +98,7 @@ fn main() -> int [io]:
   k.bump
   total = total + k.get
   var xs = [1, 2, 3]
-  xs = xs.push {4}
+  xs = xs.push {value: 4}
   for x in xs:
     total = total + x
   var i = 0

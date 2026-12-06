@@ -599,6 +599,16 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		if n.Name == "iota" && iotaValue >= 0 {
 			return map[string]interface{}{"kind": "xnkIntLit", "literalValue": strconv.Itoa(iotaValue)}
 		}
+		// the predeclared constants, unless the file declares the name itself
+		// (go/parser resolves file-level names; a predeclared one has no Obj)
+		if n.Obj == nil {
+			switch n.Name {
+			case "nil":
+				return map[string]interface{}{"kind": "xnkNilLit"}
+			case "true", "false":
+				return map[string]interface{}{"kind": "xnkBoolLit", "boolValue": n.Name == "true"}
+			}
+		}
 		return map[string]interface{}{
 			"kind":      "xnkIdentifier",
 			"identName": n.Name,
@@ -855,7 +865,7 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		return map[string]interface{}{
 			"kind":       "xnkFuncType",
 			"funcParams": convertParams(n.Params, stats),
-			"funcReturn": convertReturnType(n.Results, stats),
+			"funcReturnType": convertReturnType(n.Results, stats),
 		}
 
 	case *ast.InterfaceType:

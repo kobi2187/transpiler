@@ -1,0 +1,278 @@
+## Helpers the Tuck backend writes into a translated file: the parts of a
+## source language's standard library that Tuck's std does not have, written
+## in Tuck. A file gets only the helpers it calls (and theirs), so its output
+## stays self-contained: no package beyond Tuck's own std is needed to build
+## it.
+##
+## Each helper is real Tuck source. Its first line is its signature, which the
+## emitter reads for the parameter names a call payload needs (`paramNames`).
+## The semantics are the source library's: `strIndex` is Go's
+## `strings.Index`, byte offsets and -1 included.
+
+import std/[strutils, tables]
+
+type
+  LibFn* = object
+    src*: string           ## the fn, as Tuck source
+    deps*: seq[string]     ## other helpers it calls
+    imports*: seq[string]  ## std modules it needs
+
+proc lib(src: string, deps: openArray[string] = [],
+         imports: openArray[string] = ["str", "seq"]): LibFn =
+  LibFn(src: src.strip(leading = true, trailing = true).unindent(0),
+        deps: @deps, imports: @imports)
+
+let LibFns*: Table[string, LibFn] = {
+  # --- bytes and runes ------------------------------------------------------
+  "strMatchAt": lib("""
+fn strMatchAt({s: str, sub: str, pos: int}) -> bool:
+  if pos < 0 or pos + sub.len > s.len:
+    return false
+  for j in 0 .. (sub.len - 1):
+    let a = {t: s, index: pos + j} byteAt
+    let b = {t: sub, index: j} byteAt
+    if a != b:
+      return false
+  return true"""),
+  "strSlice": lib("""
+fn strSlice({s: str, lo: int, hi: int}) -> str:
+  var bytes: Seq[u8] = []
+  for i in lo .. (hi - 1):
+    let b = {t: s, index: i} byteAt
+    bytes = bytes.push {value: b}
+  return {bytes: bytes} fromBytes"""),
+  "strFromRune": lib("""
+fn strFromRune({code: int}) -> str:
+  var bytes: Seq[u8] = []
+  if code < 128:
+    bytes = bytes.push {value: code ~u8}
+  elif code < 2048:
+    bytes = bytes.push {value: (192 + code /i 64) ~u8}
+    bytes = bytes.push {value: (128 + code % 64) ~u8}
+  elif code < 65536:
+    bytes = bytes.push {value: (224 + code /i 4096) ~u8}
+    bytes = bytes.push {value: (128 + (code /i 64) % 64) ~u8}
+    bytes = bytes.push {value: (128 + code % 64) ~u8}
+  else:
+    bytes = bytes.push {value: (240 + code /i 262144) ~u8}
+    bytes = bytes.push {value: (128 + (code /i 4096) % 64) ~u8}
+    bytes = bytes.push {value: (128 + (code /i 64) % 64) ~u8}
+    bytes = bytes.push {value: (128 + code % 64) ~u8}
+  return {bytes: bytes} fromBytes"""),
+  "strRunes": lib("""
+fn strRunes({s: str}) -> Seq[{offset: int, code: int}]:
+  var out: Seq[{offset: int, code: int}] = []
+  var i = 0
+  for i < s.len:
+    let b = {t: s, index: i} byteAt ^int
+    var size = 1
+    var code = b
+    if b >= 240 and i + 3 < s.len:
+      size = 4
+      code = b % 8
+    elif b >= 224 and i + 2 < s.len:
+      size = 3
+      code = b % 16
+    elif b >= 192 and i + 1 < s.len:
+      size = 2
+      code = b % 32
+    for k in 1 .. (size - 1):
+      let c = {t: s, index: i + k} byteAt ^int
+      code = code * 64 + c % 64
+    out = out.push {value: {offset: i, code: code}}
+    i += size
+  return out"""),
+  # --- Go strings ---------------------------------------------------------------
+  "strIndex": lib("""
+fn strIndex({s: str, sub: str}) -> int:
+  for i in 0 .. (s.len - sub.len):
+    let found = {s: s, sub: sub, pos: i} strMatchAt
+    if found:
+      return i
+  return -1""", ["strMatchAt"]),
+  "strLastIndex": lib("""
+fn strLastIndex({s: str, sub: str}) -> int:
+  var i = s.len - sub.len
+  for i >= 0:
+    let found = {s: s, sub: sub, pos: i} strMatchAt
+    if found:
+      return i
+    i -= 1
+  return -1""", ["strMatchAt"]),
+  "strContains": lib("""
+fn strContains({s: str, sub: str}) -> bool:
+  let i = {s: s, sub: sub} strIndex
+  return i >= 0""", ["strIndex"]),
+  "strHasPrefix": lib("""
+fn strHasPrefix({s: str, prefix: str}) -> bool:
+  return {s: s, sub: prefix, pos: 0} strMatchAt""", ["strMatchAt"]),
+  "strHasSuffix": lib("""
+fn strHasSuffix({s: str, suffix: str}) -> bool:
+  return {s: s, sub: suffix, pos: s.len - suffix.len} strMatchAt""", ["strMatchAt"]),
+  "strRepeat": lib("""
+fn strRepeat({s: str, count: int}) -> str:
+  var parts: Seq[str] = []
+  for i in 1 .. count:
+    parts = parts.push {value: s}
+  return {parts: parts, sep: ""} joinStr"""),
+  "strToLower": lib("""
+fn strToLower({s: str}) -> str:
+  var bytes: Seq[u8] = []
+  for i in 0 .. (s.len - 1):
+    var b = {t: s, index: i} byteAt
+    if b >= 65 and b <= 90:
+      b = b + 32
+    bytes = bytes.push {value: b}
+  return {bytes: bytes} fromBytes"""),
+  "strToUpper": lib("""
+fn strToUpper({s: str}) -> str:
+  var bytes: Seq[u8] = []
+  for i in 0 .. (s.len - 1):
+    var b = {t: s, index: i} byteAt
+    if b >= 97 and b <= 122:
+      b = b - 32
+    bytes = bytes.push {value: b}
+  return {bytes: bytes} fromBytes"""),
+  "strIsSpace": lib("""
+fn strIsSpace({s: str, index: int}) -> bool:
+  let b = {t: s, index: index} byteAt
+  return b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12"""),
+  "strTrimSpace": lib("""
+fn strTrimSpace({s: str}) -> str:
+  var lo = 0
+  var hi = s.len
+  for lo < hi and {s: s, index: lo} strIsSpace:
+    lo += 1
+  for hi > lo and {s: s, index: hi - 1} strIsSpace:
+    hi -= 1
+  return {s: s, lo: lo, hi: hi} strSlice""", ["strIsSpace", "strSlice"]),
+  "strFields": lib("""
+fn strFields({s: str}) -> Seq[str]:
+  var out: Seq[str] = []
+  var start = -1
+  for i in 0 .. (s.len - 1):
+    let space = {s: s, index: i} strIsSpace
+    if space and start >= 0:
+      let word = {s: s, lo: start, hi: i} strSlice
+      out = out.push {value: word}
+      start = -1
+    elif not space and start < 0:
+      start = i
+  if start >= 0:
+    let word = {s: s, lo: start, hi: s.len} strSlice
+    out = out.push {value: word}
+  return out""", ["strIsSpace", "strSlice"]),
+  "strSplit": lib("""
+fn strSplit({s: str, sep: str}) -> Seq[str]:
+  var out: Seq[str] = []
+  if sep.len == 0:
+    for i in 0 .. (s.len - 1):
+      let one = {s: s, lo: i, hi: i + 1} strSlice
+      out = out.push {value: one}
+    return out
+  var start = 0
+  var i = 0
+  for i + sep.len <= s.len:
+    let found = {s: s, sub: sep, pos: i} strMatchAt
+    if found:
+      let part = {s: s, lo: start, hi: i} strSlice
+      out = out.push {value: part}
+      i += sep.len
+      start = i
+    else:
+      i += 1
+  let last = {s: s, lo: start, hi: s.len} strSlice
+  out = out.push {value: last}
+  return out""", ["strMatchAt", "strSlice"]),
+  "strReplaceAll": lib("""
+fn strReplaceAll({s: str, find: str, repl: str}) -> str:
+  if find.len == 0:
+    return s
+  var parts: Seq[str] = []
+  var start = 0
+  var i = 0
+  for i + find.len <= s.len:
+    let found = {s: s, sub: find, pos: i} strMatchAt
+    if found:
+      let part = {s: s, lo: start, hi: i} strSlice
+      parts = parts.push {value: part}
+      i += find.len
+      start = i
+    else:
+      i += 1
+  let last = {s: s, lo: start, hi: s.len} strSlice
+  parts = parts.push {value: last}
+  return {parts: parts, sep: repl} joinStr""", ["strMatchAt", "strSlice"]),
+  "errText": lib("""
+fn errText({err: str}) -> str:
+  if err == "":
+    return "<nil>"
+  return err""", [], []),
+  # --- Go strconv -------------------------------------------------------------
+  "strAtoi": lib("""
+fn strAtoi({s: str}) -> {v0: int, v1: str}:
+  let bad = {v0: 0, v1: "strconv.Atoi: parsing \"" + s + "\": invalid syntax"}
+  var i = 0
+  var sign = 1
+  if s.len > 0 and ({t: s, index: 0} byteAt == 45 or {t: s, index: 0} byteAt == 43):
+    if {t: s, index: 0} byteAt == 45:
+      sign = -1
+    i = 1
+  if i >= s.len:
+    return bad
+  var n = 0
+  for i < s.len:
+    let b = {t: s, index: i} byteAt ^int
+    if b < 48 or b > 57:
+      return bad
+    n = n * 10 + (b - 48)
+    i += 1
+  return {v0: sign * n, v1: ""}"""),
+  "fmtHex": lib("""
+fn fmtHex({n: int}) -> str:
+  if n == 0:
+    return "0"
+  var parts: Seq[str] = []
+  var v = n
+  if v < 0:
+    v = 0 - v
+  for v > 0:
+    let d = v % 16
+    let digit = {s: "0123456789abcdef", index: d} charAt
+    parts = parts.push {value: digit}
+    v = v /i 16
+  var out = ""
+  if n < 0:
+    out = "-"
+  var k = parts.len - 1
+  for k >= 0:
+    out = out + parts[k]
+    k -= 1
+  return out"""),
+  # --- sequences ----------------------------------------------------------------
+  "seqSlice": lib("""
+fn seqSlice[T]({items: Seq[T], lo: int, hi: int}) -> Seq[T]:
+  var out: Seq[T] = []
+  for i in lo .. (hi - 1):
+    out = out.push {value: items[i]}
+  return out""", [], ["seq"]),
+  "seqFilled": lib("""
+fn seqFilled[T]({value: T, count: int}) -> Seq[T]:
+  var out: Seq[T] = []
+  for i in 1 .. count:
+    out = out.push {value: value}
+  return out""", [], ["seq"]),
+}.toTable
+
+proc libNames*(): seq[string] =
+  for k in LibFns.keys: result.add k
+
+proc paramNames*(name: string): seq[string] =
+  ## The parameter names of helper `name`, read off its signature line.
+  let head = LibFns[name].src.splitLines[0]
+  let a = head.find("({")
+  let b = head.find("})")
+  if a < 0 or b < 0: return
+  for part in head[a + 2 ..< b].split(","):
+    let p = part.strip
+    if p.len > 0: result.add p.split(":")[0].strip

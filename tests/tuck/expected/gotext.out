@@ -1,0 +1,13 @@
+123 true
+error: parse error at 2
+empty input true
+6 <nil>
+field "x": strconv.Atoi: parsing "x": invalid syntax
+a, b, c!
+Hello World Of Go
+0:a 1:é 3:€ 
+2 4 === true
+list has 5 items, hex ff, 1.5%
+3 0 4 true
+a+b+c A 42!
+exit=0

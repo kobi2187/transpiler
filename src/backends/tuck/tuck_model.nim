@@ -13,7 +13,7 @@
 
 import std/[strutils, tables, options, sets]
 import ../../core/xlangtypes
-import tuck_names
+import tuck_names, tuck_lib
 
 # =============================================================================
 # Types
@@ -46,6 +46,9 @@ let
   tFloat* = TType(kind: tkFloat)
   tStr* = TType(kind: tkStr)
   tBool* = TType(kind: tkBool)
+  tError* = TType(kind: tkStr, name: "error")
+    ## Go's `error`: a str holding its message, "" for nil. The name only
+    ## marks where a nil one prints as `<nil>`; it is a str everywhere else.
 
 proc seqOf*(t: TType): TType = TType(kind: tkSeq, elem: t)
 proc optOf*(t: TType): TType = TType(kind: tkOpt, elem: t)
@@ -183,6 +186,7 @@ type
 proc newModel*(): Model =
   result = Model()
   for n in TuckStdFnNames: result.taken.incl n
+  for n in libNames(): result.taken.incl n   # helpers the emitter may write
 
 # =============================================================================
 # Type mapping
@@ -229,7 +233,13 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     return m.mapNamed(name[1 .. ^1], args)
   let short = name.lastSegment
   if name in IntNames or short in IntNames: return tInt
-  if m.sourceLang == "go" and name == "rune": return tInt   # Go: an alias of int32
+  if m.sourceLang == "go":
+    case name
+    of "rune": return tInt   # an alias of int32
+    of "error": return tError
+    of "strings.Builder":
+      return tStr   # its text so far; WriteString appends
+    else: discard
   if name in FloatNames or short in FloatNames: return tFloat
   if name in StrNames or short in StrNames: return tStr
   if name in BoolNames or short in BoolNames: return tBool
@@ -653,7 +663,13 @@ proc promoteGlobals*(m: Model, written: HashSet[string]) =
     if g.declName in written or g.initializer.isNone or g.declName == "_":
       keep.add g
       continue
-    let v = g.initializer.get
+    var v = g.initializer.get
+    if m.sourceLang == "go" and v.kind == xnkCallExpr and v.args.len == 1 and
+       v.callee.kind == xnkMemberAccessExpr and v.callee.memberName == "New" and
+       v.callee.memberExpr.kind == xnkIdentifier and
+       v.callee.memberExpr.identName == "errors":
+      v = v.args[0]   # an error is its message (see mapNamed)
+      if v.kind == xnkArgument: v = v.argValue
     if v.isConstLiteral:
       m.addConst(g.declName, g.declType, v, nil)
       continue

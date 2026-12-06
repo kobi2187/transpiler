@@ -80,9 +80,9 @@ fn main() [io]:
   c.r = 1.0
   var shapes: Seq[Shape] = []
   let shape: Shape = r
-  shapes = shapes.push {shape}
+  shapes = shapes.push {value: shape}
   let shape2: Shape = c
-  shapes = shapes.push {shape2}
+  shapes = shapes.push {value: shape2}
   var total = 0.0
   var i = 0
   for i < shapes.len:

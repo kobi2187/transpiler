@@ -31,7 +31,7 @@ object Inventory:
   total: int
 
   fn add({self: Inventory, v: int}):
-    self.items = self.items.push {v}
+    self.items = self.items.push {value: v}
     self.total = self.total + v
 
   fn largest({self: Inventory}) -> int:

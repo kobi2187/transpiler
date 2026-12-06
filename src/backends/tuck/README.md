@@ -35,6 +35,7 @@ parse.
 | `src/transforms/passes/to_tuck/` | Lowerings whose shared versions assume Nim: C-style `for`, do-while, `External_Interface`, `External_Property`. |
 | `tuck_names.nim` | Tuck's reserved words (its own, its attributes, and its three host languages'), the std fn names that share the call namespace, and the name shaping (`MAX_SIZE` → `maxSize`, `type` → `xType`). |
 | `tuck_model.nim` | One pass over the lowered tree: every type, member, fn and const, with Tuck types and Tuck names. It flattens inheritance, resolves which interfaces each class really satisfies, and reserves every name, so the emitter never invents one that collides. |
+| `tuck_lib.nim` | Helpers written in Tuck for what a source's standard library has and Tuck's std does not (`strings.Index`, `strconv.Atoi`, slicing, UTF-8 runes...). A file gets only those it calls, so it builds with nothing but Tuck's std. |
 | `tuck_emit.nim` | Statements and expressions, each expression carried as an `Ex` (code, type, syntactic form), so that the place it lands in can hoist or parenthesise it. |
 | `tuck_backend.nim` | `generateTuck` and the output path. |
 
@@ -120,7 +121,10 @@ The header of each file lists the ones it hit.
 | integer widths, unsigned types | all `int` |
 | Go rune literals, `rune` | `int` code points (`'a'` → `97`), as in Go |
 | float printing | `12.0`, where Go prints `12` |
-| library calls | console printing, `Math`, `strconv`, string and list basics are mapped to Tuck's std. Any other external call becomes a typed `pending` fn. |
+| library calls | console printing, `Math`, string and list basics are mapped to Tuck's std. Any other external call becomes a typed `pending` fn. |
+| Go `error` | a `str`, its message; `nil` is `""`, so `err != nil` is `err != ""`, `errors.New(m)` is `m`, `fmt.Errorf` formats one, `err.Error()` is `err`, and a value of a type with an `Error()` method becomes its message where an `error` is wanted. A nil error prints `<nil>`. `errors.Is` compares messages. |
+| Go `fmt`, `strings`, `strconv` | `Sprintf`/`Errorf`/`Printf` with a literal format become concatenation (widths and precisions dropped, reported; floats print as Tuck prints them); `strings.Contains`, `Index`, `LastIndex`, `HasPrefix`, `HasSuffix`, `Repeat`, `ToLower`/`ToUpper` (ASCII), `TrimSpace`, `Fields`, `Split`, `ReplaceAll`, `Join`, and `strconv.Atoi`/`Itoa` call helpers with Go's semantics (byte offsets, -1, Atoi's error text). A `strings.Builder` is a `str`: `sb.WriteString(x)` is `sb = sb + x`. |
+| Go slices, `make`, `string(r)`, `range s` | `xs[lo:hi]` and `s[lo:hi]` are copies (`seqSlice`, `strSlice`): a Tuck Seq is a value, so a write through a slice does not reach the array it came from. `make([]T, n)` is `n` zero values. `string(r)` is the UTF-8 text of `r`. `range` over a string yields byte offsets and code points, as in Go. |
 | lambdas, generics, async, LINQ, comprehensions, events, ... | not lowered: each value becomes a `pending` stub (`untranslatedX`) and the construct is reported |
 
 A `pending` fn checks and builds. `tuck ch` lists every one. When a stub is
