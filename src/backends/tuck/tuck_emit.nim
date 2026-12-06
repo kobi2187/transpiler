@@ -82,6 +82,9 @@ type
     loopDepth: int
     sigRefs: Table[string, seq[FnInfo]]   ## fnsig → fns taken as its values
     lifted: seq[FnInfo]                   ## lambdas lifted to fns, to emit
+    closures: Table[string, tuple[f: FnInfo, caps: seq[string]]]
+      ## local closures of the fn being emitted, by source name: the lifted
+      ## fn, and the captured locals each call passes after its arguments
 
 const
   SeqAppendNames = ["Add", "add", "append", "push", "Push", "addLast", "AddLast",
@@ -425,6 +428,8 @@ proc floatLiteral(raw: string): string =
 proc assign(e: Emitter, lhs, rhs: XLangNode)
 proc fnRef(e: Emitter, f: FnInfo): Ex
 proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex
+proc closureCall(e: Emitter, name: string, args: seq[XLangNode]): Option[Ex]
+proc goSortSlice(e: Emitter, args: seq[XLangNode]): bool
 proc assignTarget(e: Emitter, lhs: XLangNode): Ex
 proc rootName(n: XLangNode): string
 
@@ -931,6 +936,19 @@ proc goFormat(e: Emitter, args: seq[XLangNode]): Ex =
   if next < args.len: e.note "extra arguments to a format dropped"
   e.concat(parts)
 
+proc goSprint(e: Emitter, args: seq[XLangNode]): Ex =
+  ## `fmt.Sprint(a, b, ...)`: a space between two operands only when
+  ## neither is a string.
+  var ps: seq[Ex]
+  var prevStr = true
+  for i, a in args:
+    let x = e.expr(a.argOf)
+    let isStr = x.typ.kind == tkStr and x.typ.name != "error"
+    if i > 0 and not isStr and not prevStr: ps.add ex("\" \"", tStr)
+    ps.add e.toStr(x)
+    prevStr = isStr
+  e.concat(ps)
+
 proc goStringsFn(name: string): (string, int, TType) =
   ## Go `strings` fns over strs only: (helper, arity, result).
   case name
@@ -973,12 +991,16 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
       let text = e.asPayload(e.goFormat(args))
       return some(ex("{text: " & text.code & "} print", tVoid, fCall))
     of "Sprintln": return some(e.concat(@[e.joinedText(args), ex("\"\\n\"", tStr)]))
-    of "Sprint":
-      var ps: seq[Ex]
-      for a in args: ps.add e.toStr(e.expr(a.argOf))
-      return some(e.concat(ps))
+    of "Sprint": return some(e.goSprint(args))
+    of "Print":
+      e.useImport "console"
+      e.markIo()
+      let text = e.asPayload(e.goSprint(args))
+      return some(ex("{text: " & text.code & "} print", tVoid, fCall))
     else: discard
   of "sort":
+    if name in ["Slice", "SliceStable"] and args.len == 2 and e.goSortSlice(args):
+      return some(ex("", tVoid))
     if name in ["Strings", "Ints", "Float64s"] and args.len == 1:
       # sorts in place: the slice is assigned its sorted copy
       let xs = e.assignTarget(args[0].argOf)
@@ -1214,6 +1236,8 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   of xnkIdentifier:
     let name = callee.identName
     if name == "$" and args.len == 1: return e.toStr(e.expr(args[0].argOf))
+    let cl = e.closureCall(name, args)
+    if cl.isSome: return cl.get
     let local = e.lookup(name)
     if local.isSome and local.get.typ.kind == tkFn:
       return e.callThrough(ex(local.get.name, local.get.typ), args)
@@ -1689,16 +1713,153 @@ proc declaredIn(n: XLangNode): HashSet[string] =
     else: discard)
   names
 
-proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex =
-  ## A lambda that captures nothing is a fn of its own, lifted to module level
-  ## and passed as `:name`. One that captures a local has no Tuck spelling:
-  ## Tuck has no closures.
+proc captures(e: Emitter, n: XLangNode): seq[string] =
+  ## The locals of the enclosing fn that lambda `n` reads, in first-use order.
   let own = declaredIn(n)
   var captured: seq[string]
   walkAll(n.lambdaBody, proc(k: XLangNode) =
     if k.kind == xnkIdentifier and k.identName notin own and
        e.lookup(k.identName).isSome and k.identName notin captured:
       captured.add k.identName)
+  captured
+
+proc isInPlaceCall(callee: XLangNode): bool
+
+proc writesAny(e: Emitter, n: XLangNode, names: seq[string]): bool =
+  ## Whether `n` may change any of `names`: assigns to, steps, takes the
+  ## address of, or calls a mutating member or an in-place library fn on it.
+  var found = false
+  proc hit(x: XLangNode) =
+    if not x.isNil and rootName(x) in names: found = true
+  walkAll(n, proc(k: XLangNode) =
+    case k.kind
+    of xnkAsgn: hit(k.asgnLeft)
+    of xnkBinaryExpr:
+      if k.binaryOp in {opAddAssign .. opShiftRightUnsignedAssign, opPowAssign,
+                        opConcatAssign, opNullCoalesceAssign}:
+        hit(k.binaryLeft)
+    of xnkUnaryExpr:
+      if k.unaryOp in {opPreIncrement, opPostIncrement, opPreDecrement,
+                       opPostDecrement, opAddressOf}:
+        hit(k.unaryOperand)
+    of xnkRefExpr: hit(k.refExpr)
+    of xnkCallExpr:
+      if k.callee.kind == xnkMemberAccessExpr and k.callee.memberName in e.mutators:
+        hit(k.callee.memberExpr)
+      if k.callee.isInPlaceCall and k.args.len > 0: hit(k.args[0].argOf)
+    else: discard)
+  found
+
+proc liftLambda(e: Emitter, n: XLangNode, expected: TType, base: string,
+                caps: seq[string]): FnInfo =
+  ## Lambda `n` as a module-level fn: its own parameters, then one per
+  ## captured local (`caps`), which every call passes as it stands then.
+  var params = e.m.paramsOf(n.lambdaParams, false)
+  if expected != nil and expected.kind == tkFn and expected.fields.len == params.len:
+    for i in 0 ..< params.len:
+      if not params[i].typ.isKnown: params[i].typ = expected.fields[i].typ
+  var names: NameSet
+  for p in params: names.incl p.name
+  for c in caps:
+    let local = e.lookup(c).get
+    params.add ParamInfo(src: c, name: names.fresh(valueName(c)), typ: local.typ)
+  let ret = if n.lambdaReturnType.isSome: e.m.mapType(n.lambdaReturnType.get)
+            elif expected != nil and expected.kind == tkFn: expected.elem
+            else: tVoid
+  var body = n.lambdaBody
+  if body != nil and body.kind != xnkBlockStmt:
+    # an expression lambda: its value is its result
+    body = XLangNode(kind: xnkBlockStmt, blockBody: @[
+      if ret.kind == tkVoid: body
+      else: XLangNode(kind: xnkReturnStmt, returnExpr: some(body))])
+  let nm = (if e.fn != nil: e.fn.name else: "lambda") & base
+  result = FnInfo(src: " " & nm, name: e.m.taken.fresh(nm), kind: fkFree,
+                  params: params, ret: ret, body: body, node: n)
+  e.lifted.add result
+
+proc closureCall(e: Emitter, name: string, args: seq[XLangNode]): Option[Ex] =
+  ## A call to a local closure: the lifted fn, its captures passed after the
+  ## call's own arguments.
+  if name notin e.closures: return
+  let (f, caps) = e.closures[name]
+  var all = args
+  for c in caps: all.add ident(c)
+  some(e.callFn(f, all))
+
+proc onlyCalled(body: XLangNode, name: string): bool =
+  ## Whether every use of `name` in `body` is as the callee of a call.
+  var uses, calls = 0
+  walkAll(body, proc(k: XLangNode) =
+    if k.kind == xnkIdentifier and k.identName == name: inc uses
+    if k.kind == xnkCallExpr and k.callee.kind == xnkIdentifier and
+       k.callee.identName == name: inc calls)
+  uses == calls
+
+proc localClosure(e: Emitter, n: XLangNode): bool =
+  ## `f := func(...) {...}` capturing locals it only reads, and only ever
+  ## called: lifted, with its captures as extra parameters (closure
+  ## conversion). Each call passes their values as they stand then, which is
+  ## what the closure would have read.
+  if n.initializer.isNone or n.initializer.get.kind != xnkLambdaExpr: return false
+  let lam = n.initializer.get
+  let caps = e.captures(lam)
+  if caps.len == 0 or e.fn.isNil or e.fn.body.isNil: return false
+  if e.writesAny(lam.lambdaBody, caps): return false
+  if not onlyCalled(e.fn.body, n.declName): return false
+  let f = e.liftLambda(lam, nil, typeName(n.declName), caps)
+  e.closures[n.declName] = (f, caps)
+  true
+
+proc goSortSlice(e: Emitter, args: seq[XLangNode]): bool =
+  ## `sort.Slice(xs, func(i, j int) bool {...})`. The less fn is lifted with
+  ## its captures as parameters; it compares elements of the slice as it was
+  ## before sorting, so the sort orders a permutation of indices (insertion
+  ## sort: stable, which `sort.Slice` allows) and then applies it.
+  let lam = args[1].argOf
+  if lam.kind != xnkLambdaExpr or lam.lambdaParams.len != 2: return false
+  let caps = e.captures(lam)
+  if e.writesAny(lam.lambdaBody, caps): return false
+  let xs = e.assignTarget(args[0].argOf)
+  if xs.typ.kind != tkSeq: return false
+  let less = e.liftLambda(lam, e.m.fnSig(@[tInt, tInt], tBool), "Less", caps)
+  e.calls(less)
+  var capVals: seq[string]
+  for i, c in caps:
+    capVals.add less.params[2 + i].name & ": " & e.asPayload(e.expr(ident(c))).code
+  let order = e.temp("order")
+  let a = e.temp("a")
+  let b = e.temp("b")
+  let before = e.temp("before")
+  let t = e.temp("t")
+  let n = e.libCall("seqIota", @[ex(e.asReceiver(xs).code & ".len", tInt, fChain)],
+                    seqOf(tInt))
+  e.flush()
+  e.line "var " & order & " = " & n.code
+  e.line "var " & a & " = 1"
+  e.line "for " & a & " < " & order & ".len:"
+  e.line "  var " & b & " = " & a
+  e.line "  for " & b & " > 0:"
+  e.line "    let " & before & " = {" & (@[less.params[0].name & ": " & order & "[" & b & "]",
+                                         less.params[1].name & ": " & order & "[" & b & " - 1]"] &
+                                       capVals).join(", ") & "} " & less.name
+  e.line "    if not " & before & ":"
+  e.line "      break"
+  e.line "    let " & t & " = " & order & "[" & b & "]"
+  e.line "    " & order & "[" & b & "] = " & order & "[" & b & " - 1]"
+  e.line "    " & order & "[" & b & " - 1] = " & t
+  e.line "    " & b & " -= 1"
+  e.line "  " & a & " += 1"
+  let sorted = e.libCall("seqPermute", @[xs, ex(order, seqOf(tInt))], xs.typ)
+  e.flush()
+  e.line xs.code & " = " & sorted.code
+  true
+
+proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex =
+  ## A lambda that captures nothing is a fn of its own, lifted to module level
+  ## and passed as `:name`. One that captures a local, as a value, has no Tuck
+  ## spelling: Tuck has no closures (see `localClosure` and `goSortSlice` for
+  ## the uses that need none).
+  let captured = e.captures(n)
   if captured.len > 0:
     return e.hole("closure capturing " & captured.join(", "), expected)
   var params = e.m.paramsOf(n.lambdaParams, false)
@@ -2056,6 +2217,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
     e.line target.code & " = " & value.code
 
 proc localDecl(e: Emitter, n: XLangNode) =
+  if e.localClosure(n): return
   let declared = if n.declType.isSome: e.m.mapType(n.declType.get) else: nil
   var v: Ex
   if n.initializer.isSome:
@@ -2843,7 +3005,8 @@ proc isInPlaceCall(callee: XLangNode): bool =
   ## Go library calls that change their first argument: the translation
   ## assigns it (`delete(m, k)` → `m = {...} mapDelete`).
   let d = dottedName(callee)
-  d in ["delete", "copy", "sort.Strings", "sort.Ints", "sort.Float64s"]
+  d in ["delete", "copy", "sort.Strings", "sort.Ints", "sort.Float64s", "sort.Slice",
+        "sort.SliceStable"]
 
 proc callees(e: Emitter, call: XLangNode): seq[FnInfo] =
   ## The fns a call may reach, read off its callee's name: a free fn or
@@ -2970,6 +3133,7 @@ proc emitFnBody(e: Emitter, f: FnInfo): FnOut =
   e.pre = @[]
   e.ind = 0
   e.scopes = @[]
+  e.closures.clear()
   e.locals = NameSet()
   e.locals.incl "self"
   e.pushScope()

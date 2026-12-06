@@ -396,6 +396,18 @@ fn seqSorted[T]({items: Seq[T]}) -> Seq[T]:
       j -= 1
     {items: out, index: j + 1, value: x} setAt
   return out""", [], ["seq"]),
+  "seqIota": lib("""
+fn seqIota({count: int}) -> Seq[int]:
+  var out: Seq[int] = []
+  for i in 0 .. (count - 1):
+    out = out.push {value: i}
+  return out""", [], ["seq"]),
+  "seqPermute": lib("""
+fn seqPermute[T]({items: Seq[T], order: Seq[int]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for k in order:
+    out = out.push {value: items[k]}
+  return out""", [], ["seq"]),
   "seqConcat": lib("""
 fn seqConcat[T]({a: Seq[T], b: Seq[T]}) -> Seq[T]:
   var out = a
