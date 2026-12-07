@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiElement
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.psi.*
+import org.jetbrains.kotlin.psi.psiUtil.containingClassOrObject
 import org.jetbrains.kotlin.psi.psiUtil.getChildrenOfType
 import kotlinx.serialization.json.*
 import java.io.File
@@ -218,12 +219,24 @@ class KotlinToXLangParser {
 
                 // Members
                 putJsonArray("members") {
+                    // a `val`/`var` constructor parameter is also a field
+                    cls.primaryConstructor?.valueParameters?.filter { it.hasValOrVar() }?.forEach { param ->
+                        add(buildJsonObject {
+                            put("kind", "xnkFieldDecl")
+                            put("fieldName", param.name ?: "")
+                            param.typeReference?.let { put("fieldType", convertTypeReference(it)) }
+                            put("fieldIsStatic", false)
+                            put("fieldIsFinal", !param.isMutable)
+                        })
+                    }
                     // Primary constructor
                     cls.primaryConstructor?.let { add(convertPrimaryConstructor(it, cls)) }
 
-                    // Class body declarations
+                    // Class body declarations (init blocks are the primary constructor's body)
                     cls.body?.declarations?.forEach { member ->
-                        add(convertDeclaration(member))
+                        if (cls.primaryConstructor == null || member !is KtClassInitializer) {
+                            add(convertDeclaration(member))
+                        }
                     }
                 }
             }
@@ -244,7 +257,6 @@ class KotlinToXLangParser {
             }
 
             // Modifiers
-            put("modifiers", convertModifiers(cls))
 
             // Kotlin-specific class modifiers
             if (cls.isData()) put("isData", true)
@@ -293,8 +305,6 @@ class KotlinToXLangParser {
                     annotations.forEach { add(convertAnnotation(it)) }
                 }
             }
-
-            put("modifiers", convertModifiers(obj))
         }
     }
 
@@ -302,31 +312,37 @@ class KotlinToXLangParser {
         incrementStat("KtPrimaryConstructor")
         return buildJsonObject {
             put("kind", "xnkConstructorDecl")
-            put("isPrimary", true)
 
-            putJsonArray("cparams") {
+            putJsonArray("constructorParams") {
                 ctor.valueParameters.forEach { param ->
-                    add(convertParameter(param, isConstructorParam = true))
+                    add(convertParameter(param))
                 }
             }
 
-            // Constructor body is the init blocks
+            // the property parameters are stored, then the init blocks run
             val initBlocks = cls.body?.declarations?.filterIsInstance<KtClassInitializer>() ?: emptyList()
-            if (initBlocks.isNotEmpty()) {
-                put("cbody", buildJsonObject {
-                    put("kind", "xnkBlockStmt")
-                    putJsonArray("blockBody") {
-                        initBlocks.forEach { init ->
-                            add(convertBlockExpression(init.body as? KtBlockExpression))
-                        }
+            put("constructorBody", buildJsonObject {
+                put("kind", "xnkBlockStmt")
+                putJsonArray("blockBody") {
+                    ctor.valueParameters.filter { it.hasValOrVar() }.forEach { param ->
+                        add(buildJsonObject {
+                            put("kind", "xnkAsgn")
+                            put("asgnLeft", buildJsonObject {
+                                put("kind", "xnkMemberAccessExpr")
+                                put("memberExpr", buildJsonObject { put("kind", "xnkThisExpr") })
+                                put("memberName", param.name ?: "")
+                            })
+                            put("asgnRight", buildJsonObject {
+                                put("kind", "xnkIdentifier")
+                                put("identName", param.name ?: "")
+                            })
+                        })
                     }
-                })
-            } else {
-                put("cbody", buildJsonObject {
-                    put("kind", "xnkBlockStmt")
-                    putJsonArray("blockBody") { }
-                })
-            }
+                    initBlocks.forEach { init ->
+                        add(convertBlockExpression(init.body as? KtBlockExpression))
+                    }
+                }
+            })
 
             // Annotations
             val annotations = ctor.annotationEntries
@@ -335,8 +351,6 @@ class KotlinToXLangParser {
                     annotations.forEach { add(convertAnnotation(it)) }
                 }
             }
-
-            put("modifiers", convertModifiers(ctor))
         }
     }
 
@@ -344,9 +358,8 @@ class KotlinToXLangParser {
         incrementStat("KtSecondaryConstructor")
         return buildJsonObject {
             put("kind", "xnkConstructorDecl")
-            put("isPrimary", false)
 
-            putJsonArray("cparams") {
+            putJsonArray("constructorParams") {
                 ctor.valueParameters.forEach { param ->
                     add(convertParameter(param))
                 }
@@ -368,13 +381,11 @@ class KotlinToXLangParser {
 
             // Body
             ctor.bodyExpression?.let { body ->
-                put("cbody", convertBlockExpression(body as? KtBlockExpression))
-            } ?: put("cbody", buildJsonObject {
+                put("constructorBody", convertBlockExpression(body as? KtBlockExpression))
+            } ?: put("constructorBody", buildJsonObject {
                 put("kind", "xnkBlockStmt")
                 putJsonArray("blockBody") { }
             })
-
-            put("modifiers", convertModifiers(ctor))
         }
     }
 
@@ -382,9 +393,8 @@ class KotlinToXLangParser {
         incrementStat("KtClassInitializer")
         return buildJsonObject {
             put("kind", "xnkBlockStmt")
-            put("isStaticInitializer", false)
             (init.body as? KtBlockExpression)?.let { block ->
-                putJsonArray("blockStmts") {
+                putJsonArray("blockBody") {
                     block.statements.forEach { stmt ->
                         add(convertExpression(stmt))
                     }
@@ -477,7 +487,7 @@ class KotlinToXLangParser {
                     put("body", convertFunctionBody(body))
                 }
 
-                put("funcIsStatic", func.hasModifier(KtTokens.COMPANION_KEYWORD) || !func.isTopLevel)
+                put("funcIsStatic", func.containingClassOrObject is KtObjectDeclaration)
                 put("funcVisibility", getVisibility(func))
             }
 
@@ -495,8 +505,6 @@ class KotlinToXLangParser {
                     annotations.forEach { add(convertAnnotation(it)) }
                 }
             }
-
-            put("modifiers", convertModifiers(func))
 
             // Kotlin-specific
             if (func.hasModifier(KtTokens.SUSPEND_KEYWORD)) put("isAsync", true)
@@ -575,8 +583,22 @@ class KotlinToXLangParser {
                 prop.setter?.let { setter ->
                     put("extPropSetter", convertPropertyAccessor(setter))
                 }
+            }
+        }
 
-                put("modifiers", convertModifiers(prop))
+        // A property of a class is a field; one of an `object` (or companion) a static
+        val owner = prop.containingClassOrObject
+        if (owner != null && !prop.isLocal) {
+            return buildJsonObject {
+                put("kind", "xnkFieldDecl")
+                put("fieldName", prop.name ?: "")
+                prop.typeReference?.let { put("fieldType", convertTypeReference(it)) }
+                prop.initializer?.let { put("fieldInitializer", convertExpression(it)) }
+                put("fieldIsStatic", owner is KtObjectDeclaration)
+                put("fieldIsFinal", !prop.isVar)
+                put("fieldIsPrivate", prop.hasModifier(KtTokens.PRIVATE_KEYWORD))
+                put("fieldIsPublic", !prop.hasModifier(KtTokens.PRIVATE_KEYWORD) &&
+                                     !prop.hasModifier(KtTokens.PROTECTED_KEYWORD))
             }
         }
 
@@ -606,8 +628,6 @@ class KotlinToXLangParser {
                 }
             }
 
-            put("modifiers", convertModifiers(prop))
-
             // Kotlin-specific
             if (prop.hasModifier(KtTokens.LATEINIT_KEYWORD)) put("isLateinit", true)
         }
@@ -635,8 +655,6 @@ class KotlinToXLangParser {
             accessor.bodyExpression?.let { body ->
                 put("body", convertFunctionBody(body))
             }
-
-            put("modifiers", convertModifiers(accessor))
         }
     }
 
@@ -654,8 +672,6 @@ class KotlinToXLangParser {
                     alias.typeParameters.forEach { add(convertTypeParameter(it)) }
                 }
             }
-
-            put("modifiers", convertModifiers(alias))
         }
     }
 
@@ -789,25 +805,26 @@ class KotlinToXLangParser {
         val elementType = expr.node.elementType
 
         return buildJsonObject {
-            when (elementType) {
-                KtNodeTypes.INTEGER_CONSTANT -> {
+            // by name: the node's type is the stub element type, not KtNodeTypes'
+            when (elementType.toString()) {
+                "INTEGER_CONSTANT" -> {
                     put("kind", "xnkIntLit")
                     put("literalValue", text.replace("_", "").removeSuffix("L").removeSuffix("l")
                         .removeSuffix("U").removeSuffix("u").removeSuffix("UL").removeSuffix("ul"))
                 }
-                KtNodeTypes.FLOAT_CONSTANT -> {
+                "FLOAT_CONSTANT" -> {
                     put("kind", "xnkFloatLit")
                     put("literalValue", text.replace("_", "").removeSuffix("f").removeSuffix("F"))
                 }
-                KtNodeTypes.CHARACTER_CONSTANT -> {
+                "CHARACTER_CONSTANT" -> {
                     put("kind", "xnkCharLit")
                     put("literalValue", text.removeSurrounding("'"))
                 }
-                KtNodeTypes.BOOLEAN_CONSTANT -> {
+                "BOOLEAN_CONSTANT" -> {
                     put("kind", "xnkBoolLit")
                     put("boolValue", text == "true")
                 }
-                KtNodeTypes.NULL -> {
+                "NULL" -> {
                     put("kind", "xnkNilLit")
                 }
                 else -> {
@@ -923,14 +940,36 @@ class KotlinToXLangParser {
         }
 
         // Handle range operators
-        if (operatorToken == KtTokens.RANGE || operatorToken == KtTokens.RANGE_UNTIL) {
+        val exclusive = operatorToken == KtTokens.RANGE_UNTIL || operatorText == "until"
+        if (operatorToken == KtTokens.RANGE || exclusive) {
+            // XLang's range is inclusive: `a until b` is `a..(b - 1)`
             return buildJsonObject {
                 put("kind", "xnkBinaryExpr")
                 put("binaryLeft", convertExpression(expr.left))
                 put("binaryOp", "range")
-                put("binaryRight", convertExpression(expr.right))
-                if (operatorToken == KtTokens.RANGE_UNTIL) {
-                    put("isExclusive", true)
+                if (exclusive) {
+                    put("binaryRight", buildJsonObject {
+                        put("kind", "xnkBinaryExpr")
+                        put("binaryLeft", convertExpression(expr.right))
+                        put("binaryOp", "sub")
+                        put("binaryRight", buildJsonObject {
+                            put("kind", "xnkIntLit")
+                            put("literalValue", "1")
+                        })
+                    })
+                } else {
+                    put("binaryRight", convertExpression(expr.right))
+                }
+            }
+        }
+
+        // `a to b`: a Pair, read as a two-element tuple
+        if (operatorText == "to") {
+            return buildJsonObject {
+                put("kind", "xnkTupleExpr")
+                putJsonArray("elements") {
+                    add(convertExpression(expr.left))
+                    add(convertExpression(expr.right))
                 }
             }
         }
@@ -950,12 +989,6 @@ class KotlinToXLangParser {
             put("binaryLeft", convertExpression(expr.left))
             put("binaryOp", mapBinaryOperator(operatorText))
             put("binaryRight", convertExpression(expr.right))
-
-            // Compound assignment
-            if (operatorText.endsWith("=") && operatorText != "==" && operatorText != "!=" &&
-                operatorText != "<=" && operatorText != ">=") {
-                put("isCompoundAssignment", true)
-            }
         }
     }
 
@@ -1007,7 +1040,6 @@ class KotlinToXLangParser {
                 put("kind", "xnkUnaryExpr")
                 put("unaryOp", "notnull")
                 put("unaryOperand", convertExpression(expr.baseExpression))
-                put("isPrefix", false)
             }
         }
 
@@ -1015,7 +1047,6 @@ class KotlinToXLangParser {
             put("kind", "xnkUnaryExpr")
             put("unaryOp", mapUnaryOperator(operatorText, isPrefix))
             put("unaryOperand", convertExpression(expr.baseExpression))
-            put("isPrefix", isPrefix)
         }
     }
 
@@ -1089,11 +1120,6 @@ class KotlinToXLangParser {
             put("ifBody", convertExpressionOrBlock(expr.then))
             expr.`else`?.let {
                 put("elseBody", convertExpressionOrBlock(it))
-            }
-            // Mark as expression if used as value
-            val parent = expr.parent
-            if (parent !is KtBlockExpression && parent !is KtWhenEntry) {
-                put("isExpression", true)
             }
         }
     }
@@ -1361,7 +1387,6 @@ class KotlinToXLangParser {
                     put("kind", "xnkUnaryExpr")
                     put("unaryOp", "spread")
                     put("unaryOperand", convertExpression(argExpr))
-                    put("isPrefix", true)
                 })
             } else {
                 put("argValue", convertExpression(argExpr))

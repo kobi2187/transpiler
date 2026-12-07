@@ -15,6 +15,10 @@
 #               `javac` is absent). Its jars are fetched into the parser's
 #               ignored lib/ by its build.sh; the classes are built under the
 #               work dir. The expected output is what `java` prints
+#   NAME.kt     Kotlin, read by src/parsers/kotlin (the Kotlin compiler's PSI;
+#               skipped unless its jars are in src/parsers/kotlin/lib, as its
+#               build.sh fetches them). The expected output is what the
+#               Kotlin build of NAME.kt prints
 #   NAME.php    PHP, read by src/parsers/php (nikic/php-parser; skipped when
 #               `php` is absent; its vendor/ is installed by `composer install`).
 #               The expected output is what `php` prints
@@ -107,6 +111,21 @@ rs_parser() {
 }
 [ -n "$TUCK" ] || echo -e "${YELLOW}No Tuck compiler found: check, build and run stages SKIP${NC}"
 
+kt_parser() {
+  # prints the classpath of a built Kotlin parser
+  local src="$ROOT/src/parsers/kotlin"
+  ls "$src"/lib/kotlin-compiler-embeddable-*.jar >/dev/null 2>&1 || return 2
+  local cp; cp="$(ls "$src"/lib/*.jar | tr '\n' ':')"
+  if [ ! -f "$WORK/ktparser.built" ]; then
+    mkdir -p "$WORK/ktparser"
+    java -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect \
+      -cp "$cp" -d "$WORK/ktparser" "$src/KotlinToXLangParser.kt" \
+      > "$WORK/ktbuild.log" 2>&1 || return 1
+    touch "$WORK/ktparser.built"
+  fi
+  echo "$cp$WORK/ktparser"
+}
+
 java_parser() {
   # prints the classpath of a built Java parser
   local src="$ROOT/src/parsers/java"
@@ -144,6 +163,12 @@ to_xljs() {
           cp "$src" "$dir/$name.java"
           java -cp "$jcp" JavaToXLangParser "$dir/$name.java" > "$dir/$name.xljs" \
             2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "Java parse failed"; return 1; } ;;
+    *.kt) command -v java >/dev/null 2>&1 || { echo "no java"; return 2; }
+          local kcp; kcp="$(kt_parser)"; local krc=$?
+          [ $krc -eq 2 ] && { echo "no Kotlin compiler jars in src/parsers/kotlin/lib"; return 2; }
+          [ $krc -ne 0 ] && { echo "Kotlin parser build failed"; return 1; }
+          java -cp "$kcp" transpiler.kotlin.KotlinToXLangParser "$src" > "$dir/$name.xljs" \
+            2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "Kotlin parse failed"; return 1; } ;;
     *.php) command -v php >/dev/null 2>&1 || { echo "no php"; return 2; }
           [ -d "$ROOT/src/parsers/php/vendor" ] \
             || (cd "$ROOT/src/parsers/php" && composer install -q) > "$dir/parse.log" 2>&1 \
@@ -213,7 +238,7 @@ run_case() {
 # --- all cases -----------------------------------------------------------------
 
 echo
-for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.php "$CASES"/*.xljs; do
+for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.kt "$CASES"/*.php "$CASES"/*.xljs; do
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi

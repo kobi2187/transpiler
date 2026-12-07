@@ -89,6 +89,14 @@ type
       ## fn, and the captured locals each call passes after its arguments
 
 const
+  JvmLangs = ["java", "kotlin"]   ## whose std is Java's (jvMethod, jvQualifiedCall)
+  KtListBuilders = ["listOf", "mutableListOf", "arrayListOf", "arrayOf", "intArrayOf",
+                    "longArrayOf", "doubleArrayOf", "floatArrayOf", "booleanArrayOf",
+                    "charArrayOf", "shortArrayOf", "byteArrayOf", "emptyList",
+                    "mutableSetOf", "setOf", "hashSetOf", "linkedSetOf", "emptySet",
+                    "sortedSetOf"]
+  KtMapBuilders = ["mapOf", "mutableMapOf", "hashMapOf", "linkedMapOf", "emptyMap",
+                   "sortedMapOf"]
   SeqAppendNames = ["Add", "add", "append", "push", "Push", "addLast", "AddLast",
                     "PushBack", "push_back"]
   LenNames = ["length", "Length", "Count", "size", "len", "Len", "Size"]
@@ -820,7 +828,7 @@ proc toStr(e: Emitter, x: Ex): Ex =
     return e.libCall("rsFloatStr", @[x], tStr)   # Display: `7`, never `1e20`
   if e.m.sourceLang == "go" and x.typ.kind == tkFloat:
     return e.libCall("goFloatStr", @[x], tStr)   # `%v`: `7`, `1e+06`, `+Inf`
-  if e.m.sourceLang == "java":
+  if e.m.sourceLang in JvmLangs:
     # `Double.toString`: `45.0`, `1.0E-5`; a collection as `[a, b]`
     if x.typ.kind == tkFloat: return e.libCall("jvFloatStr", @[x], tStr)
     if x.typ.kind == tkSeq: return e.jvSeqText(x)
@@ -1075,6 +1083,9 @@ proc wraps(t: TType, op: BinaryOp): bool =
   of opMul, opShiftLeft: true
   else: false
 
+proc listLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex
+proc mapLiteral(e: Emitter, n: XLangNode, expected: TType): Ex
+
 proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
                  isStmt: bool): Option[Ex] =
   ## Free-standing calls every source language has a spelling for.
@@ -1089,6 +1100,28 @@ proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType
   of "count":
     if e.m.sourceLang == "php" and args.len == 1:
       return e.builtinCall("len", args, expected, isStmt)
+  of KtListBuilders:
+    if e.m.sourceLang == "kotlin":
+      # Kotlin's collection builders: a list (a set: a list holding each value once)
+      var elems: seq[XLangNode]
+      for a in args: elems.add a.argOf
+      var x = e.listLiteral(elems, expected)
+      if name in ["mutableSetOf", "setOf", "hashSetOf", "linkedSetOf", "emptySet", "sortedSetOf"]:
+        x.typ = seqOf(x.typ.elem)
+        x.typ.name = if name == "sortedSetOf": "sortedset" else: "set"
+        if elems.len > 0:
+          e.note "`" & name & "(...)` read as a list: its values are taken to be distinct" &
+                 (if name == "sortedSetOf": " and in order" else: "")
+      return some(x)
+  of KtMapBuilders:
+    if e.m.sourceLang == "kotlin":
+      # `mapOf(k to v, ...)`: each `k to v` is a pair (a two-element tuple)
+      var entries: seq[XLangNode]
+      for a in args:
+        let p = a.argOf
+        if p.kind != xnkTupleExpr or p.elements.len != 2: return none(Ex)
+        entries.add XLangNode(kind: xnkDictEntry, key: p.elements[0], value: p.elements[1])
+      return some(e.mapLiteral(XLangNode(kind: xnkMapLiteral, entries: entries), expected))
   of "in_array":
     if e.m.sourceLang == "php" and args.len >= 2:
       let xs = e.expr(args[1].argOf)
@@ -2800,7 +2833,7 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   if e.m.sourceLang == "rust":
     let r = e.rsQualifiedCall(owner, name, args, expected)
     if r.isSome: return r
-  if e.m.sourceLang == "java":
+  if e.m.sourceLang in JvmLangs:
     let j = e.jvQualifiedCall(owner, name, args, expected)
     if j.isSome: return j
   let o = owner.toLowerAscii
@@ -3022,7 +3055,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if e.m.sourceLang == "csharp":
       let c = e.csMethod(base, recv, name, args)
       if c.isSome: return c.get
-    if e.m.sourceLang == "java":
+    if e.m.sourceLang in JvmLangs:
       let j = e.jvMethod(base, recv, name, args, isStmt)
       if j.isSome: return j.get
     let s = e.strMethod(recv, name, args)
@@ -5693,7 +5726,7 @@ proc newEmitter*(m: Model): Emitter =
     for n in CsMutators: result.mutators.incl n   # csMethod
   if m.sourceLang == "rust":
     for n in RsMutators: result.mutators.incl n   # rsMethod
-  if m.sourceLang == "java":
+  if m.sourceLang in JvmLangs:
     for n in JvMutators: result.mutators.incl n   # jvMethod
 
 proc mainFn(m: Model): FnInfo =
