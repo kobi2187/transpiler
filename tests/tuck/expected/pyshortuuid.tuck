@@ -75,8 +75,8 @@ object ShortUuid:
     if name == "":
       u = {} uuUuid4
     else:
-      let tmp = {self: name} str_lower
-      if {self: tmp, prefixes: ["http://", "https://"]} str_startswith_Any:
+      let tmp = {recv: name} str_lower
+      if {recv: tmp, prefixes: ["http://", "https://"]} str_startswith_Any:
         let tmp2 = {} untranslatedMemberNamespaceUrlOfInt
         u = {arg0: tmp2, arg1: name} uuUuid5
       else:
@@ -92,7 +92,7 @@ object ShortUuid:
     for x in 0 .. (lengthVar - 1):
       let tmp = {arg0: self.alphabet} secretsChoice
       items = items.push {value: tmp}
-    return {self: "", items: items} str_join_Values
+    return {recv: "", items: items} str_join_Values
 
   fn getAlphabet({self: ShortUuid}) -> str:
     return self.alphabetStr
@@ -110,7 +110,7 @@ object ShortUuid:
     let newAlphabet = choice
     if newAlphabet.len > 1:
       self.alphabet = newAlphabet
-      self.alphabetStr = {self: "", items: newAlphabet} str_join
+      self.alphabetStr = {recv: "", items: newAlphabet} str_join
       self.alphaLen = self.alphabet.len
       var dict: Map[str, int] = {keys: [], values: []} Map
       for idx, xChar in self.alphabet:

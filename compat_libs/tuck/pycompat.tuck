@@ -6,7 +6,7 @@
 #
 # The transpiler finds a library call here by name (tuck_emit, "The source
 # language's library, by convention"):
-#   `s.m(args)`        `<kind>_m({self: s, ...})`, kind the receiver's Python
+#   `s.m(args)`        `<kind>_m({recv: s, ...})`, kind the receiver's Python
 #                      type: str, list, dict, set (a set is a list here,
 #                      each value once, in first-seen order), int, float
 #   `owner.f(args)`    `<owner>_f` (`dict.fromkeys` is `dict_fromkeys`)
@@ -173,147 +173,147 @@ fn builtins_str_Bools({xs: Seq[bool]}) -> str:
 
 # --- str ------------------------------------------------------------------------
 
-fn str_lower({self: str}) -> str:
-  return {s: self} strToLower
+fn str_lower({recv: str}) -> str:
+  return {s: recv} strToLower
 
-fn str_casefold({self: str}) -> str:
-  return {s: self} strToLower
+fn str_casefold({recv: str}) -> str:
+  return {s: recv} strToLower
 
-fn str_upper({self: str}) -> str:
-  return {s: self} strToUpper
+fn str_upper({recv: str}) -> str:
+  return {s: recv} strToUpper
 
-fn str_strip({self: str}) -> str:
-  return {s: self} strTrimSpace
+fn str_strip({recv: str}) -> str:
+  return {s: recv} strTrimSpace
 
-fn str_lstrip({self: str}) -> str:
+fn str_lstrip({recv: str}) -> str:
   var i = 0
-  for i < self.len and ({s: self, index: i} strIsSpace):
+  for i < recv.len and ({s: recv, index: i} strIsSpace):
     i = i + 1
-  return {s: self, lo: i, hi: self.len} strSlice
+  return {s: recv, lo: i, hi: recv.len} strSlice
 
-fn str_rstrip({self: str}) -> str:
-  var j = self.len
-  for j > 0 and ({s: self, index: j - 1} strIsSpace):
+fn str_rstrip({recv: str}) -> str:
+  var j = recv.len
+  for j > 0 and ({s: recv, index: j - 1} strIsSpace):
     j = j - 1
-  return {s: self, lo: 0, hi: j} strSlice
+  return {s: recv, lo: 0, hi: j} strSlice
 
-fn str_startswith({self: str, prefix: str}) -> bool:
-  return {s: self, prefix: prefix} strHasPrefix
+fn str_startswith({recv: str, prefix: str}) -> bool:
+  return {s: recv, prefix: prefix} strHasPrefix
 
 # `s.startswith(("a", "b"))`: any of them
-fn str_startswith_Any({self: str, prefixes: Seq[str]}) -> bool:
+fn str_startswith_Any({recv: str, prefixes: Seq[str]}) -> bool:
   for p in prefixes:
-    if {s: self, prefix: p} strHasPrefix:
+    if {s: recv, prefix: p} strHasPrefix:
       return true
   return false
 
-fn str_endswith({self: str, suffix: str}) -> bool:
-  return {s: self, suffix: suffix} strHasSuffix
+fn str_endswith({recv: str, suffix: str}) -> bool:
+  return {s: recv, suffix: suffix} strHasSuffix
 
-fn str_endswith_Any({self: str, suffixes: Seq[str]}) -> bool:
+fn str_endswith_Any({recv: str, suffixes: Seq[str]}) -> bool:
   for p in suffixes:
-    if {s: self, suffix: p} strHasSuffix:
+    if {s: recv, suffix: p} strHasSuffix:
       return true
   return false
 
 # `s.split()`: runs of whitespace, none at either end
-fn str_split({self: str}) -> Seq[str]:
-  return {s: self} strFields
+fn str_split({recv: str}) -> Seq[str]:
+  return {s: recv} strFields
 
-fn str_split_Sep({self: str, sep: str}) -> Seq[str] [io]:
+fn str_split_Sep({recv: str, sep: str}) -> Seq[str] [io]:
   if sep == "":
     {text: "ValueError: empty separator"} printError
     {code: 1} exit
-  return {s: self, sep: sep} strSplitAll
+  return {s: recv, sep: sep} strSplitAll
 
-fn str_replace({self: str, old: str, repl: str}) -> str:
-  return {s: self, find: old, repl: repl} strReplaceAll
+fn str_replace({recv: str, old: str, repl: str}) -> str:
+  return {s: recv, find: old, repl: repl} strReplaceAll
 
-fn str_find({self: str, sub: str}) -> int:
-  return {s: self, sub: sub} strIndex
+fn str_find({recv: str, sub: str}) -> int:
+  return {s: recv, sub: sub} strIndex
 
-fn str_find_From({self: str, sub: str, start: int}) -> int:
-  return {s: self, sub: sub, start: start} strIndexFrom
+fn str_find_From({recv: str, sub: str, start: int}) -> int:
+  return {s: recv, sub: sub, start: start} strIndexFrom
 
-fn str_count({self: str, sub: str}) -> int:
+fn str_count({recv: str, sub: str}) -> int:
   if sub == "":
-    return self.len + 1
+    return recv.len + 1
   var n = 0
-  var at = {s: self, sub: sub} strIndex
+  var at = {s: recv, sub: sub} strIndex
   for at >= 0:
     n = n + 1
-    at = {s: self, sub: sub, start: at + sub.len} strIndexFrom
+    at = {s: recv, sub: sub, start: at + sub.len} strIndexFrom
   return n
 
-fn str_join({self: str, items: Seq[str]}) -> str:
-  return {parts: items, sep: self} joinStr
+fn str_join({recv: str, items: Seq[str]}) -> str:
+  return {parts: items, sep: recv} joinStr
 
 # items whose type the translation could not tell (a stub's result): each as
 # its str. Python itself would raise TypeError for anything but strs.
-fn str_join_Values[T]({self: str, items: Seq[T]}) -> str:
+fn str_join_Values[T]({recv: str, items: Seq[T]}) -> str:
   var parts: Seq[str] = []
   for x in items:
     let part = {value: x} toStr
     parts = parts.push {value: part}
-  return {parts: parts, sep: self} joinStr
+  return {parts: parts, sep: recv} joinStr
 
-fn str_isdigit({self: str}) -> bool:
-  if self.len == 0:
+fn str_isdigit({recv: str}) -> bool:
+  if recv.len == 0:
     return false
-  for i in 0 .. (self.len - 1):
-    let b = {t: self, index: i} byteAt
+  for i in 0 .. (recv.len - 1):
+    let b = {t: recv, index: i} byteAt
     if b < 48 or b > 57:
       return false
   return true
 
-fn str_isalpha({self: str}) -> bool:
-  if self.len == 0:
+fn str_isalpha({recv: str}) -> bool:
+  if recv.len == 0:
     return false
-  for i in 0 .. (self.len - 1):
-    let b = {t: self, index: i} byteAt
+  for i in 0 .. (recv.len - 1):
+    let b = {t: recv, index: i} byteAt
     if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)):
       return false
   return true
 
 # --- list -----------------------------------------------------------------------
 
-fn list_index[T]({self: Seq[T], value: T}) -> int [io]:
-  let i = {items: self, value: value} seqIndexOf
+fn list_index[T]({recv: Seq[T], value: T}) -> int [io]:
+  let i = {items: recv, value: value} seqIndexOf
   if i < 0:
     let v = {value: value} toStr
     {text: "ValueError: " + v + " is not in list"} printError
     {code: 1} exit
   return i
 
-fn list_count[T]({self: Seq[T], value: T}) -> int:
+fn list_count[T]({recv: Seq[T], value: T}) -> int:
   var n = 0
-  for x in self:
+  for x in recv:
     if x == value:
       n = n + 1
   return n
 
-fn list_copy[T]({self: Seq[T]}) -> Seq[T]:
-  return self
+fn list_copy[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
 
 # --- dict -----------------------------------------------------------------------
 
-fn dict_keys[K, V]({self: Map[K, V]}) -> Seq[K]:
-  return self.keys
+fn dict_keys[K, V]({recv: Map[K, V]}) -> Seq[K]:
+  return recv.keys
 
-fn dict_values[K, V]({self: Map[K, V]}) -> Seq[V]:
-  return self.values
+fn dict_values[K, V]({recv: Map[K, V]}) -> Seq[V]:
+  return recv.values
 
-fn dict_get[K, V]({self: Map[K, V], key: K}) -> V?:
-  let i = {m: self, key: key} mapIndex
+fn dict_get[K, V]({recv: Map[K, V], key: K}) -> V?:
+  let i = {m: recv, key: key} mapIndex
   if i < 0:
     return none
-  return self.values[i]
+  return recv.values[i]
 
-fn dict_get_Or[K, V]({self: Map[K, V], key: K, fallback: V}) -> V:
-  return {m: self, key: key, zero: fallback} mapGet
+fn dict_get_Or[K, V]({recv: Map[K, V], key: K, fallback: V}) -> V:
+  return {m: recv, key: key, zero: fallback} mapGet
 
-fn dict_copy[K, V]({self: Map[K, V]}) -> Map[K, V]:
-  return self
+fn dict_copy[K, V]({recv: Map[K, V]}) -> Map[K, V]:
+  return recv
 
 # `dict.fromkeys(keys, value)`: each key once, in first-seen order
 fn dict_fromkeys[K, V]({keys: Seq[K], value: V}) -> Map[K, V]:

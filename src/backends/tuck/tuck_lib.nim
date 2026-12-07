@@ -29,7 +29,9 @@ type
     head*: string              ## the signature line
     order*: int                ## its place among all compat declarations
     tags*: seq[string]         ## `#: set` on the line above: what the result
-                               ## is beyond its Tuck type (`set`: each value once)
+                               ## is beyond its Tuck type: `set` (each value
+                               ## once), `sortedset`, `char` (a str that is a
+                               ## source char), `chars` (a list of them)
 
 const
   CompatDir = currentSourcePath().parentDir / ".." / ".." / ".." / "compat_libs" / "tuck"

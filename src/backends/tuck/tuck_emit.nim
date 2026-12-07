@@ -464,8 +464,10 @@ proc coerce(e: Emitter, x: Ex, target: TType): Ex =
 # A call into the source language's library is a call into its compat module
 # (compat_libs/tuck/<lang>compat.tuck), found there by name:
 #
-#   a method `recv.m(args)`          `<Kind>_m`, the receiver first (`self`);
-#                                    Kind is the receiver's type as the source
+#   a method `x.m(args)`             `<Kind>_m`, the receiver first, as `recv`
+#                                    (a payload's `self` is the enclosing
+#                                    method's own in Tuck); Kind is the
+#                                    receiver's type as the source
 #                                    language spells it (`str`, `list`, `dict`
 #                                    in Python; `String`, `List`, `Map` in
 #                                    Kotlin)
@@ -697,6 +699,8 @@ proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex]): Option[Ex] =
       if ret.kind == tkSeq:
         for t in ["set", "sortedset"]:
           if t in f.tags: ret.name = t
+        if "chars" in f.tags: ret.elem = tChar
+      if ret.kind == tkStr and "char" in f.tags: ret = tChar
       return some(ex("{" & parts.join(", ") & "} " & name, ret, fCall))
   none(Ex)
 
@@ -1294,6 +1298,20 @@ proc fieldValues(e: Emitter, ti: TypeInfo): seq[string] =
       v = ex(nm, fl.typ)
     result.add fl.name & ": " & v.code
   e.scopes.setLen e.scopes.len - 1
+
+proc initCallsMethods(ti: TypeInfo): bool =
+  ## Whether a field initializer of `ti` calls one of its own methods
+  ## (Kotlin's `private val salt = whatSalt(s)`): there is no object to call
+  ## it on until every field has a value.
+  var found = false
+  for fl in ti.fields:
+    if fl.init.isNil: continue
+    walkAll(fl.init, proc (k: XLangNode) =
+      if k.kind == xnkCallExpr:
+        let c = k.callee
+        if c.kind == xnkIdentifier and ti.findMethods(c.identName).len > 0: found = true
+        elif c.kind == xnkMemberAccessExpr and c.memberExpr.kind == xnkThisExpr: found = true)
+  found
 
 proc construct(e: Emitter, ti: TypeInfo, args: seq[XLangNode], expected: TType): Ex =
   if ti.kind != tyObject:
@@ -3394,6 +3412,9 @@ proc ctorName(callee: XLangNode): string =
   if result.len == 0: result = baseNameOf(callee)
 
 proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
+  # what a pending fn standing in for this call returns: nothing for a
+  # statement, a value (typed from use, else guessed) for anything else
+  let stubRet = if expected.isNil and not isStmt: tUnknown else: expected
   let callee = n.callee
   let args = n.args
   if e.m.sourceLang == "java" and args.len == 0 and callee.kind == xnkMemberAccessExpr and
@@ -3458,7 +3479,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
           return ex("{parts: " & e.asPayload(x).code & ", sep: \"\"} joinStr", tStr, fCall)
         if built.kind != tkStr and x.typ.kind == built.kind: return x
         if x.typ.kind != tkInt: return e.stubCall("new" & typeName(ctorName(callee)),
-                                                  none(Ex), args, expected,
+                                                  none(Ex), args, stubRet,
                                                   "new " & ctorName(callee))
         discard x   # a capacity: Tuck sizes its lists itself
       elif args.len == 3 and built.kind == tkStr:
@@ -3472,13 +3493,13 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
           e.useImport "str"
           return ex("{parts: " & e.asPayload(part).code & ", sep: \"\"} joinStr", tStr, fCall)
         return e.stubCall("new" & typeName(ctorName(callee)), none(Ex), args,
-                          expected, "new " & ctorName(callee))
+                          stubRet, "new " & ctorName(callee))
       elif args.len > 1:
         return e.stubCall("new" & typeName(ctorName(callee)), none(Ex), args,
-                          expected, "new " & ctorName(callee))
+                          stubRet, "new " & ctorName(callee))
       return e.defaultValue(built)
     return e.stubCall("new" & typeName(ctorName(callee)), none(Ex), args,
-                      expected, "new " & ctorName(callee))
+                      stubRet, "new " & ctorName(callee))
   if e.m.sourceLang == "go" and callee.kind == xnkArrayType and args.len == 1:
     let t = e.m.mapType(callee)
     let x = e.expr(args[0].argOf, t)
@@ -3496,7 +3517,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if e.m.sourceLang == "rust" and name.endsWith("!"):
       let r = e.rsMacro(name, args, expected)
       if r.isSome: return r.get
-      return e.stubCall(name[0 .. ^2] & "Macro", none(Ex), args, expected, name & "(...)")
+      return e.stubCall(name[0 .. ^2] & "Macro", none(Ex), args, stubRet, name & "(...)")
     let cl = e.closureCall(name, args)
     if cl.isSome: return cl.get
     let local = e.lookup(name)
@@ -3534,7 +3555,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       let b = e.builtinCall(name, args, expected, isStmt)
       if b.isSome: return b.get
       e.rewind saved
-    return e.stubCall(name, none(Ex), args, expected, name & "(...)")
+    return e.stubCall(name, none(Ex), args, stubRet, name & "(...)")
   of xnkMemberAccessExpr:
     let base = callee.memberExpr
     let name = callee.memberName
@@ -3564,7 +3585,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       if e.lookup(dn.split('.')[0]).isNone and not (e.inMember and
          e.cls.findField(dn.split('.')[0]) >= 0) and dn notin ["this", "self"]:
         return e.stubCall(valueName(dn.replace(".", "_")) & typeName(name), none(Ex),
-                          args, expected, dn & "." & name & "(...)")
+                          args, stubRet, dn & "." & name & "(...)")
     if e.m.sourceLang == "rust":
       let saved = e.mark
       let r = e.rsMethod(base, name, args, expected, isStmt)
@@ -3609,9 +3630,9 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if s.isSome: return s.get
     let q = e.seqMethod(base, recv, name, args)
     if q.isSome: return q.get
-    return e.stubCall(name, some(recv), args, expected, "." & name & "(...)")
+    return e.stubCall(name, some(recv), args, stubRet, "." & name & "(...)")
   else:
-    return e.stubCall("call", none(Ex), args, expected, $callee.kind & " call")
+    return e.stubCall("call", none(Ex), args, stubRet, $callee.kind & " call")
 
 # =============================================================================
 # Expressions
@@ -4702,11 +4723,12 @@ proc assign(e: Emitter, lhs, rhs: XLangNode) =
   let target = e.assignTarget(lhs)
   var v = e.coerce(e.expr(rhs, target.typ), target.typ)
   if v.form == fEmptyList: v.form = fAtom
-  if lhs.kind == xnkIndexExpr and v.typ.kind == tkStr and v.form == fChain and
-     v.code.endsWith("]"):
-    # `xs[i] = ys[j]`: Tuck's Nim backend stores the element of `ys` without a
-    # copy, so it dangles once `ys` is dropped (a Tuck compiler bug). A
-    # concatenation is a fresh string.
+  if lhs.kind == xnkIndexExpr and v.typ.kind == tkStr and v.form in {fAtom, fChain} and
+     not v.code.startsWith("\""):
+    # `xs[i] = ys[j]`, `xs[i] = t`: Tuck's Nim backend stores a str it reads
+    # from elsewhere (an element of `ys`, a local) without a copy, so it is
+    # dropped twice: once with its owner, once with `xs` (a Tuck compiler
+    # bug). A concatenation is a fresh string.
     v = ex(v.code & " + \"\"", tStr, fBin, 1)
   e.flush()
   e.line target.code & " = " & v.code
@@ -6376,9 +6398,24 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
       e.scopes[0][p.src] = Local(name: copy, typ: p.typ)
   if f.kind == fkCtor:
     let ti = f.owner
-    let parts = e.fieldValues(ti)
-    e.flush()
-    e.line "var self = {" & parts.join(", ") & "} " & ti.name
+    if ti.initCallsMethods:
+      # the object first, every field its zero value, then each initializer
+      # in order, as the JVM runs them: one that calls a method has `self`,
+      # and a field it reads that is not yet set reads as zero
+      var parts: seq[string]
+      for fl in ti.fields:
+        parts.add fl.name & ": " & e.asPayload(e.defaultValue(fl.typ)).code
+      e.flush()
+      e.line "var self = {" & parts.join(", ") & "} " & ti.name
+      for fl in ti.fields:
+        if fl.init.isNil: continue
+        let v = e.coerce(e.expr(fl.init, fl.typ), fl.typ)
+        e.flush()
+        e.line "self." & fl.name & " = " & v.code
+    else:
+      let parts = e.fieldValues(ti)
+      e.flush()
+      e.line "var self = {" & parts.join(", ") & "} " & ti.name
     for init in f.initializers:
       if init.kind in {xnkBaseCall, xnkThisCall}:
         e.note "constructor chaining (`base(...)`/`this(...)`) not translated"

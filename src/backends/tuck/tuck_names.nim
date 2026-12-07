@@ -27,7 +27,10 @@ const TuckKeywords* = [
   "no_alloc", "irq_safe", "error", "stack", "no_recursion", "recursion",
   "align", "priority", "urgent", "pure",
   # names the compiler gives a meaning of its own
-  "self", "err", "satisfies", "tuckTag"]
+  "self", "err", "satisfies", "tuckTag",
+  # `input` is the whole payload of the fn it is in (typecheck bindInput): a
+  # parameter of that name is accepted, and never reachable
+  "input"]
 
 const TuckHostKeywords* = [
   "__gshared", "__parameters", "__traits", "__vector", "abstract",

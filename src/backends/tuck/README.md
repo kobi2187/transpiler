@@ -35,12 +35,53 @@ parse.
 | `src/transforms/passes/to_tuck/` | Lowerings whose shared versions assume Nim: C-style `for`, do-while, `External_Interface`, `External_Property`. |
 | `tuck_names.nim` | Tuck's reserved words (its own, its attributes, and its three host languages'), the std fn names that share the call namespace, and the name shaping (`MAX_SIZE` → `maxSize`, `type` → `xType`). |
 | `tuck_model.nim` | One pass over the lowered tree: every type, member, fn and const, with Tuck types and Tuck names. It flattens inheritance, resolves which interfaces each class really satisfies, and reserves every name, so the emitter never invents one that collides. |
-| `tuck_lib.nim` | Helpers written in Tuck for what a source's standard library has and Tuck's std does not (`strings.Index`, `strconv.Atoi`, slicing, UTF-8 runes...). A file gets only those it calls, so it builds with nothing but Tuck's std. |
+| `tuck_lib.nim` | The compat modules (below), compiled in: each fn's signature read for what a call needs, and the modules a translation imports written beside it. |
 | `tuck_emit.nim` | Statements and expressions, each expression carried as an `Ex` (code, type, syntactic form), so that the place it lands in can hoist or parenthesise it. |
 | `tuck_backend.nim` | `generateTuck` and the output path. |
 
 The Nim-only steps of the Nim pipeline (enum normalisation, sanitisation,
 generic fix-up, primitive mapping) do not run.
+
+### The source language's library: compat modules
+
+As the Nim backend imports `gocompat` and `csharp_compat`, a translated Tuck
+file imports Tuck modules that mimic its source language's library. They are
+`compat_libs/tuck/*.tuck`, real Tuck, each checked on its own (`tuck ch`):
+
+| Module | Holds |
+|---|---|
+| `xlcore` | what every source language needs and Tuck's std does not have: byte and rune text, Go-style string functions (`strIndex`, `strSplitAll`, ...), the `Map` type, sequence helpers, wrapping integers, float layout |
+| `pycompat` | Python's builtins (`builtins_sorted`, `builtins_int_Str`, ...) and str/list/dict methods (`str_startswith`, `dict_get_Or`, ...) |
+| `ktcompat` | Kotlin's stdlib: collection conversions and set operations, `joinToString`, `first`/`last`, number and Char conversions, `String.toInt` |
+| `javacompat`, `gocompat`, `cscompat`, `rscompat` | the helpers those languages' mappings call (float and collection text, `String.split`, ...); their method and function mappings are still in the emitter, to be moved here as Python's and Kotlin's were |
+
+The emitter finds a library call in the language's module by name, so what a
+module declares is what is covered:
+
+| Source | Compat fn |
+|---|---|
+| `x.m(args)` | `<Kind>_m({recv: x, ...})`, Kind the receiver's type as the source spells it (`str`, `list`, `dict` in Python; `String`/`CharSequence`, `Char`, `List`/`Iterable`, `Map`, `Int`, `Double` in Kotlin) |
+| `Owner.f(args)` | `<Owner>_f` (`dict.fromkeys` → `dict_fromkeys`) |
+| `f(args)` | `builtins_f` (Python), `kotlin_f` (Kotlin) |
+
+Tuck has no overloading: a name's variants are `<name>_<Tag>`, and the first
+in the module whose parameter types take the arguments' types is called
+(`builtins_max_Ints({xs: Seq[int]})` before `builtins_max_Floats`). A str goes
+where a Python fn takes a list as its characters, a dict as its keys; a
+tuple literal goes as a list. A `#:` line above a fn says what its result is
+beyond its Tuck type: `set`, `sortedset`, `char`, `chars`. A fn that raises
+in the source ends the program as an uncaught exception does: the message on
+stderr, exit 1.
+
+What stays in the emitter is what a library fn cannot do in Tuck:
+comprehensions, Kotlin's lambda operations (`map`, `filter`, `any`...; Tuck
+has no closures), a value `if`/`when`, truthiness, varargs, and a method
+that changes its receiver (an iterator's `next`).
+
+The transpiler writes the modules a file imports beside it (`--stdout`
+leaves that to the caller; `tests/tuck/run.sh` copies them). Two names Nim
+would read as one (it ignores case past the first letter, and underscores)
+fail the transpiler's build: Tuck keeps names as written.
 
 ### Passes
 

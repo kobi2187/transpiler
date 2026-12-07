@@ -166,18 +166,12 @@ class KotlinToXLangParser {
                 }
             }
 
-            // Imports
-            val imports = ktFile.importDirectives
-            if (imports.isNotEmpty()) {
-                putJsonArray("imports") {
-                    imports.forEach { imp ->
-                        add(convertImport(imp))
-                    }
-                }
-            }
-
-            // Top-level declarations
+            // Top-level declarations, the imports first (XLang has no
+            // separate import list)
             putJsonArray("moduleDecls") {
+                ktFile.importDirectives.forEach { imp ->
+                    add(convertImport(imp))
+                }
                 ktFile.declarations.forEach { decl ->
                     add(convertDeclaration(decl))
                 }
@@ -318,14 +312,9 @@ class KotlinToXLangParser {
 
             // Modifiers
 
-            // Kotlin-specific class modifiers
-            if (cls.isData()) put("isData", true)
-            if (cls.isSealed()) put("isSealed", true)
-            if (cls.isInner()) put("isInner", true)
-            if (cls.isValue()) put("isValue", true)
-            if (cls.hasModifier(KtTokens.INLINE_KEYWORD)) put("isInline", true)
-            if (cls.hasModifier(KtTokens.ABSTRACT_KEYWORD)) put("isAbstract", true)
-            if (cls.hasModifier(KtTokens.OPEN_KEYWORD)) put("isOpen", true)
+            // Kotlin-specific class modifiers: XLang spells abstract; `data`,
+            // `sealed`, `inner`, `value`, `inline` and `open` have no field
+            if (cls.hasModifier(KtTokens.ABSTRACT_KEYWORD)) put("typeIsAbstract", true)
         }
     }
 
@@ -566,13 +555,10 @@ class KotlinToXLangParser {
                 }
             }
 
-            // Kotlin-specific
+            // Kotlin-specific. `inline`, `infix`, `operator`, `tailrec` and
+            // `external` change how a call is written or compiled, not what
+            // it means; XLang has no field for them
             if (func.hasModifier(KtTokens.SUSPEND_KEYWORD)) put("isAsync", true)
-            if (func.hasModifier(KtTokens.INLINE_KEYWORD)) put("isInline", true)
-            if (func.hasModifier(KtTokens.INFIX_KEYWORD)) put("isInfix", true)
-            if (func.hasModifier(KtTokens.OPERATOR_KEYWORD)) put("isOperator", true)
-            if (func.hasModifier(KtTokens.TAILREC_KEYWORD)) put("isTailrec", true)
-            if (func.hasModifier(KtTokens.EXTERNAL_KEYWORD)) put("isExternal", true)
         }
     }
 
@@ -1630,12 +1616,6 @@ class KotlinToXLangParser {
                 }
             }
 
-            // If no explicit parameters, Kotlin provides implicit 'it'
-            if (expr.valueParameters.isEmpty() && expr.functionLiteral.valueParameterList == null) {
-                // Implicit 'it' parameter - we'll note this
-                put("hasImplicitIt", true)
-            }
-
             put("lambdaBody", convertBlockExpression(expr.bodyExpression))
         }
     }
@@ -2047,10 +2027,6 @@ class KotlinToXLangParser {
                         put("isMutable", param.isMutable)
                     }
                 }
-            }
-
-            if (param.isVarArg) {
-                put("isVariadic", true)
             }
 
             // Annotations

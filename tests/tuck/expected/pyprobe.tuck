@@ -67,10 +67,10 @@ fn indexOf({words: Seq[str]}) -> Map[str, int]:
 fn describe({s: str}) -> str:
   if not (s != ""):
     return "empty"
-  let tmp = {self: s} str_lower
-  if {self: tmp, prefixes: ["a", "e", "i", "o", "u"]} str_startswith_Any:
-    return "vowel:" + {self: s} str_upper
-  return {self: s, old: "o", repl: "0"} str_replace + {s: "!", count: 2} strRepeat
+  let tmp = {recv: s} str_lower
+  if {recv: tmp, prefixes: ["a", "e", "i", "o", "u"]} str_startswith_Any:
+    return "vowel:" + {recv: s} str_upper
+  return {recv: s, old: "o", repl: "0"} str_replace + {s: "!", count: 2} strRepeat
 
 fn main() [io]:
   let tmp = {n: 255, base: 16} digits
@@ -87,7 +87,7 @@ fn main() [io]:
   let tmp5 = {s: "mississippi"} strChars
   let tmp6 = {items: tmp5} seqUnique
   let letters = {xs: tmp6} builtins_sorted
-  {text: {self: "", items: letters} str_join + " " + letters.len.toStr} printLine
+  {text: {recv: "", items: letters} str_join + " " + letters.len.toStr} printLine
   let tmp7 = {xs: [3, 9, 2]} builtins_max_Ints
   let tmp8 = {xs: [3, 9, 2]} builtins_min_Ints
   {text: tmp7.toStr + " " + tmp8.toStr} printLine
@@ -98,17 +98,17 @@ fn main() [io]:
   let total = {xs: items} builtins_sum_Ints
   {text: total.toStr} printLine
   var c = {name: "words"} newCounter
-  for w in {self: "the cat and the hat and the bat", sep: " "} str_split_Sep:
+  for w in {recv: "the cat and the hat and the bat", sep: " "} str_split_Sep:
     c.add {word: w}
   let tmp10 = {m: c.counts, key: "the", zero: 0} mapGet
-  let tmp11 = {self: c.counts, key: "dog", fallback: -1} dict_get_Or
+  let tmp11 = {recv: c.counts, key: "dog", fallback: -1} dict_get_Or
   {text: c.name + " " + c.top + " " + tmp10.toStr + " " + tmp11.toStr} printLine
   for i, ch in {s: "abc"} strChars:
     {text: i.toStr + " " + ch} printLine
   var items2: Seq[str] = []
   for d in {n: 1234, base: 10} digits:
     items2 = items2.push {value: d.toStr}
-  let tmp12 = {self: "-", items: items2} str_join
+  let tmp12 = {recv: "-", items: items2} str_join
   {text: tmp12} printLine
   let tmp13 = {s: "42"} builtins_int_Str + 1
   {text: tmp13.toStr + " " + {s: "ab", count: 3} strRepeat + " " + {s: "racecar"} strReverse} printLine
