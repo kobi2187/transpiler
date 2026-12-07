@@ -146,3 +146,37 @@ fn bits_RotateLeft({x: int, k: int}) -> int:
 fn bits_RotateLeft64({x: int, k: int}) -> int:
   let r = {a: x ~u64, by: k} rotateLeft
   return r ~int
+
+
+# --- strings.Builder: a str its calls change ----------------------------------
+
+#: mutates
+fn Builder_WriteString({recv: str, s: str}) -> str:
+  return recv + s
+
+#: mutates
+fn Builder_WriteByte({recv: str, c: int}) -> str:
+  return recv + ({codes: [c]} strFromBytes)
+
+#: mutates
+fn Builder_WriteRune({recv: str, r: int}) -> str:
+  return recv + ({code: r} strFromRune)
+
+#: mutates
+fn Builder_Reset({recv: str}) -> str:
+  return ""
+
+
+# --- sort: the slice it is given, sorted in place -----------------------------
+
+#: mutates
+fn sort_Strings({x: Seq[str]}) -> Seq[str]:
+  return {items: x} seqSorted
+
+#: mutates
+fn sort_Ints({x: Seq[int]}) -> Seq[int]:
+  return {items: x} seqSorted
+
+#: mutates
+fn sort_Float64s({x: Seq[f64]}) -> Seq[f64]:
+  return {items: x} seqSorted

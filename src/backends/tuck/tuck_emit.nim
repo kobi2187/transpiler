@@ -88,6 +88,8 @@ type
     mutated: HashSet[string]
     mutators: HashSet[string]
     chainers: HashSet[string]   ## of them, those whose value is the receiver
+    argMutators: HashSet[string]   ## compat fns that change their first argument
+                                   ## (`php_sort`, `sort_Ints`)
     loopDepth: int
     sigRefs: Table[string, seq[FnInfo]]   ## fnsig → fns taken as its values
     lifted: seq[FnInfo]                   ## lambdas lifted to fns, to emit
@@ -499,6 +501,7 @@ proc compatModulesOf(lang: string): seq[string] =
   of "go": @["gocompat"]
   of "csharp": @["cscompat"]
   of "rust": @["rscompat"]
+  of "php": @["phpcompat"]
   else: @[]
 
 proc kindNames(lang: string, t: TType): seq[string] =
@@ -523,6 +526,9 @@ proc kindNames(lang: string, t: TType): seq[string] =
     of tkFloat: @["double"]
     of tkBool: @["bool"]
     else: @[]
+  of "go":
+    # a string has no methods: a str receiver is a strings.Builder
+    if t.kind == tkStr and t.name != "error": @["Builder"] else: @[]
   of "rust":
     case t.kind
     of tkStr: (if t.name == "char": @["char", "str"] else: @["String", "str"])
@@ -572,6 +578,7 @@ proc freeHome(lang: string): string =
   case lang
   of "python": "builtins"
   of "kotlin": "kotlin"
+  of "php": "php"
   else: ""
 
 proc libType(s0: string): TType =
@@ -666,6 +673,12 @@ proc iterates(e: Emitter, a, p: TType): TType =
     if a.kind == tkStr and e.m.sourceLang == "python": return seqOf(tStr)
     if a.kind == tkMap: return seqOf(a.key)
   a
+
+proc variantBase(name: string): string =
+  ## `php_max_Ints` → `php_max`: a variant's name without its `_Tag`.
+  for j in 0 ..< name.len - 1:
+    if name[j] == '_' and name[j + 1] in {'A'..'Z'} and j > 0: return name[0 ..< j]
+  name
 
 proc isVariantOf(name, base: string): bool =
   ## `name` is `base` or one of its variants, `base_Tag`.
@@ -996,6 +1009,9 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
     of "PHP_INT_SIZE": return ex("8", tInt)
     of "PHP_INT_MAX": return ex("9223372036854775807", tInt)
     of "PHP_INT_MIN": return ex("(-9223372036854775807 - 1)", tInt, fBin, 1)
+    of "STR_PAD_LEFT": return ex("0", tInt)   # php_str_pad_Type's pad_type
+    of "STR_PAD_RIGHT": return ex("1", tInt)
+    of "STR_PAD_BOTH": return ex("2", tInt)
     of "PHP_EOL": return ex("\"\\n\"", tStr)
     of "TRUE": return ex("true", tBool)
     of "FALSE": return ex("false", tBool)
@@ -1245,6 +1261,11 @@ proc toStr(e: Emitter, x: Ex): Ex =
   if e.m.sourceLang == "python" and x.typ.isKnown:
     # `print` writes `str(x)`: pycompat's `builtins_str`, where it has one
     let c = e.compatCall(@["builtins_str"], @[x])
+    if c.isSome: return c.get
+  if e.m.sourceLang == "php" and x.typ.kind in {tkBool, tkOpt}:
+    # `echo`'s text of a bool or an absent result: phpcompat's `php_strval`
+    # (`false` is "", an absent `strpos` result too)
+    let c = e.compatCall(@["php_strval"], @[x])
     if c.isSome: return c.get
   if e.m.sourceLang == "csharp":
     # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
@@ -1628,7 +1649,7 @@ proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType
     # PHP's `echo` and `print` write their text as it is, newline included
     return some(e.printCall(if e.m.sourceLang == "php" and name in ["echo", "print"]: "print"
                             else: "printLine", args))
-  of "count":
+  of "count", "strlen":
     if e.m.sourceLang == "php" and args.len == 1:
       return e.builtinCall("len", args, expected, isStmt)
   of KtListBuilders:
@@ -1662,24 +1683,11 @@ proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType
                  else: "2"
       return some(e.libCall("intRadix", @[e.expr(args[0].argOf, tInt), ex(base, tInt),
                                          ex("false", tBool)], tStr))
-  of "in_array":
-    if e.m.sourceLang == "php" and args.len >= 2:
-      let xs = e.expr(args[1].argOf)
-      if xs.typ.kind == tkSeq:
-        let v = e.coerce(e.expr(args[0].argOf, xs.typ.elem), xs.typ.elem)
-        return some(e.libCall("seqContains", @[xs, v], tBool))
-  of "extension_loaded":
-    if e.m.sourceLang == "php" and args.len == 1:
-      e.note "`extension_loaded` is false: no PHP extension is available in Tuck"
-      return some(ex("false", tBool))
-  of "intdiv":
-    if e.m.sourceLang == "php" and args.len == 2:
-      let a = e.asOperand(e.coerce(e.expr(args[0].argOf, tInt), tInt), 2, false)
-      let b = e.asOperand(e.coerce(e.expr(args[1].argOf, tInt), tInt), 2, true)
-      return some(ex(a.code & " /i " & b.code, tInt, fBin, 2))
   of "len":
     if args.len == 1:
-      let x = e.expr(args[0].argOf)
+      var x = e.expr(args[0].argOf)
+      # `"hello".len` reads std seq's `len`: a literal is bound first
+      if x.typ.kind == tkStr and x.code.startsWith("\""): x = e.hoist(x)
       if x.typ.kind == tkMap:
         e.useImport "seq"
         return some(ex(e.asReceiver(x).code & ".keys.len", tInt, fChain))
@@ -2168,14 +2176,6 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
   of "sort":
     if name in ["Slice", "SliceStable"] and args.len == 2 and e.goSortSlice(args):
       return some(ex("", tVoid))
-    if name in ["Strings", "Ints", "Float64s"] and args.len == 1:
-      # sorts in place: the slice is assigned its sorted copy
-      let xs = e.assignTarget(args[0].argOf)
-      if xs.typ.kind == tkSeq:
-        let c = e.libCall("seqSorted", @[xs], xs.typ)
-        e.flush()
-        e.line xs.code & " = " & c.code
-        return some(ex("", tVoid))
   else: discard
   none(Ex)
 
@@ -2269,27 +2269,6 @@ proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
       return some(e.libCall("seqFilled", @[zero, e.expr(n, tInt)], t))
   else: discard
   none(Ex)
-
-proc goBuilderCall(e: Emitter, base: XLangNode, recv: Ex, name: string,
-                   args: seq[XLangNode]): Option[Ex] =
-  ## A `strings.Builder` is its text: `sb.WriteString(x)` is `sb = sb + x`.
-  ## The assignment is written here; the call's own value is unused.
-  if recv.typ.kind != tkStr: return none(Ex)
-  var piece: XLangNode
-  case name
-  of "WriteString":
-    if args.len == 1: piece = args[0].argOf
-  of "WriteByte", "WriteRune":
-    if args.len == 1:
-      piece = XLangNode(kind: xnkCallExpr, callee: ident("string"), args: @[args[0].argOf])
-  of "Reset":
-    e.assign(base, XLangNode(kind: xnkStringLit, literalValue: ""))
-    return some(ex("", tVoid))
-  else: discard
-  if piece.isNil: return none(Ex)
-  e.assign(base, XLangNode(kind: xnkBinaryExpr, binaryOp: opAdd, binaryLeft: base,
-                           binaryRight: piece))
-  some(ex("", tVoid))
 
 # --- C# -----------------------------------------------------------------------
 # C#'s base library is cscompat.tuck: string, StringBuilder (a str, its text
@@ -2981,7 +2960,7 @@ proc rsQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   none(Ex)
 
 proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
-                   expected: TType): Option[Ex] =
+                   expected: TType, isStmt = false): Option[Ex] =
   ## `Console.WriteLine`, `fmt.Println`, `System.out.println`, `Math.Sqrt`,
   ## `console.log`: library calls reached through a class or package name.
   var home = owner.split('.')[^1]
@@ -2998,7 +2977,8 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   if e.hasCompat(@[home & "_" & name], args.len):
     # `Owner.f(...)` is `Owner_f` in the language's compat module
     let saved = e.mark
-    let c = e.compatCall(@[home & "_" & name], e.compatArgs(args))
+    let c = e.compatCall(@[home & "_" & name], e.compatArgs(args),
+                         (if args.len > 0: args[0].argOf else: nil), isStmt)
     if c.isSome: return c
     e.rewind saved
   if e.m.sourceLang == "go":
@@ -3171,7 +3151,8 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       let saved = e.mark
       let home = freeHome(e.m.sourceLang)
       if home.len > 0 and e.hasCompat(@[home & "_" & name], args.len):
-        let c = e.compatCall(@[home & "_" & name], e.compatArgs(args))
+        let c = e.compatCall(@[home & "_" & name], e.compatArgs(args),
+                             (if args.len > 0: args[0].argOf else: nil), isStmt)
         if c.isSome: return c.get
         e.rewind saved
       if e.m.sourceLang == "python":
@@ -3205,7 +3186,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if dn.len > 0 and (dn.find('.') >= 0 or e.lookup(dn).isNone) and ti.isNil and
        not e.namesValue(base):
       let saved = e.mark
-      let q = e.qualifiedCall(dn, name, args, expected)
+      let q = e.qualifiedCall(dn, name, args, expected, isStmt)
       if q.isSome: return q.get
       e.rewind saved
       if e.lookup(dn.split('.')[0]).isNone and not (e.inMember and
@@ -3244,10 +3225,10 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       let c = e.compatCall(bases, @[recv] & e.compatArgs(args, want), base, isStmt)
       if c.isSome: return c.get
       e.rewind saved
-    if e.m.sourceLang == "go":
-      if name == "Error" and args.len == 0 and recv.typ.kind == tkStr: return recv
-      let b = e.goBuilderCall(base, recv, name, args)
-      if b.isSome: return b.get
+    if e.m.sourceLang == "go" and recv.typ.kind == tkStr and args.len == 0:
+      # an error's text, a strings.Builder's text and length: the str itself
+      if name in ["Error", "String"]: return recv
+      if name == "Len": return ex(e.asReceiver(recv).code & ".len", tInt, fChain)
     if e.m.sourceLang in JvmLangs:
       let j = e.jvMethod(base, recv, name, args, isStmt)
       if j.isSome: return j.get
@@ -3450,6 +3431,19 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
     return e.nullCoalesce(n.binaryLeft, n.binaryRight, expected)
   of opEqual, opNotEqual, opIdentical, opNotIdentical:
     let isEq = op in {opEqual, opIdentical}
+    if e.m.sourceLang == "php" and op in {opIdentical, opNotIdentical}:
+      # `strpos(..) === false`: a result that is false when there is none is
+      # a `T?` (phpcompat), and `=== false` asks whether it is absent
+      let lf = n.binaryLeft.kind == xnkBoolLit and not n.binaryLeft.boolValue
+      let rf = n.binaryRight.kind == xnkBoolLit and not n.binaryRight.boolValue
+      if lf or rf:
+        let saved = e.mark
+        let x = e.expr(if rf: n.binaryLeft else: n.binaryRight)
+        if x.typ.kind == tkOpt:
+          let r = e.asReceiver(x)
+          return (if isEq: ex("not " & r.code & ".ok", tBool, fUnary)
+                  else: ex(r.code & ".ok", tBool, fChain))
+        e.rewind saved
     # comparisons with null: only an optional can be absent
     if n.binaryRight.kind in {xnkNilLit, xnkNoneLit} or n.binaryLeft.kind in {xnkNilLit, xnkNoneLit}:
       let other = if n.binaryRight.kind in {xnkNilLit, xnkNoneLit}: n.binaryLeft else: n.binaryRight
@@ -5882,7 +5876,16 @@ proc callees(e: Emitter, call: XLangNode): seq[FnInfo] =
   else: discard
 
 proc writtenArgs(e: Emitter, call: XLangNode): seq[XLangNode] =
-  ## The arguments of `call` that a callee writes back.
+  ## The arguments of `call` that a callee writes back: a fn of the file's
+  ## own, or a compat fn that changes its first argument (`sort($xs)`).
+  if call.args.len > 0:
+    let c = call.callee
+    var key = ""
+    if c.kind == xnkIdentifier and freeHome(e.m.sourceLang).len > 0:
+      key = freeHome(e.m.sourceLang) & "_" & c.identName
+    elif c.kind == xnkMemberAccessExpr and c.memberExpr.kind == xnkIdentifier:
+      key = c.memberExpr.identName & "_" & c.memberName
+    if key.len > 0 and key in e.argMutators: result.add call.args[0].argOf
   for f in e.callees(call):
     if f.writeBack.len == 0: continue
     let vals = bindArgs(f.params, call.args)
@@ -6137,9 +6140,9 @@ proc newEmitter*(m: Model): Emitter =
   result.mutators = computeMutators(m)
   for n in compatMutators(m.sourceLang): result.mutators.incl n
   for n in compatMutators(m.sourceLang, "chains"): result.chainers.incl n
-  if m.sourceLang == "go":
-    # a strings.Builder is a str the call appends to (goBuilderCall)
-    for n in ["WriteString", "WriteByte", "WriteRune", "Reset"]: result.mutators.incl n
+  for (name, f) in LibEntries:
+    if "mutates" in f.tags and f.module in compatModulesOf(m.sourceLang):
+      result.argMutators.incl name.variantBase
   if m.sourceLang == "rust":
     for n in RsMutators: result.mutators.incl n   # rsMethod
   if m.sourceLang in JvmLangs:

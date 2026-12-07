@@ -54,8 +54,9 @@ file imports Tuck modules that mimic its source language's library. They are
 | `pycompat` | Python's builtins (`builtins_sorted`, `builtins_int_Str`, ...) and str/list/dict methods (`str_startswith`, `dict_get_Or`, ...) |
 | `ktcompat` | Kotlin's stdlib: collection conversions and set operations, `joinToString`, `first`/`last`, number and Char conversions, `String.toInt` |
 | `javacompat` | Java's String, StringBuilder, List/Deque/Stack, Set/SortedSet, Collection and Map methods, and `Math`/`Integer`/`Long`/`Double`/`Character` statics; Kotlin reaches it after its own |
-| `gocompat` | Go's `strings`, `strconv`, `errors` and `math/bits` |
+| `gocompat` | Go's `strings`, `strconv`, `errors`, `math/bits` and `sort`, and `strings.Builder`'s methods |
 | `cscompat` | C#'s string, StringBuilder, List and Dictionary methods, `string.Join`/`IsNullOrEmpty` |
+| `phpcompat` | PHP's string and array functions (`php_explode`, `php_substr_Len`, `php_sort`, ...); a result that is `false` when there is none (`strpos`) is a `T?` |
 | `rscompat` | Rust's str/String, char, Vec/slice, HashSet/BTreeSet, HashMap and integer methods (an `Option` result is a `T?`), and its `{}`/`{:?}` text |
 
 The emitter finds a library call in the language's module by name, so what a
@@ -65,7 +66,7 @@ module declares is what is covered:
 |---|---|
 | `x.m(args)` | `<Kind>_m({recv: x, ...})`, Kind the receiver's type as the source spells it, most specific first (`str`, `list`, `dict` in Python; `String`/`StringBuilder`, `List`/`Collection`, `SortedSet`/`Set`, `Map` in Java; `String`/`str`, `char`, `Vec`/`slice`, `HashMap`, `i64` in Rust; `MutableList`/`List`/`Collection`/`Iterable`, `Char`, `Int` in Kotlin; `string`, `List`, `Dictionary` in C#) |
 | `Owner.f(args)` | `<Owner>_f` (`dict.fromkeys` → `dict_fromkeys`) |
-| `f(args)` | `builtins_f` (Python), `kotlin_f` (Kotlin) |
+| `f(args)` | `builtins_f` (Python), `kotlin_f` (Kotlin), `php_f` (PHP) |
 
 Two modules may declare one name (Python's `str_split`, Rust's): no program
 imports both. What one program can import must not be one name to Nim, which
@@ -83,7 +84,9 @@ type (`set`, `sortedset`, `char`, `chars`) and how it is called:
 
 - `mutates`: the fn returns the receiver's new value, which is assigned back
   to the receiver's place (`xs = {recv: xs, e: v} List_add`), including a
-  receiver read out of a collection (`m.get(k).add(v)` stores into `m`).
+  receiver read out of a collection (`m.get(k).add(v)` stores into `m`). A
+  free or qualified fn changes its first argument this way (PHP's
+  `sort($xs)`, Go's `sort.Ints(xs)`).
 - `chains`: as a value, the call is the receiver (`sb.append(a).append(b)`).
   A `mutates` fn without it matches only as a statement.
 - `note: text`: what a reader of the translation is told where it is used.

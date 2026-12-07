@@ -1,0 +1,331 @@
+# phpcompat.tuck: PHP's standard functions, as far as a translated PHP
+# program needs them.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are PHP's.
+#
+# The transpiler finds a call here by name, as pycompat.tuck's header says:
+# `f(args)` is `php_f` (`str_repeat` is `php_str_repeat`). A name's variants
+# are `<name>_<Tag>`; the first whose parameter types take the arguments is
+# called (`php_max_Ints` for `max($xs)`, `php_max_Two` for `max($a, $b)`).
+# A fn that changes its first argument (`sort($xs)`, which PHP takes by
+# reference) is marked `#: mutates`: it returns the argument's new value,
+# and the call site assigns it back. A result that is `false` when there is
+# none (`strpos`) is a `T?`; `=== false` asks whether it is absent.
+#
+# What PHP throws and a translated program does not catch, ends it here:
+# the message on stderr, exit status 255, as the CLI's.
+
+import console
+import sys
+import seq
+import str
+import xlcore
+
+fn throwPhp({what: str}) [io]:
+  {text: "PHP Fatal error:  Uncaught " + what} printError
+  {code: 255} exit
+
+
+# --- text of a value: what `echo` and `.` make of it --------------------------
+# (an int's is Tuck's own `.toStr`, and `strlen`, `count` are `.len`)
+
+# `true` is "1", `false` is ""
+fn php_strval_Bool({value: bool}) -> str:
+  if value:
+    return "1"
+  return ""
+
+# an absent result (`strpos`'s `false`) is ""
+fn php_strval_Opt[T]({value: T?}) -> str:
+  if value.ok:
+    return {value: value.value} toStr
+  return ""
+
+
+# --- strings -----------------------------------------------------------------
+
+fn php_strtoupper({string: str}) -> str:
+  return {s: string} strToUpper
+
+fn php_strtolower({string: str}) -> str:
+  return {s: string} strToLower
+
+fn php_ucfirst({string: str}) -> str:
+  if string.len == 0:
+    return string
+  let head = {s: string, lo: 0, hi: 1} strSlice
+  let tail = {s: string, lo: 1, hi: string.len} strSlice
+  return ({s: head} strToUpper) + tail
+
+fn php_lcfirst({string: str}) -> str:
+  if string.len == 0:
+    return string
+  let head = {s: string, lo: 0, hi: 1} strSlice
+  let tail = {s: string, lo: 1, hi: string.len} strSlice
+  return ({s: head} strToLower) + tail
+
+fn php_trim({string: str}) -> str:
+  return {s: string} strTrimSpace
+
+fn php_ltrim({string: str}) -> str:
+  var i = 0
+  for i < string.len and ({s: string, index: i} strIsSpace):
+    i += 1
+  return {s: string, lo: i, hi: string.len} strSlice
+
+fn php_rtrim({string: str}) -> str:
+  var n = string.len
+  for n > 0 and ({s: string, index: n - 1} strIsSpace):
+    n -= 1
+  return {s: string, lo: 0, hi: n} strSlice
+
+fn php_str_repeat({string: str, times: int}) -> str:
+  return {s: string, count: times} strRepeat
+
+fn php_str_replace({search: str, replace: str, subject: str}) -> str:
+  return {s: subject, find: search, repl: replace} strReplaceAll
+
+fn php_strrev({string: str}) -> str:
+  return {s: string} strReverse
+
+fn php_str_contains({haystack: str, needle: str}) -> bool:
+  return {s: haystack, sub: needle} strContains
+
+fn php_str_starts_with({haystack: str, needle: str}) -> bool:
+  return {s: haystack, prefix: needle} strHasPrefix
+
+fn php_str_ends_with({haystack: str, needle: str}) -> bool:
+  return {s: haystack, suffix: needle} strHasSuffix
+
+# the first match's byte offset, or `false` (none)
+fn php_strpos({haystack: str, needle: str}) -> int?:
+  let i = {s: haystack, sub: needle} strIndex
+  if i < 0:
+    return none
+  return i
+
+fn php_strrpos({haystack: str, needle: str}) -> int?:
+  let i = {s: haystack, sub: needle} strLastIndex
+  if i < 0:
+    return none
+  return i
+
+# a negative offset counts from the end; so does a negative length
+fn php_substr({string: str, offset: int}) -> str:
+  var lo = offset
+  if lo < 0:
+    lo = string.len + lo
+  if lo < 0:
+    lo = 0
+  if lo > string.len:
+    return ""
+  return {s: string, lo: lo, hi: string.len} strSlice
+
+fn php_substr_Len({string: str, offset: int, length: int}) -> str:
+  let rest = {string: string, offset: offset} php_substr
+  var hi = length
+  if hi < 0:
+    hi = rest.len + hi
+  if hi < 0:
+    return ""
+  if hi > rest.len:
+    hi = rest.len
+  return {s: rest, lo: 0, hi: hi} strSlice
+
+fn php_explode({separator: str, string: str}) -> Seq[str]:
+  return {s: string, sep: separator} strSplitAll
+
+fn php_implode({separator: str, array: Seq[str]}) -> str:
+  return {parts: array, sep: separator} joinStr
+
+fn php_implode_Values[T]({separator: str, array: Seq[T]}) -> str:
+  let parts = {items: array} seqStrs
+  return {parts: parts, sep: separator} joinStr
+
+#: chars
+fn php_str_split({string: str}) -> Seq[str]:
+  return {s: string} strChars
+
+# `STR_PAD_RIGHT` (1, the default), `STR_PAD_LEFT` (0), `STR_PAD_BOTH` (2)
+fn php_str_pad({string: str, length: int, pad_string: str}) -> str:
+  return {string: string, length: length, pad_string: pad_string, pad_type: 1} php_str_pad_Type
+
+fn php_str_pad_Type({string: str, length: int, pad_string: str, pad_type: int}) -> str:
+  let total = length - string.len
+  if total <= 0 or pad_string.len == 0:
+    return string
+  let left = if pad_type == 0: total elif pad_type == 2: total /i 2 else: 0
+  let right = total - left
+  let fill = {s: pad_string, count: (total /i pad_string.len) + 1} strRepeat
+  let l = {s: fill, lo: 0, hi: left} strSlice
+  let r = {s: fill, lo: 0, hi: right} strSlice
+  return l + string + r
+
+fn php_strcmp({string1: str, string2: str}) -> int:
+  if string1 < string2:
+    return -1
+  if string1 > string2:
+    return 1
+  return 0
+
+fn php_ord({character: str}) -> int:
+  if character.len == 0:
+    return 0
+  return ({t: character, index: 0} byteAt) ^int
+
+fn php_chr({codepoint: int}) -> str:
+  let c = ((codepoint % 256) + 256) % 256
+  return {codes: [c]} strFromBytes
+
+# its leading digits' value: `intval("12abc")` is 12, `intval("x")` 0
+fn php_intval_Str({value: str}) -> int:
+  let t = {s: value} strTrimSpace
+  var i = 0
+  var neg = false
+  if i < t.len and (({t: t, index: 0} charAt) == "-" or ({t: t, index: 0} charAt) == "+"):
+    neg = ({t: t, index: 0} charAt) == "-"
+    i = 1
+  var n = 0
+  for i < t.len and ({t: t, index: i} charAt) >= "0" and ({t: t, index: i} charAt) <= "9":
+    n = n * 10 + ((({t: t, index: i} byteAt) ^int) - 48)
+    i += 1
+  if neg:
+    return 0 - n
+  return n
+
+fn php_intval_Float({value: f64}) -> int:
+  return value ~int
+
+fn php_is_numeric({value: str}) -> bool:
+  let t = {s: value} strTrimSpace
+  let f = {t: t} parseFloat
+  return t.len > 0 and f.ok
+
+fn php_intdiv({num1: int, num2: int}) -> int [io]:
+  if num2 == 0:
+    {what: "DivisionByZeroError: Division by zero"} throwPhp
+    return 0
+  return num1 /i num2
+
+#: note: `extension_loaded` is false: no PHP extension is available in Tuck
+fn php_extension_loaded({extension: str}) -> bool:
+  return false
+
+
+# --- arrays (a list is a Seq, a keyed array a Map) ---------------------------
+
+#: mutates
+fn php_sort[T]({array: Seq[T]}) -> Seq[T]:
+  return {items: array} seqSorted
+
+#: mutates
+fn php_rsort[T]({array: Seq[T]}) -> Seq[T]:
+  let up = {items: array} seqSorted
+  return {items: up} seqReversed
+
+#: mutates
+fn php_array_push[T]({array: Seq[T], value: T}) -> Seq[T]:
+  return array.push {value: value}
+
+#: mutates
+fn php_array_unshift[T]({array: Seq[T], value: T}) -> Seq[T]:
+  return {items: array, index: 0, value: value} seqInsert
+
+fn php_array_reverse[T]({array: Seq[T]}) -> Seq[T]:
+  return {items: array} seqReversed
+
+fn php_array_merge[T]({array: Seq[T], arrays: Seq[T]}) -> Seq[T]:
+  return {a: array, b: arrays} seqConcat
+
+fn php_array_slice[T]({array: Seq[T], offset: int}) -> Seq[T]:
+  var lo = offset
+  if lo < 0:
+    lo = array.len + lo
+  if lo < 0:
+    lo = 0
+  if lo > array.len:
+    lo = array.len
+  return {items: array, lo: lo, hi: array.len} seqSlice
+
+fn php_array_slice_Len[T]({array: Seq[T], offset: int, length: int}) -> Seq[T]:
+  let rest = {array: array, offset: offset} php_array_slice
+  var hi = length
+  if hi < 0:
+    hi = rest.len + hi
+  if hi < 0:
+    hi = 0
+  if hi > rest.len:
+    hi = rest.len
+  return {items: rest, lo: 0, hi: hi} seqSlice
+
+fn php_array_unique[T]({array: Seq[T]}) -> Seq[T]:
+  return {items: array} seqUnique
+
+fn php_in_array[T]({needle: T, haystack: Seq[T]}) -> bool:
+  return {items: haystack, value: needle} seqContains
+
+# the first index holding `needle`, or `false` (none)
+fn php_array_search[T]({needle: T, haystack: Seq[T]}) -> int?:
+  let i = {items: haystack, value: needle} seqIndexOf
+  if i < 0:
+    return none
+  return i
+
+fn php_array_sum_Ints({array: Seq[int]}) -> int:
+  return {items: array} seqSumInt
+
+fn php_array_sum_Floats({array: Seq[f64]}) -> f64:
+  return {items: array} seqSumF64
+
+fn php_array_keys[K, V]({array: Map[K, V]}) -> Seq[K]:
+  return array.keys
+
+fn php_array_values[K, V]({array: Map[K, V]}) -> Seq[V]:
+  return array.values
+
+fn php_array_key_exists[K, V]({key: K, array: Map[K, V]}) -> bool:
+  return ({m: array, key: key} mapIndex) >= 0
+
+# `range($a, $b)`: from a to b, both included, either way
+fn php_range({start: int, stop: int}) -> Seq[int]:
+  var out: Seq[int] = []
+  if start <= stop:
+    for i in start .. stop:
+      out = out.push {value: i}
+  else:
+    var i = start
+    for i >= stop:
+      out = out.push {value: i}
+      i -= 1
+  return out
+
+fn php_max_Ints({value: Seq[int]}) -> int [io]:
+  if value.len == 0:
+    {what: "ValueError: max(): Argument #1 ($value) must contain at least one element"} throwPhp
+    return 0
+  var m = value[0]
+  for x in value:
+    if x > m:
+      m = x
+  return m
+
+fn php_max_Two({value: int, values: int}) -> int:
+  if values > value:
+    return values
+  return value
+
+fn php_min_Ints({value: Seq[int]}) -> int [io]:
+  if value.len == 0:
+    {what: "ValueError: min(): Argument #1 ($value) must contain at least one element"} throwPhp
+    return 0
+  var m = value[0]
+  for x in value:
+    if x < m:
+      m = x
+  return m
+
+fn php_min_Two({value: int, values: int}) -> int:
+  if values < value:
+    return values
+  return value

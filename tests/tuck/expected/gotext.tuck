@@ -50,9 +50,9 @@ fn join({xs: Seq[str]}) -> str:
   var sb = ""
   for i, x in xs:
     if i > 0:
-      sb = sb + ", "
-    sb = sb + x
-  sb = sb + {code: 33} strFromRune
+      sb = {recv: sb, s: ", "} Builder_WriteString
+    sb = {recv: sb, s: x} Builder_WriteString
+  sb = {recv: sb, c: 33} Builder_WriteByte
   return sb
 
 fn title({s: str}) -> str:

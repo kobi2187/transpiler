@@ -16,6 +16,7 @@ import sys
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
+import phpcompat
 import xlcore
 
 const optimusDefaultSize = 31
@@ -47,11 +48,15 @@ object Optimus:
     return {a: {a: value, b: self.xXor} xorInt * self.inverse, b: self.max} andInt
 
   fn setMode({self: Optimus, mode: str}) [io]:
-    let tmp = {items: [optimusModeGmp, optimusModeNative], value: mode} seqContains
+    let tmp = {needle: mode, haystack: [optimusModeGmp, optimusModeNative]} php_in_array
     if not tmp:
       {text: "InvalidArgumentException: " + ("Unknown mode: " + mode)} printError
       {code: 1} exit
-    if (mode == optimusModeGmp) and not false:
+    var cond = (mode == optimusModeGmp)
+    if cond:
+      let tmp2 = {extension: "gmp"} php_extension_loaded
+      cond = not tmp2
+    if cond:
       {text: "InvalidArgumentException: " + "The GNU Multiple Precision functions are required for calculations on your system."} printError
       {code: 1} exit
     self.mode = mode

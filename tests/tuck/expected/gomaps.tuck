@@ -21,7 +21,7 @@ fn sortedKeys({m: Map[str, int]}) -> Seq[str]:
   var keys: Seq[str] = []
   for pos, k in m.keys:
     keys = keys.push {value: k}
-  keys = {items: keys} seqSorted
+  keys = {x: keys} sort_Strings
   return keys
 
 fn roman({s: str}) -> int:
@@ -68,7 +68,7 @@ fn main() [io]:
   var ages: Map[str, int] = {keys: [], values: []} Map
   ages = {m: ages, key: "bob", value: 30} mapSet
   var nums = [3, 1, 2]
-  nums = {items: nums} seqSorted
+  nums = {x: nums} sort_Ints
   let tmp5 = {m: ages, key: "bob", zero: 0} mapGet
   {text: tmp5.toStr + " " + {items: nums} fmtSeq} printLine
 
