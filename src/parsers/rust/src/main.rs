@@ -1206,7 +1206,7 @@ fn convert_expr(e: &Expr) -> Value {
                 "isConstructor": true
             })
         }
-        Expr::Try(_) => unknown("? operator"),
+        Expr::Try(t) => json!({"kind": "xnkPropagateExpr", "propagated": convert_expr(&t.expr)}),
         Expr::Tuple(t) => {
             if t.elems.is_empty() {
                 json!({"kind": "xnkEmptyStmt"})

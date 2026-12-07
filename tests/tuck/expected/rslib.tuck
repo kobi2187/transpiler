@@ -3,12 +3,12 @@
 #
 # Not translated, or translated approximately:
 #   - `take_last` returns what it writes through its pointer, slice or map parameters, and every call assigns it back
-#   - `.pop()` of an empty list gives the zero value (Rust's None)
 
 import console
 import math
 import seq
 import str
+import sys
 
 object Stack:
   items: Seq[int]
@@ -51,12 +51,18 @@ fn mean({xs: Seq[f64]}) -> f64:
     total += x
   return total /f xs.len ~f64
 
-fn takeLast({v: Seq[int]}) -> {v0: int, v: Seq[int]}:
+fn takeLast({v: Seq[int]}) -> {v0: int, v: Seq[int]} [io]:
   var vVar = v
-  let tmp = if vVar.len > 0: vVar[vVar.len - 1] else: 0
+  let tmp: int? = if vVar.len > 0: vVar[vVar.len - 1] else: none
   let tmp2 = {a: vVar.len - 1, b: 0} intMax
   vVar = {items: vVar, lo: 0, hi: tmp2} seqSlice
-  return {v0: tmp, v: vVar}
+  var value: int = 0
+  if tmp.ok:
+    value = tmp.value
+  else:
+    {text: "called `Option::unwrap()` on a `None` value"} printError
+    {code: 101} exit
+  return {v0: value, v: vVar}
 
 fn main() [io]:
   var st = {} xNew

@@ -323,7 +323,12 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if short in MapNames and args.len == 2:
     return mapOf(m.mapType(args[0]), m.mapType(args[1]))
   if short in OptNames and args.len > 0:
-    return m.mapType(args[0])   # nullability is not modelled; see README
+    # Rust's Option is a value that may be absent, read only through a
+    # match, `?` or its methods: Tuck's `T?`. Elsewhere nullability is not
+    # modelled (see README).
+    if m.sourceLang == "rust" and short == "Option":
+      return optOf(m.mapType(args[0]))
+    return m.mapType(args[0])
   if name in m.types: return named(m.types[name].name)
   if short in m.types: return named(m.types[short].name)
   if name in m.aliases and name notin m.resolvingAliases:

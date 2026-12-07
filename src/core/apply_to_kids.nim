@@ -121,6 +121,8 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     for item in node.tuplePatElements.mitems: visit item, p
   of xnkOrPattern:
     for item in node.orAlternatives.mitems: visit item, p
+  of xnkPropagateExpr:
+    visit node.propagated, p
   of xnkExternal_ForStmt:
     if node.extForInit.isSome(): visit node.extForInit.get, p
     if node.extForCond.isSome(): visit node.extForCond.get, p

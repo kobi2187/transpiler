@@ -229,7 +229,8 @@ proc hole(e: Emitter, what: string, expected: TType, n: XLangNode = nil): Ex =
 
 proc hoist(e: Emitter, x: Ex): Ex =
   let name = e.temp()
-  if x.form == fEmptyList:
+  if x.form == fEmptyList or (x.typ.kind == tkOpt and x.typ.elem.isKnown):
+    # an optional is stated: its value may be a plain T (`Some(x)`) or `none`
     e.pre.add "let " & name & ": " & $concrete(x.typ) & " = " & x.code
   else:
     e.pre.add "let " & name & " = " & x.code
@@ -237,6 +238,27 @@ proc hoist(e: Emitter, x: Ex): Ex =
 
 proc asPayload(e: Emitter, x: Ex): Ex =
   if x.form in {fCall, fIf}: e.hoist(x) else: x
+
+proc isIdentCode(c: string): bool =
+  c.len > 0 and c[0] in IdentStartChars and c.allCharsInSet(IdentChars)
+
+proc named(e: Emitter, x: Ex): Ex =
+  ## `x` as a local's name: what a presence test (`.ok`) narrows.
+  if isIdentCode(x.code): x else: e.hoist(x)
+
+proc nested(e: Emitter, body: proc (): Ex): (seq[string], Ex) =
+  ## `body`'s value, and the lines it hoisted, kept apart from the lines
+  ## hoisted so far: they go inside a block (indent them).
+  let saved = e.pre
+  e.pre = @[]
+  let r = body()
+  result = (e.pre, r)
+  e.pre = saved
+
+proc preBlock(e: Emitter, head: string, body: seq[string]) =
+  ## A hoisted `head:` block of `body`'s lines.
+  e.pre.add head
+  for l in body: e.pre.add "  " & l
 
 proc asReceiver(e: Emitter, x: Ex): Ex =
   if x.form in {fCall, fIf, fBin, fUnary, fEmptyList}: return e.hoist(x)
@@ -501,7 +523,8 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   case src
   of "true": return ex("true", tBool)
   of "false": return ex("false", tBool)
-  of "nil", "null", "None", "undefined": return ex("none", tUnknown)
+  of "nil", "null", "None", "undefined":
+    return ex("none", if expected != nil and expected.kind == tkOpt: expected else: tUnknown)
   else: discard
   # module state Tuck cannot hold, or a name from outside the file
   e.note "unresolved name `" & src & "`"
@@ -963,6 +986,17 @@ proc rsDebug(e: Emitter, x: Ex): Ex =
     of tkFloat: e.libCall("rsDebugFloats", @[x], tStr)
     of tkInt, tkBool: e.libCall("rsDebugInts", @[x], tStr)
     else: e.hole("{:?} of " & $x.typ, tStr)
+  of tkOpt:
+    # `Some(<Debug of the value>)`, or `None`
+    let o = e.named(x)
+    let d = e.temp("debug")
+    let (inner, v) = e.nested(proc (): Ex =
+      e.asPayload(e.concat(@[ex("\"Some(\"", tStr),
+                             e.rsDebug(ex(o.code & ".value", x.typ.elem, fChain)),
+                             ex("\")\"", tStr)])))
+    e.pre.add "var " & d & " = \"None\""
+    e.preBlock("if " & o.code & ".ok:", inner & @[d & " = " & v.code])
+    ex(d, tStr)
   else: e.hole("{:?} of " & $x.typ, tStr)
 
 proc rsDebugChar(c: string): string =
@@ -1559,8 +1593,7 @@ proc csMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
 # String and &str (a str), Vec<T> (a Seq), HashMap<K, V> (a Map). An iterator
 # chain over a collection (`.iter()`, `.collect()`, `.cloned()`) is the
 # collection itself; a method that changes its receiver assigns it its new
-# value, as C#'s do (csMethod). `Option` is not modelled: `m.get(&k)` and its
-# `.unwrap()`/`.unwrap_or(d)` read the map, the default when absent.
+# value, as C#'s do (csMethod). `Option<T>` is a Tuck `T?` (rsOptMethod).
 
 const RsMutators = ["push", "push_str", "insert", "remove", "clear", "sort",
                     "sort_unstable", "reverse", "extend", "truncate", "pop"]
@@ -1579,28 +1612,41 @@ proc rsEntry(n: XLangNode): (XLangNode, XLangNode, XLangNode) =
       return (en.callee.memberExpr, en.args[0].argOf, l.args[0].argOf)
   (nil, nil, nil)
 
-proc rsIsMapGet(n: XLangNode): bool =
-  ## `m.get(k)`, the receiver of an `unwrap`
-  n.kind == xnkCallExpr and n.callee.kind == xnkMemberAccessExpr and
-    n.callee.memberName == "get" and n.args.len == 1
+proc optPanic(e: Emitter, msg: Ex): seq[string] =
+  ## The lines of a Rust panic, to go in a hoisted block.
+  e.useImport "console"
+  e.useImport "sys"
+  e.markIo()
+  @["{text: " & e.asPayload(msg).code & "} printError", "{code: 101} exit"]
+
+proc rsOptMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option[Ex] =
+  ## Rust's `Option<T>` methods on a Tuck `T?`.
+  let el = recv.typ.elem
+  case name
+  of "is_some", "is_none":
+    if args.len != 0: return none(Ex)
+    let o = e.asReceiver(recv)
+    return some(if name == "is_some": ex(o.code & ".ok", tBool, fChain)
+                else: ex("not " & o.code & ".ok", tBool, fUnary))
+  of "unwrap", "expect", "unwrap_or", "unwrap_or_default":
+    if args.len != (if name in ["expect", "unwrap_or"]: 1 else: 0): return none(Ex)
+    # the value where it is present; otherwise a panic, or the default
+    let o = e.named(recv)
+    let fallback = if name == "unwrap_or": e.coerce(e.expr(args[0].argOf, el), el)
+                   else: e.defaultValue(el)
+    let msg = if name == "expect": e.expr(args[0].argOf, tStr)
+              else: ex(tuckString("called `Option::unwrap()` on a `None` value"), tStr)
+    let u = e.temp("value")
+    e.pre.add "var " & u & ": " & $concrete(el) & " = " & e.asPayload(fallback).code
+    e.preBlock("if " & o.code & ".ok:", @[u & " = " & o.code & ".value"])
+    if name in ["unwrap", "expect"]:
+      e.preBlock("else:", e.optPanic(msg))
+    return some(ex(u, el))
+  else: discard
+  none(Ex)
 
 proc rsMethod(e: Emitter, base: XLangNode, name: string,
               args: seq[XLangNode], expected: TType, isStmt: bool): Option[Ex] =
-  # `m.get(&k).unwrap()` and friends: before the receiver is read, since
-  # `m.get(k)` alone has no value here
-  if name in ["unwrap", "unwrap_or", "unwrap_or_default", "copied", "cloned", "expect"] and
-     base.rsIsMapGet:
-    let saved = e.pre.len
-    let m = e.expr(base.callee.memberExpr)
-    if m.typ.kind == tkMap:
-      let k = e.coerce(e.expr(base.args[0].argOf, m.typ.key), m.typ.key)
-      let zero = if name == "unwrap_or" and args.len == 1:
-                   e.coerce(e.expr(args[0].argOf, m.typ.elem), m.typ.elem)
-                 else: e.defaultValue(m.typ.elem)
-      if name in ["unwrap", "expect"]:
-        e.note "`.get(k).unwrap()` reads the map's zero value where Rust would panic"
-      return some(e.libCall("mapGet", @[m, k, zero], m.typ.elem))
-    e.pre.setLen saved
   if name == "or_insert" and args.len == 1:
     # `m.entry(k).or_insert(v)`: k set to v when absent; its value m[k]
     let (mn, kn, dn) = rsEntry(XLangNode(kind: xnkCallExpr, args: args,
@@ -1632,9 +1678,13 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
     if name == "to_string" and recv.typ.kind != tkStr: return some(e.toStr(recv))
     if name == "enumerate":
       e.note "`.enumerate()` read as its collection: right in `for (i, x) in ...`, where the index comes first"
-    if recv.typ.kind in {tkStr, tkSeq, tkMap} or name in ["clone", "to_owned", "into", "unwrap"]:
+    if recv.typ.kind in {tkStr, tkSeq, tkMap, tkOpt} and name != "unwrap" or
+       name in ["clone", "to_owned", "into"] or (name == "unwrap" and recv.typ.kind != tkOpt):
       return some(recv)
   case recv.typ.kind
+  of tkOpt:
+    let r = e.rsOptMethod(recv, name, args)
+    if r.isSome: return r
   of tkStr:
     let sig: (string, int, TType) = case name
       of "contains": ("strContains", 1, tBool)
@@ -1675,6 +1725,18 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
       if args.len == 0:
         e.useImport "seq"
         return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
+    of "first", "last", "get":
+      # an element, or none when there is no such index
+      if args.len == (if name == "get": 1 else: 0):
+        e.useImport "seq"
+        let r = e.asReceiver(recv).code
+        let i = if name == "get": e.asOperand(e.named(arg(0, tInt)), 0, false).code else: ""
+        let (cond, at) = case name
+          of "first": (r & ".len > 0", "0")
+          of "last": (r & ".len > 0", r & ".len - 1")
+          else: (i & " >= 0 and " & i & " < " & r & ".len", i)
+        return some(e.hoist(ex("if " & cond & ": " & r & "[" & at & "] else: none",
+                               optOf(el), fIf)))
     of "count":
       if args.len == 0:
         e.useImport "seq"
@@ -1720,11 +1782,9 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
         let r = e.asReceiver(recv).code
         var last: Ex
         if not isStmt:
-          # Rust's Option<T> is read as T: the last element, or T's zero
-          # value when the list is empty
-          e.note "`.pop()` of an empty list gives the zero value (Rust's None)"
-          last = e.hoist(ex("if " & r & ".len > 0: " & r & "[" & r & ".len - 1] else: " &
-                            e.defaultValue(el).code, el, fIf))
+          # the last element, or none when the list is empty
+          last = e.hoist(ex("if " & r & ".len > 0: " & r & "[" & r & ".len - 1] else: none",
+                            optOf(el), fIf))
         let n = ex(r & ".len - 1", tInt, fBin, 1)
         let hi = e.libCall("intMax", @[n, ex("0", tInt)], tInt)
         let done = store(e.libCall("seqSlice", @[recv, ex("0", tInt), hi], recv.typ))
@@ -1749,6 +1809,13 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
       if args.len == 0:
         e.useImport "seq"
         return some(ex(e.asReceiver(recv).code & ".keys.len == 0", tBool, fBin, 0))
+    of "get":
+      if args.len == 1:
+        # the value under the key, or none
+        let i = e.hoist(e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt))
+        let m = e.asReceiver(recv).code
+        return some(e.hoist(ex("if " & i.code & " >= 0: " & m & ".values[" & i.code &
+                               "] else: none", optOf(recv.typ.elem), fIf)))
     of "contains_key":
       if args.len == 1:
         let i = e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt)
@@ -1877,6 +1944,14 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   # a sum's variant: `Shape::Circle(r)`, `Shape::Rect { w, h }`
   let (sumTi, vi) = e.sumVariantOf(callee)
   if sumTi != nil: return e.variantValue(sumTi, vi, args)
+  if e.m.sourceLang == "rust" and args.len == 1 and callee.kind == xnkIdentifier and
+     callee.identName == "Some":
+    # Rust's `Some(x)`: a plain value is a present `T?` wherever one is wanted
+    let inner = if expected != nil and expected.kind == tkOpt: expected.elem else: nil
+    var x = e.expr(args[0].argOf, inner)
+    if inner != nil and inner.isKnown: x = e.coerce(x, inner)
+    x.typ = optOf(x.typ)
+    return x
   # constructors
   if n.isConstructor or e.isTypeName(callee) != nil:
     let ti = e.isTypeName(callee)
@@ -2739,6 +2814,17 @@ proc nullCoalesce(e: Emitter, a, b: XLangNode, expected: TType): Ex =
                      elseBody: some(XLangNode(kind: xnkBlockStmt, blockBody: @[left]))),
            x.typ)
 
+proc propagate(e: Emitter, n: XLangNode): Ex =
+  ## Rust's `x?` on an Option, in a fn that returns one: its value, after an
+  ## early `return none` when it is absent (which also narrows it).
+  let x = e.expr(n.propagated)
+  if x.typ.kind != tkOpt or e.fn.isNil or e.fn.ret.isNil or e.fn.ret.kind != tkOpt:
+    return e.hole("`?` on " & $x.typ & (if x.typ.kind == tkOpt: " outside a fn returning an Option"
+                                         else: ""), tUnknown)
+  let o = e.named(x)
+  e.preBlock("if not " & o.code & ".ok:", @["return none"])
+  ex(o.code & ".value", x.typ.elem, fChain)
+
 proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
   if n.isNil: return e.hole("missing expression", expected)
   case n.kind
@@ -2788,6 +2874,7 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
     let idx = if i.form in {fCall, fIf}: e.hoist(i) else: i
     ex(e.asReceiver(b).code & "[" & idx.code & "]", elemT, fChain)
   of xnkCallExpr: e.call(n, expected)
+  of xnkPropagateExpr: e.propagate(n)
   of xnkLambdaExpr: e.lambda(n, expected)
   of xnkSliceExpr: e.sliceExpr(n, expected)
   of xnkBinaryExpr: e.binary(n, expected)
@@ -3048,6 +3135,7 @@ proc localDecl(e: Emitter, n: XLangNode) =
   let mutable = n.kind == xnkVarDecl and n.declName in e.mutated or
                 n.kind != xnkVarDecl and n.declName in e.mutated
   let annotate = v.form == fEmptyList or t.kind == tkFn or   # `:f` alone is f's own shape
+                 t.kind == tkOpt or   # its value may be a plain T, or `none`
                  (declared != nil and declared.isKnown and not sameType(declared, v.typ))
   let name = e.declare(n.declName, t)
   e.flush()
@@ -3617,9 +3705,6 @@ proc variantValue(e: Emitter, ti: TypeInfo, vi: int, args: seq[XLangNode]): Ex =
     if x.len == 0: return e.hole("variant " & v.src & " with a field left out", t)
   ex("{" & vals.join(", ") & "} " & ti.name & "." & v.name, t, fCall)
 
-proc isIdentCode(c: string): bool =
-  c.len > 0 and c[0] in IdentStartChars and c.allCharsInSet(IdentChars)
-
 proc bindLocal(e: Emitter, src: string, v: Ex) =
   ## A pattern's name, bound to what it matched.
   let kw = if src in e.mutated: "var " else: "let "
@@ -3633,8 +3718,10 @@ proc snapshot(e: Emitter, v: Ex): Ex =
   if isIdentCode(v.code): return v
   let x = e.asPayload(v)
   e.flush()
+  if isIdentCode(x.code): return ex(x.code, v.typ)   # hoisted: a local already
   let t = e.temp("subject")
-  e.line "let " & t & " = " & x.code
+  let ann = if v.typ.kind == tkOpt and v.typ.elem.isKnown: ": " & $concrete(v.typ) else: ""
+  e.line "let " & t & ann & " = " & x.code
   ex(t, v.typ)
 
 proc payloadOf(e: Emitter, p: XLangNode, v: VariantInfo, s: Ex): seq[(XLangNode, Ex)] =
@@ -3710,7 +3797,16 @@ proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ()) =
     let ti = e.m.userType(v.typ)
     let name = p.patVariantName
     let bare = p.patPositional.len == 0 and p.patNamed.len == 0
-    if ti != nil and ti.kind == tySum and ti.findVariant(name) >= 0:
+    if v.typ.kind == tkOpt and p.patTypeName in ["", "Option"] and
+       ((name == "None" and bare) or (name == "Some" and p.patPositional.len == 1)):
+      # an optional: `.ok` narrows a local, which then reads `.value`
+      let s = e.snapshot(v)
+      if name == "None":
+        e.testThen("not " & s.code & ".ok", k)
+      else:
+        e.testThen(s.code & ".ok", proc () =
+          e.matchPat(p.patPositional[0], ex(s.code & ".value", v.typ.elem, fChain), k))
+    elif ti != nil and ti.kind == tySum and ti.findVariant(name) >= 0:
       let vi = ti.variants[ti.findVariant(name)]
       let s = e.snapshot(v)
       e.flush()
@@ -3823,6 +3919,13 @@ proc armScope(e: Emitter, bindings: proc (), body: XLangNode) =
   e.popScope()
   e.ind -= 2
 
+proc isEmptyBody(n: XLangNode): bool =
+  if n.isNil or n.kind == xnkEmptyStmt: return true
+  if n.kind != xnkBlockStmt: return false
+  for k in n.blockBody:
+    if not k.isEmptyBody: return false
+  true
+
 proc matchStmt(e: Emitter, n: XLangNode) =
   ## A `match`: the first arm whose pattern matches (and whose guard holds)
   ## runs. A plain Tuck `match` when every arm tests one variant, member or
@@ -3877,10 +3980,16 @@ proc matchStmt(e: Emitter, n: XLangNode) =
       e.line "  discard"
     e.ind -= 2
     return
-  let done = e.temp("matched")
-  e.line "var " & done & " = false"
-  for i, a in n.matchArms:
-    if a.kind != xnkMatchArm: continue
+  var arms: seq[XLangNode]
+  for a in n.matchArms:
+    if a.kind == xnkMatchArm: arms.add a
+  if arms.len > 1 and arms[^1].armPattern.kind == xnkWildcardPattern and
+     arms[^1].armGuard.isNone and arms[^1].armBody.isEmptyBody:
+    arms.setLen arms.len - 1   # `_ => {}`: nothing to do when no arm matched
+  # the flag records a match for the arms after it: none needed for the last
+  let done = if arms.len > 1: e.temp("matched") else: ""
+  if done.len > 0: e.line "var " & done & " = false"
+  for i, a in arms:
     if i > 0:
       e.line "if not " & done & ":"
       e.ind += 2
@@ -3893,7 +4002,7 @@ proc matchStmt(e: Emitter, n: XLangNode) =
         e.line "if " & g.code & ":"
         e.ind += 2
         guarded = true
-      e.line done & " = true"
+      if i < arms.len - 1: e.line done & " = true"
       e.pushScope()
       e.emitStmts(a.armBody)
       e.popScope()

@@ -410,6 +410,9 @@ proc printNode(node: XLangNode, indent: int): string =
   of xnkOrPattern:
     result = i & seqNodes(node.orAlternatives, 0, " | ")
 
+  of xnkPropagateExpr:
+    result = i & printNode(node.propagated, 0) & "?"
+
   of xnkSwitchStmt:
     result = i & "match " & printNode(node.switchExpr, 0) & "\n"
     for c in node.switchCases:

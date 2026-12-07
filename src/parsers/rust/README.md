@@ -37,9 +37,16 @@ cargo build --release
 | `&mut x`, `&mut T` | `addrof x`, pointer to `T` (a target that copies values writes a callee's changes back) |
 | `Box<T>`, `Rc<T>`, `Arc<T>`, `RefCell<T>`, `Cell<T>`, `Cow<T>` | `T` |
 | `Vec<T>`, `HashMap<K, V>`, other generic paths | `xnkGenericName` |
+| `enum` whose variants carry data | `xnkSumTypeDecl` of `xnkSumVariant`s; a positional field is named by its index (`"0"`). An enum without data stays `xnkEnumDecl` |
+| `match` | `xnkMatchStmt` of `xnkMatchArm`s, each with its pattern and guard. As a value (a tail, a `let` initialiser) each arm assigns or returns it |
+| patterns | `_` → `xnkWildcardPattern`; a lowercase name → `xnkBindingPattern` (`x @ p` keeps `p`); a path, tuple-struct or struct pattern → `xnkVariantPattern` (an uppercase bare name is a path: a unit variant or a constant); `(a, b)` → `xnkTuplePattern`; `p \| q` → `xnkOrPattern`; a literal or `a..=b` is the expression itself. `&p`, `(p)` and `p: T` are `p` |
+| `if let P = e`, `if let P = e && c` | a `match` with the `P` arm (guarded by `c`) and a `_` arm for the else; an `else if let` ends the `elif` chain |
+| `while let P = e` | `while true { match e { P => body, _ => break } }` |
+| `let P = e;` (P not a name), `let P = e else { ... };` | a `match` whose `P` arm holds the rest of the block; `let-else` adds a `_` arm with the else block |
+| `e?` | `xnkPropagateExpr` |
 | `#[test]` fns, `#[cfg(test)]` items | left out |
 
-Not translated, each an `xnkUnknown` naming what was lost: `?`, `if let` /
-`while let`, `let ... else`, match guards, struct update syntax (`..base`),
+Not translated, each an `xnkUnknown` naming what was lost: a slice pattern,
+a `..` before the last sub-pattern, struct update syntax (`..base`),
 `break` with a value, `match` in other expression positions, item macros,
 unions, `extern` blocks.

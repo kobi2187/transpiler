@@ -209,6 +209,8 @@ type
     # ordinary expression node in pattern position.
     xnkWildcardPattern, xnkBindingPattern, xnkVariantPattern, xnkFieldPattern,
     xnkTuplePattern, xnkOrPattern
+    # Rust's `e?`: unwraps an Option/Result, or returns its absence/error
+    xnkPropagateExpr
 
     # ==========================================================================
     # External/Source-Specific Kinds (xnkExternal_*)
@@ -448,6 +450,11 @@ type
       tuplePatElements*: seq[XLangNode]
     of xnkOrPattern:
       orAlternatives*: seq[XLangNode]    # matches when any one does
+    of xnkPropagateExpr:
+      ## The success value of `propagated` (an Option that holds one, a
+      ## Result that is Ok); otherwise the enclosing function returns at once
+      ## with its absence or its error.
+      propagated*: XLangNode
     of xnkSwitchStmt:
       switchExpr*: XLangNode
       switchCases*: seq[XLangNode]       # Contains xnkCaseClause and xnkDefaultClause nodes
@@ -1230,7 +1237,8 @@ proc `$`*(node: XLangNode): string =
     result &= "(" & node.patVariantName & ")"
   of xnkFieldPattern:
     result &= "(" & node.fieldPatName & ")"
-  of xnkMatchStmt, xnkMatchArm, xnkWildcardPattern, xnkTuplePattern, xnkOrPattern:
+  of xnkMatchStmt, xnkMatchArm, xnkWildcardPattern, xnkTuplePattern, xnkOrPattern,
+     xnkPropagateExpr:
     discard
   of xnkVarDecl, xnkLetDecl, xnkConstDecl:
     result &= "(" & node.declName & ")"
