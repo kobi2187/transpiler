@@ -313,7 +313,7 @@ const
   StackNames = ["Stack"]   # Java's: `push` and `peek` at its end, a Deque's at its start
   OptNames = ["Optional", "Option", "Nullable", "Maybe"]
   SetNames = ["Set", "HashSet", "LinkedHashSet", "MutableSet", "ISet"]
-  SortedSetNames = ["TreeSet", "SortedSet", "NavigableSet", "SortedDictionary.Keys"]
+  SortedSetNames = ["TreeSet", "SortedSet", "NavigableSet", "SortedDictionary.Keys", "BTreeSet"]
   MapNames = ["Dictionary", "IDictionary", "IReadOnlyDictionary", "SortedDictionary",
               "Map", "HashMap", "TreeMap", "LinkedHashMap", "BTreeMap", "MutableMap"]
 

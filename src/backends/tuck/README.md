@@ -56,16 +56,21 @@ file imports Tuck modules that mimic its source language's library. They are
 | `javacompat` | Java's String, StringBuilder, List/Deque/Stack, Set/SortedSet, Collection and Map methods, and `Math`/`Integer`/`Long`/`Double`/`Character` statics; Kotlin reaches it after its own |
 | `gocompat` | Go's `strings`, `strconv`, `errors` and `math/bits` |
 | `cscompat` | C#'s string, StringBuilder, List and Dictionary methods, `string.Join`/`IsNullOrEmpty` |
-| `rscompat` | the helpers Rust's mapping calls (radix text, ...); its method and function mappings are still in the emitter, to be moved here as the others' were |
+| `rscompat` | Rust's str/String, char, Vec/slice, HashSet/BTreeSet, HashMap and integer methods (an `Option` result is a `T?`), and its `{}`/`{:?}` text |
 
 The emitter finds a library call in the language's module by name, so what a
 module declares is what is covered:
 
 | Source | Compat fn |
 |---|---|
-| `x.m(args)` | `<Kind>_m({recv: x, ...})`, Kind the receiver's type as the source spells it, most specific first (`str`, `list`, `dict` in Python; `String`/`StringBuilder`, `List`/`Collection`, `SortedSet`/`Set`, `Map` in Java; `MutableList`/`List`/`Collection`/`Iterable`, `Char`, `Int` in Kotlin; `string`, `List`, `Dictionary` in C#) |
+| `x.m(args)` | `<Kind>_m({recv: x, ...})`, Kind the receiver's type as the source spells it, most specific first (`str`, `list`, `dict` in Python; `String`/`StringBuilder`, `List`/`Collection`, `SortedSet`/`Set`, `Map` in Java; `String`/`str`, `char`, `Vec`/`slice`, `HashMap`, `i64` in Rust; `MutableList`/`List`/`Collection`/`Iterable`, `Char`, `Int` in Kotlin; `string`, `List`, `Dictionary` in C#) |
 | `Owner.f(args)` | `<Owner>_f` (`dict.fromkeys` → `dict_fromkeys`) |
 | `f(args)` | `builtins_f` (Python), `kotlin_f` (Kotlin) |
+
+Two modules may declare one name (Python's `str_split`, Rust's): no program
+imports both. What one program can import must not be one name to Nim, which
+Tuck builds through and which ignores underscores and the case of all but the
+first letter: `tuck_lib` checks this when the transpiler starts.
 
 Tuck has no overloading: a name's variants are `<name>_<Tag>`, and the first
 in the module whose parameter types take the arguments' types is called

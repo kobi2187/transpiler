@@ -358,11 +358,13 @@ proc truthy(e: Emitter, x0: Ex): Ex =
 proc helper(e: Emitter, name, body: string) =
   if name notin e.helpers: e.helpers[name] = body
 
-proc useLib(e: Emitter, name: string) =
-  ## Compat fn or type `name` is called: its module is imported.
-  let l = LibFns[name]
+proc useLibFn(e: Emitter, l: LibFn) =
+  ## Compat fn or type `l` is called: its module is imported.
   e.useImport l.module
   if l.io: e.markIo()
+
+proc useLib(e: Emitter, name: string) =
+  e.useLibFn LibFns[name]
 
 proc libCall(e: Emitter, name: string, args: seq[Ex], ret: TType): Ex =
   ## A call to helper `name`, `args` in its parameter order.
@@ -521,6 +523,19 @@ proc kindNames(lang: string, t: TType): seq[string] =
     of tkFloat: @["double"]
     of tkBool: @["bool"]
     else: @[]
+  of "rust":
+    case t.kind
+    of tkStr: (if t.name == "char": @["char", "str"] else: @["String", "str"])
+    of tkSeq:
+      case t.name
+      of "set": @["HashSet", "Vec", "slice"]
+      of "sortedset": @["BTreeSet", "HashSet", "Vec", "slice"]
+      else: @["Vec", "slice"]
+    of tkMap: @["HashMap"]
+    of tkInt: @["i64"]
+    of tkFloat: @["f64"]
+    of tkBool: @["bool"]
+    else: @[]
   of "java":
     case t.kind
     of tkStr: (if t.name == "char": @["Character"] else: @["String", "StringBuilder"])
@@ -663,7 +678,7 @@ proc hasCompat(e: Emitter, bases: seq[string], arity = -1): bool =
   ## arguments are read: reading them can leave a stub or a note behind that
   ## a rewind does not take back (`toUpperCase(Locale.ROOT)`).
   let mods = compatModulesOf(e.m.sourceLang)
-  for name, f in LibFns:
+  for (name, f) in LibEntries:
     if f.isType or f.module notin mods: continue
     if arity >= 0 and f.params.len != arity: continue
     for base in bases:
@@ -678,12 +693,12 @@ proc compatExpect(e: Emitter, bases: seq[string], recv: TType, nargs: int): seq[
   let mods = compatModulesOf(e.m.sourceLang)
   for base in bases:
     var cands: seq[(int, int, string)]
-    for name, f in LibFns:
+    for (name, f) in LibEntries:
       if f.isType or f.module notin mods or f.params.len != nargs + 1: continue
-      if name.isVariantOf(base): cands.add (mods.find(f.module), f.order, name)
+      if name.isVariantOf(base): cands.add (mods.find(f.module), f.order, f.module & "." & name)
     cands.sort()
-    for (_, _, name) in cands:
-      let f = LibFns[name]
+    for (_, _, key) in cands:
+      let f = LibFns[key]
       var binds: Table[string, TType]
       if not unify(libType(f.params[0].typ), recv, f.generics, binds): continue
       for p in f.params[1 .. ^1]:
@@ -760,20 +775,20 @@ proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex],
   let mods = compatModulesOf(e.m.sourceLang)
   if mods.len == 0: return none(Ex)
   for base in bases:
-    var cands: seq[(int, int, string)]
-    for name, f in LibFns:
+    var cands: seq[(int, int, string, string)]
+    for (name, f) in LibEntries:
       if f.isType or f.module notin mods: continue
-      if name.isVariantOf(base): cands.add (mods.find(f.module), f.order, name)
+      if name.isVariantOf(base): cands.add (mods.find(f.module), f.order, name, f.module & "." & name)
     cands.sort()
     var sameArity = 0
-    for (_, _, name) in cands:
-      if LibFns[name].params.len == args.len: inc sameArity
+    for (_, _, _, key) in cands:
+      if LibFns[key].params.len == args.len: inc sameArity
     var unknown = false
     for a in args:
       if a.typ.isNil or a.typ.kind == tkUnknown: unknown = true
     if unknown and sameArity > 1: continue   # which variant is not known
-    for (_, _, name) in cands:
-      let f = LibFns[name]
+    for (_, _, name, key) in cands:
+      let f = LibFns[key]
       if f.params.len != args.len: continue
       if "mutates" in f.tags and (recvNode.isNil or not (isStmt or "chains" in f.tags)):
         continue
@@ -796,7 +811,7 @@ proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex],
             x = ex(e.asReceiver(x).code & ".keys", seqOf(x.typ.key), fChain)
         x = e.coerce(x, pt)
         parts.add p.name & ": " & e.asPayload(x).code
-      e.useLib name
+      e.useLibFn f
       var ret = if f.ret.len == 0: tVoid else: subst(libType(f.ret), f.generics, binds)
       if ret.kind == tkSeq:
         for t in ["set", "sortedset"]:
@@ -1645,7 +1660,7 @@ proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType
                  of "toHexString": "16"
                  of "toOctalString": "8"
                  else: "2"
-      return some(e.libCall("rsRadix", @[e.expr(args[0].argOf, tInt), ex(base, tInt),
+      return some(e.libCall("intRadix", @[e.expr(args[0].argOf, tInt), ex(base, tInt),
                                          ex("false", tBool)], tStr))
   of "in_array":
     if e.m.sourceLang == "php" and args.len >= 2:
@@ -1897,7 +1912,7 @@ proc rsFormatValue(e: Emitter, x: Ex, sp: RsSpec, charLit = none(string)): Ex =
       of "x", "X": "16"
       of "b": "2"
       else: "8"
-    s = e.libCall("rsRadix", @[e.coerce(x, tInt), ex(base, tInt),
+    s = e.libCall("intRadix", @[e.coerce(x, tInt), ex(base, tInt),
                                ex(if sp.kind == "X": "true" else: "false", tBool)], tStr)
     if sp.alt:
       let prefix = case sp.kind
@@ -2575,8 +2590,7 @@ proc jvQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
 # collection itself; a method that changes its receiver assigns it its new
 # value, as C#'s do (csMethod). `Option<T>` is a Tuck `T?` (rsOptMethod).
 
-const RsMutators = ["push", "push_str", "insert", "remove", "clear", "sort",
-                    "sort_unstable", "reverse", "extend", "truncate", "pop"]
+const RsMutators = ["remove", "pop"]   # rsMethod's own; rscompat marks the rest
 
 proc rsEntry(n: XLangNode): (XLangNode, XLangNode, XLangNode) =
   ## `m.entry(k).or_insert(v)` (under a `*`): its map, key and default, or nils.
@@ -2853,58 +2867,20 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
     let r = e.rsOptMethod(recv, name, args)
     if r.isSome: return r
   of tkStr:
-    let sig: (string, int, TType) = case name
-      of "contains": ("strContains", 1, tBool)
-      of "starts_with": ("strHasPrefix", 1, tBool)
-      of "ends_with": ("strHasSuffix", 1, tBool)
-      of "to_uppercase", "to_ascii_uppercase": ("strToUpper", 0, tStr)
-      of "to_lowercase", "to_ascii_lowercase": ("strToLower", 0, tStr)
-      of "trim": ("strTrimSpace", 0, tStr)
-      of "replace": ("strReplaceAll", 2, tStr)
-      of "split": ("strSplitAll", 1, seqOf(tStr))
-      of "split_whitespace": ("strFields", 0, seqOf(tStr))
-      of "chars": ("strChars", 0, seqOf(tStr))
-      of "bytes": ("strBytes", 0, seqOf(tByte))
-      else: ("", 0, tVoid)
-    if sig[0].len > 0 and args.len == sig[1]:
-      var xs = @[recv]
-      for i in 0 ..< args.len: xs.add arg(i, tStr)
-      return some(e.libCall(sig[0], xs, sig[2]))
+    # what is not rscompat's: Tuck's own `.len`, and what Tuck's std holds
     case name
     of "len":
       if args.len == 0: return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
     of "is_empty":
       if args.len == 0:
         return some(ex(e.asReceiver(recv).code & ".len == 0", tBool, fBin, 0))
-    of "push_str", "push":
-      if args.len == 1: return store(e.concat(@[recv, e.toStr(arg(0))]))
-    of "repeat":
-      if args.len == 1: return some(e.libCall("strRepeat", @[recv, arg(0, tInt)], tStr))
-    of "lines":
-      if args.len == 0:
-        e.useImport "str"
-        return some(ex("{s: " & e.asPayload(recv).code & "} splitLines", seqOf(tStr), fCall))
+    of "bytes":
+      if args.len == 0: return some(e.libCall("strBytes", @[recv], seqOf(tByte)))
     else: discard
   of tkSeq:
     let el = recv.typ.elem
     case name
-    of "len":
-      if args.len == 0:
-        e.useImport "seq"
-        return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
-    of "first", "last", "get":
-      # an element, or none when there is no such index
-      if args.len == (if name == "get": 1 else: 0):
-        e.useImport "seq"
-        let r = e.asReceiver(recv).code
-        let i = if name == "get": e.asOperand(e.named(arg(0, tInt)), 0, false).code else: ""
-        let (cond, at) = case name
-          of "first": (r & ".len > 0", "0")
-          of "last": (r & ".len > 0", r & ".len - 1")
-          else: (i & " >= 0 and " & i & " < " & r & ".len", i)
-        return some(e.hoist(ex("if " & cond & ": " & r & "[" & at & "] else: none",
-                               optOf(el), fIf)))
-    of "count":
+    of "len", "count":
       if args.len == 0:
         e.useImport "seq"
         return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
@@ -2912,38 +2888,14 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
       if args.len == 0:
         e.useImport "seq"
         return some(ex(e.asReceiver(recv).code & ".len == 0", tBool, fBin, 0))
-    of "push":
-      if args.len == 1:
-        let v = e.pushValue(arg(0, el))
-        e.useImport "seq"
-        return store(ex(e.asReceiver(recv).code & ".push {value: " & v.code & "}", recv.typ, fCall))
-    of "contains":
-      if args.len == 1: return some(e.libCall("seqContains", @[recv, arg(0, el)], tBool))
-    of "insert":
-      if args.len == 2:
-        return store(e.libCall("seqInsert", @[recv, arg(0, tInt), arg(1, el)], recv.typ))
     of "remove":
-      if args.len == 1:
+      if args.len == 1 and not recv.typ.isSetType:
         # `v.remove(i)` is the element it took out
         let i = if isStmt: arg(0, tInt) else: e.hoist(arg(0, tInt))
         let taken = if isStmt: ex("", tVoid)
                     else: e.hoist(ex(e.asReceiver(recv).code & "[" & i.code & "]", el, fChain))
         let done = store(e.libCall("seqRemoveAt", @[recv, i], recv.typ))
         return if isStmt: done else: some(taken)
-    of "clear":
-      if args.len == 0: return store(Ex(code: "[]", typ: recv.typ, form: fAtom))
-    of "sort", "sort_unstable":
-      if args.len == 0: return store(e.libCall("seqSorted", @[recv], recv.typ))
-    of "reverse":
-      if args.len == 0: return store(e.libCall("seqReversed", @[recv], recv.typ))
-    of "rev":
-      if args.len == 0: return some(e.libCall("seqReversed", @[recv], recv.typ))
-    of "extend", "extend_from_slice":
-      if args.len == 1: return store(e.libCall("seqConcat", @[recv, arg(0, recv.typ)], recv.typ))
-    of "truncate":
-      if args.len == 1:
-        let n = e.libCall("intMin", @[arg(0, tInt), ex(e.asReceiver(recv).code & ".len", tInt, fChain)], tInt)
-        return store(e.libCall("seqSlice", @[recv, ex("0", tInt), n], recv.typ))
     of "pop":
       if args.len == 0:
         let r = e.asReceiver(recv).code
@@ -2956,15 +2908,6 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
         let hi = e.libCall("intMax", @[n, ex("0", tInt)], tInt)
         let done = store(e.libCall("seqSlice", @[recv, ex("0", tInt), hi], recv.typ))
         return if isStmt: done else: some(last)
-    of "join", "concat":
-      if el.kind == tkStr and args.len <= 1:
-        e.useImport "str"
-        let sep = if args.len == 1: e.asPayload(arg(0, tStr)) else: ex("\"\"", tStr)
-        return some(ex("{parts: " & e.asPayload(recv).code & ", sep: " & sep.code & "} joinStr",
-                       tStr, fCall))
-    of "sum":
-      if args.len == 0 and el.kind in {tkInt, tkFloat}:
-        return some(e.libCall(if el.kind == tkInt: "seqSumInt" else: "seqSumF64", @[recv], el))
     else: discard
   of tkMap:
     case name
@@ -2976,26 +2919,6 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
       if args.len == 0:
         e.useImport "seq"
         return some(ex(e.asReceiver(recv).code & ".keys.len == 0", tBool, fBin, 0))
-    of "get":
-      if args.len == 1:
-        # the value under the key, or none
-        let i = e.hoist(e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt))
-        let m = e.asReceiver(recv).code
-        return some(e.hoist(ex("if " & i.code & " >= 0: " & m & ".values[" & i.code &
-                               "] else: none", optOf(recv.typ.elem), fIf)))
-    of "contains_key":
-      if args.len == 1:
-        let i = e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt)
-        return some(ex(e.hoist(i).code & " >= 0", tBool, fBin, 0))
-    of "insert":
-      if args.len == 2:
-        return store(e.libCall("mapSet", @[recv, arg(0, recv.typ.key), arg(1, recv.typ.elem)],
-                               recv.typ))
-    of "remove":
-      if args.len == 1:
-        return store(e.libCall("mapDelete", @[recv, arg(0, recv.typ.key)], recv.typ))
-    of "clear":
-      if args.len == 0: return store(e.defaultValue(recv.typ))
     of "keys": return some(ex(e.asReceiver(recv).code & ".keys", seqOf(recv.typ.key), fChain))
     of "values": return some(ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain))
     else: discard
@@ -3021,8 +2944,6 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
     of "max", "min":
       if args.len == 1:
         return e.mathCall(name, @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tInt)
-    of "pow":
-      if args.len == 1: return some(e.libCall("intPow", @[recv, arg(0, tInt)], tInt))
     else: discard
   else: discard
   none(Ex)
@@ -6196,7 +6117,7 @@ proc compatMutators(lang: string, tag = "mutates"): seq[string] =
   ## The methods the language's compat modules mark `#: mutates` (or `tag`):
   ## `List_RemoveAt` → `RemoveAt`.
   let mods = compatModulesOf(lang)
-  for name, f in LibFns:
+  for (name, f) in LibEntries:
     if f.isType or f.module notin mods or tag notin f.tags: continue
     let i = name.find('_')
     if i < 0: continue

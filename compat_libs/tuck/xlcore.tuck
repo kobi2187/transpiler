@@ -805,3 +805,21 @@ fn strReplaceAnyOf({s: str, chars: str, repl: str}) -> str:
     else:
       out = out + c
   return out
+
+# a non-negative int's digits in `base` (2 to 16): Rust's `{:x}`, Kotlin's
+# `toString(16)`
+fn intRadix({n: int, base: int, upper: bool}) -> str:
+  let lowerDigits = "0123456789abcdef"
+  let upperDigits = "0123456789ABCDEF"
+  if n == 0:
+    return "0"
+  var v = n
+  var out = ""
+  for v > 0:
+    let d = v % base
+    if upper:
+      out = ({t: upperDigits, index: d} charAt) + out
+    else:
+      out = ({t: lowerDigits, index: d} charAt) + out
+    v = v /i base
+  return out

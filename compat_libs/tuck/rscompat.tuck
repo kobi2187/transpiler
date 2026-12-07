@@ -1,7 +1,21 @@
 # rscompat.tuck: Rust's std, as far as a translated Rust program needs it.
 #
 # Imported by the Tuck the XLang transpiler writes; the transpiler copies
-# this file beside its output. Semantics are the source library's.
+# this file beside its output. Semantics are Rust's.
+#
+# The transpiler finds a call here by name, as pycompat.tuck's header says:
+# `x.m(args)` is `<kind>_m({recv: x, ...})`, kind the receiver's Rust type,
+# most specific first: `String` then `str`, `char` (a one-character str),
+# `Vec` then `slice` (a Seq), `HashSet`, `BTreeSet` (a Seq holding each
+# value once, a BTreeSet in order), `HashMap` (a Map), `i64` (every integer),
+# `f64`. A method that changes its receiver (`#: mutates`) returns the
+# receiver's new value; the call site assigns it back. An `Option<T>` is a
+# Tuck `T?`.
+#
+# What stays in the emitter: an iterator adapter that is its collection
+# (`iter`, `collect`, `cloned`), `len`/`is_empty` as `.len`, a method that
+# takes an element out and is it (`pop`, `remove`), `entry(k).or_insert(v)`,
+# and Option's and Result's methods.
 
 import seq
 import str
@@ -167,19 +181,348 @@ fn rsDebugInts({items: Seq[int]}) -> str:
   let parts = {items: items} seqStrs
   return "[" + ({parts: parts, sep: ", "} joinStr) + "]"
 
-# `{:x}`, `{:X}`, `{:b}`, `{:o}` of a non-negative int
-fn rsRadix({n: int, base: int, upper: bool}) -> str:
-  let lowerDigits = "0123456789abcdef"
-  let upperDigits = "0123456789ABCDEF"
-  if n == 0:
-    return "0"
-  var v = n
-  var out = ""
-  for v > 0:
-    let d = v % base
-    if upper:
-      out = ({t: upperDigits, index: d} charAt) + out
-    else:
-      out = ({t: lowerDigits, index: d} charAt) + out
-    v = v /i base
+# --- str, String ----------------------------------------------------------------
+
+# (`contains`, `chars`, `repeat` are String's here: Nim, which Tuck builds
+# through, reads `str_contains` as xlcore's `strContains`. Every text
+# receiver is looked up as String first, so a `&str` finds them too.)
+fn String_contains({recv: str, pat: str}) -> bool:
+  return {s: recv, sub: pat} strContains
+
+fn str_starts_with({recv: str, pat: str}) -> bool:
+  return {s: recv, prefix: pat} strHasPrefix
+
+fn str_ends_with({recv: str, pat: str}) -> bool:
+  return {s: recv, suffix: pat} strHasSuffix
+
+# the byte index of the first match, or none
+fn str_find({recv: str, pat: str}) -> int?:
+  let i = {s: recv, sub: pat} strIndex
+  if i < 0:
+    return none
+  return i
+
+fn str_rfind({recv: str, pat: str}) -> int?:
+  let i = {s: recv, sub: pat} strLastIndex
+  if i < 0:
+    return none
+  return i
+
+fn str_to_uppercase({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+fn str_to_lowercase({recv: str}) -> str:
+  return {s: recv} strToLower
+
+fn str_to_ascii_uppercase({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+fn str_to_ascii_lowercase({recv: str}) -> str:
+  return {s: recv} strToLower
+
+fn str_trim({recv: str}) -> str:
+  return {s: recv} strTrimSpace
+
+fn str_trim_start({recv: str}) -> str:
+  var i = 0
+  for i < recv.len and ({s: recv, index: i} strIsSpace):
+    i += 1
+  return {s: recv, lo: i, hi: recv.len} strSlice
+
+fn str_trim_end({recv: str}) -> str:
+  var n = recv.len
+  for n > 0 and ({s: recv, index: n - 1} strIsSpace):
+    n -= 1
+  return {s: recv, lo: 0, hi: n} strSlice
+
+fn str_replace({recv: str, pat: str, to: str}) -> str:
+  return {s: recv, find: pat, repl: to} strReplaceAll
+
+# every piece, the empty ones too (`"a,,b".split(',')` is three)
+fn str_split({recv: str, pat: str}) -> Seq[str]:
+  return {s: recv, sep: pat} strSplitAll
+
+fn str_split_whitespace({recv: str}) -> Seq[str]:
+  return {s: recv} strFields
+
+#: chars
+fn String_chars({recv: str}) -> Seq[str]:
+  return {s: recv} strChars
+
+fn String_repeat({recv: str, n: int}) -> str:
+  return {s: recv, count: n} strRepeat
+
+fn str_lines({recv: str}) -> Seq[str]:
+  return {s: recv} splitLines
+
+#: mutates
+fn String_push_str({recv: str, string: str}) -> str:
+  return recv + string
+
+#: mutates
+fn String_push({recv: str, ch: str}) -> str:
+  return recv + ch
+
+#: mutates
+fn String_clear({recv: str}) -> str:
+  return ""
+
+#: mutates
+fn String_truncate({recv: str, newLen: int}) -> str:
+  if newLen >= recv.len:
+    return recv
+  return {s: recv, lo: 0, hi: newLen} strSlice
+
+
+# --- char: a one-character str ----------------------------------------------------
+# (ASCII: a letter or digit past it is neither here)
+
+fn char_is_ascii_digit({recv: str}) -> bool:
+  return recv >= "0" and recv <= "9"
+
+fn char_is_numeric({recv: str}) -> bool:
+  return {recv: recv} char_is_ascii_digit
+
+fn char_is_ascii_uppercase({recv: str}) -> bool:
+  return recv >= "A" and recv <= "Z"
+
+fn char_is_uppercase({recv: str}) -> bool:
+  return {recv: recv} char_is_ascii_uppercase
+
+fn char_is_ascii_lowercase({recv: str}) -> bool:
+  return recv >= "a" and recv <= "z"
+
+fn char_is_lowercase({recv: str}) -> bool:
+  return {recv: recv} char_is_ascii_lowercase
+
+fn char_is_ascii_alphabetic({recv: str}) -> bool:
+  return ({recv: recv} char_is_ascii_uppercase) or ({recv: recv} char_is_ascii_lowercase)
+
+fn char_is_alphabetic({recv: str}) -> bool:
+  return {recv: recv} char_is_ascii_alphabetic
+
+fn char_is_ascii_alphanumeric({recv: str}) -> bool:
+  return ({recv: recv} char_is_ascii_alphabetic) or ({recv: recv} char_is_ascii_digit)
+
+fn char_is_alphanumeric({recv: str}) -> bool:
+  return {recv: recv} char_is_ascii_alphanumeric
+
+fn char_is_whitespace({recv: str}) -> bool:
+  return {s: recv, index: 0} strIsSpace
+
+fn char_is_ascii_whitespace({recv: str}) -> bool:
+  return {s: recv, index: 0} strIsSpace
+
+#: char
+fn char_to_ascii_uppercase({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+#: char
+fn char_to_ascii_lowercase({recv: str}) -> str:
+  return {s: recv} strToLower
+
+# the digit's value in `radix`, or none
+fn char_to_digit({recv: str, radix: int}) -> int?:
+  let c = {ch: recv} ord
+  var d = 99
+  if c >= 48 and c <= 57:
+    d = c - 48
+  elif c >= 97 and c <= 122:
+    d = c - 87
+  elif c >= 65 and c <= 90:
+    d = c - 55
+  if d >= radix:
+    return none
+  return d
+
+
+# --- Vec, slice ------------------------------------------------------------------
+
+fn Vec_first[T]({recv: Seq[T]}) -> T?:
+  if recv.len == 0:
+    return none
+  return recv[0]
+
+fn Vec_last[T]({recv: Seq[T]}) -> T?:
+  if recv.len == 0:
+    return none
+  return recv[recv.len - 1]
+
+fn Vec_get[T]({recv: Seq[T], index: int}) -> T?:
+  if index < 0 or index >= recv.len:
+    return none
+  return recv[index]
+
+fn Vec_contains[T]({recv: Seq[T], x: T}) -> bool:
+  return {items: recv, value: x} seqContains
+
+#: mutates
+fn Vec_push[T]({recv: Seq[T], value: T}) -> Seq[T]:
+  return recv.push {value: value}
+
+#: mutates
+fn Vec_insert[T]({recv: Seq[T], index: int, element: T}) -> Seq[T]:
+  return {items: recv, index: index, value: element} seqInsert
+
+#: mutates
+fn Vec_clear[T]({recv: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
   return out
+
+#: mutates
+fn Vec_sort[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqSorted
+
+#: mutates
+fn Vec_sort_unstable[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqSorted
+
+#: mutates
+fn Vec_reverse[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqReversed
+
+#: mutates
+fn Vec_extend[T]({recv: Seq[T], iter: Seq[T]}) -> Seq[T]:
+  return {a: recv, b: iter} seqConcat
+
+#: mutates
+fn Vec_extend_from_slice[T]({recv: Seq[T], other: Seq[T]}) -> Seq[T]:
+  return {a: recv, b: other} seqConcat
+
+#: mutates
+fn Vec_truncate[T]({recv: Seq[T], newLen: int}) -> Seq[T]:
+  if newLen >= recv.len:
+    return recv
+  return {items: recv, lo: 0, hi: newLen} seqSlice
+
+# each run of equal elements kept once
+#: mutates
+fn Vec_dedup[T]({recv: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in recv:
+    if out.len == 0 or out[out.len - 1] != x:
+      out = out.push {value: x}
+  return out
+
+#: mutates
+fn Vec_swap[T]({recv: Seq[T], a: int, b: int}) -> Seq[T]:
+  var out = recv
+  let t = out[a]
+  out[a] = out[b]
+  out[b] = t
+  return out
+
+# an iterator's `rev()`: the elements in reverse, the receiver as it was
+fn Vec_rev[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqReversed
+
+fn Vec_join({recv: Seq[str], sep: str}) -> str:
+  return {parts: recv, sep: sep} joinStr
+
+fn Vec_concat({recv: Seq[str]}) -> str:
+  return {parts: recv, sep: ""} joinStr
+
+fn Vec_sum_Ints({recv: Seq[int]}) -> int:
+  return {items: recv} seqSumInt
+
+fn Vec_sum_Floats({recv: Seq[f64]}) -> f64:
+  return {items: recv} seqSumF64
+
+# an iterator's `max()`/`min()`: none when it is empty
+fn Vec_max_Ints({recv: Seq[int]}) -> int?:
+  if recv.len == 0:
+    return none
+  var m = recv[0]
+  for x in recv:
+    if x > m:
+      m = x
+  return m
+
+fn Vec_min_Ints({recv: Seq[int]}) -> int?:
+  if recv.len == 0:
+    return none
+  var m = recv[0]
+  for x in recv:
+    if x < m:
+      m = x
+  return m
+
+
+# --- HashSet, BTreeSet ---------------------------------------------------------
+
+#: mutates
+fn HashSet_insert[T]({recv: Seq[T], value: T}) -> Seq[T]:
+  return {items: recv, value: value} seqAddUnique
+
+#: mutates
+fn BTreeSet_insert[T]({recv: Seq[T], value: T}) -> Seq[T]:
+  return {items: recv, value: value} seqAddSorted
+
+fn HashSet_contains[T]({recv: Seq[T], value: T}) -> bool:
+  return {items: recv, value: value} seqContains
+
+#: mutates
+fn HashSet_remove[T]({recv: Seq[T], value: T}) -> Seq[T]:
+  return {items: recv, value: value} seqRemove
+
+
+# --- HashMap -------------------------------------------------------------------
+
+fn HashMap_get[K, V]({recv: Map[K, V], k: K}) -> V?:
+  let i = {m: recv, key: k} mapIndex
+  if i < 0:
+    return none
+  return recv.values[i]
+
+fn HashMap_contains_key[K, V]({recv: Map[K, V], k: K}) -> bool:
+  return ({m: recv, key: k} mapIndex) >= 0
+
+#: mutates
+fn HashMap_insert[K, V]({recv: Map[K, V], k: K, v: V}) -> Map[K, V]:
+  return {m: recv, key: k, value: v} mapSet
+
+#: mutates
+fn HashMap_remove[K, V]({recv: Map[K, V], k: K}) -> Map[K, V]:
+  return {m: recv, key: k} mapDelete
+
+#: mutates
+fn HashMap_clear[K, V]({recv: Map[K, V]}) -> Map[K, V]:
+  var keys: Seq[K] = []
+  var values: Seq[V] = []
+  return {keys: keys, values: values}
+
+
+# --- integers --------------------------------------------------------------------
+
+fn i64_pow({recv: int, exp: int}) -> int:
+  return {a: recv, n: exp} intPow
+
+# the remainder that is never negative
+fn i64_rem_euclid({recv: int, rhs: int}) -> int:
+  let r = recv % rhs
+  if r < 0:
+    if rhs < 0:
+      return r - rhs
+    return r + rhs
+  return r
+
+fn i64_div_euclid({recv: int, rhs: int}) -> int:
+  let q = recv /i rhs
+  if recv % rhs < 0:
+    if rhs > 0:
+      return q - 1
+    return q + 1
+  return q
+
+fn i64_signum({recv: int}) -> int:
+  if recv > 0:
+    return 1
+  if recv < 0:
+    return -1
+  return 0
+
+fn i64_is_positive({recv: int}) -> bool:
+  return recv > 0
+
+fn i64_is_negative({recv: int}) -> bool:
+  return recv < 0

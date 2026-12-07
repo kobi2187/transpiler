@@ -24,7 +24,6 @@ import sys
 # transpiler writes these modules beside this file)
 import javacompat
 import ktcompat
-import rscompat
 import xlcore
 
 const hashidsSpace = " "
@@ -127,7 +126,7 @@ object Hashids:
     let tmp = self.decode {hash: hash}
     var items: Seq[str] = []
     for it in tmp:
-      let tmp2 = {n: it, base: 16, upper: false} rsRadix
+      let tmp2 = {n: it, base: 16, upper: false} intRadix
       let tmp3 = {recv: tmp2, beginIndex: 1} String_substring
       items = items.push {value: tmp3}
     return {parts: items} jvSeqStr

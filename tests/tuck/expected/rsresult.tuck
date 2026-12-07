@@ -36,7 +36,7 @@ fn parseDigits({s: str}) -> ResultIntParseError:
   if s.len == 0:
     return {v0ParseError: ParseError.Empty} ResultIntParseError.Err
   var n = 0
-  for c in {s: s} strChars:
+  for c in {recv: s} String_chars:
     if (c < "0") or (c > "9"):
       let tmp = {v0: c} ParseError.BadChar
       return {v0ParseError: tmp} ResultIntParseError.Err

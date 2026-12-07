@@ -28,7 +28,7 @@ fn main() [io]:
   {text: {s: "a\"b\n"} rsDebugStr + " " + {items: [1, 2]} rsDebugInts + " " + {items: ["x", "y"]} rsDebugStrs} printLine
   let tmp6 = 3.toStr
   let tmp7 = if tmp6.len > 0 and ({t: tmp6, index: 0} charAt) == "-": tmp6 else: "+" + tmp6
-  {text: {s: 42.toStr, width: 5, fill: " ", side: ">"} rsPad + "|" + {s: 42.toStr, width: 5, fill: " ", side: "<"} rsPad + "|" + {s: "ab", width: 5, fill: " ", side: ">"} rsPad + "|" + {s: "ab", width: 5, fill: " ", side: "^"} rsPad + "|" + {s: (-42).toStr, width: 5} rsZeroPad + "|" + {n: 255, base: 16, upper: false} rsRadix + "|" + {n: 255, base: 16, upper: true} rsRadix + "|" + {n: 5, base: 2, upper: false} rsRadix + "|" + {n: 8, base: 8, upper: false} rsRadix + "|" + ("0x" + {n: 255, base: 16, upper: false} rsRadix) + "|" + tmp7} printLine
+  {text: {s: 42.toStr, width: 5, fill: " ", side: ">"} rsPad + "|" + {s: 42.toStr, width: 5, fill: " ", side: "<"} rsPad + "|" + {s: "ab", width: 5, fill: " ", side: ">"} rsPad + "|" + {s: "ab", width: 5, fill: " ", side: "^"} rsPad + "|" + {s: (-42).toStr, width: 5} rsZeroPad + "|" + {n: 255, base: 16, upper: false} intRadix + "|" + {n: 255, base: 16, upper: true} intRadix + "|" + {n: 5, base: 2, upper: false} intRadix + "|" + {n: 8, base: 8, upper: false} intRadix + "|" + ("0x" + {n: 255, base: 16, upper: false} intRadix) + "|" + tmp7} printLine
   let name = "z"
   {text: name + "=" + 1.toStr + " " + 1.toStr + " " + 2.toStr} printLine
   {text: true.toStr + " " + "'c'" + " " + "c"} printLine

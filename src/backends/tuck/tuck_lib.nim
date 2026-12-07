@@ -124,21 +124,10 @@ proc nimKey(name: string): string =
   ## case (but the first letter's) and underscores ignored.
   name[0] & name[1 .. ^1].replace("_", "").toLowerAscii
 
-proc checkNimNames(lib: Table[string, LibFn]) =
-  ## No two fns one program can see are one name to Nim. A program sees a
-  ## module and what it imports: C#'s `StringBuilder_Append_Str` and Java's
-  ## `StringBuilder_append_Str` never meet.
-  for m in CompatModules:
-    let mods = moduleClosure(m)
-    var seen: Table[string, string]
-    for name, f in lib:
-      if f.isType or f.module notin mods: continue
-      let key = nimKey(name)
-      doAssert key notin seen, "compat fns `" & name & "` and `" & seen.getOrDefault(key) &
-        "` are one name to Nim"
-      seen[key] = name
-
-proc buildLib(): Table[string, LibFn] =
+proc buildLib(): seq[(string, LibFn)] =
+  ## Every declaration of every module, in order. Two modules may declare a
+  ## name (Python's `str` methods and Rust's are both `str_*`): no program
+  ## imports both (checkNimNames).
   var order = 0
   for i, m in CompatModules:
     var tags: seq[string]
@@ -155,19 +144,49 @@ proc buildLib(): Table[string, LibFn] =
         f.order = order
         f.tags = tags
         inc order
-        doAssert name notin result, "compat fn `" & name & "` declared twice"
-        result[name] = f
+        result.add (name, f)
       elif line.startsWith("type "):
         var j = 5
         while j < line.len and line[j] in IdentChars: inc j
-        result[line[5 ..< j]] = LibFn(module: m, isType: true, head: line)
+        result.add (line[5 ..< j], LibFn(module: m, isType: true, head: line))
       if not line.startsWith("#"): tags = @[]
-  checkNimNames(result)
 
-let LibFns*: Table[string, LibFn] = buildLib()
+proc byName(entries: seq[(string, LibFn)]): Table[string, LibFn] =
+  ## A name one module declares, as itself; any, as `module.name`.
+  var seen: Table[string, int]
+  for (name, f) in entries:
+    seen.mgetOrPut(name, 0) += 1
+    doAssert f.module & "." & name notin result, "compat fn `" & name &
+      "` declared twice in " & f.module
+    result[f.module & "." & name] = f
+  for (name, f) in entries:
+    if seen[name] == 1: result[name] = f
+
+let LibEntries*: seq[(string, LibFn)] = buildLib()
+  ## every compat declaration, in module order
+let LibFns*: Table[string, LibFn] = byName(LibEntries)
+  ## by name: a helper the emitter calls (`strSlice`), or `module.name`
+
+proc checkNimNames(entries: seq[(string, LibFn)]) =
+  ## No two fns one program can see are one name to Nim. A program sees a
+  ## module and what it imports: C#'s `StringBuilder_Append_Str` and Java's
+  ## `StringBuilder_append_Str` never meet, nor Python's `str_split` and
+  ## Rust's.
+  for m in CompatModules:
+    let mods = moduleClosure(m)
+    var seen: Table[string, string]
+    for (name, f) in entries:
+      if f.isType or f.module notin mods: continue
+      let key = nimKey(name)
+      doAssert key notin seen, "compat fns `" & name & "` and `" & seen.getOrDefault(key) &
+        "` are one name to Nim"
+      seen[key] = name
+
+checkNimNames(LibEntries)
 
 proc libNames*(): seq[string] =
-  for k in LibFns.keys: result.add k
+  for (k, _) in LibEntries:
+    if k notin result: result.add k
 
 proc libFieldNames*(): seq[string] =
   ## Every name a compat module reads as a field (`f.neg`). Tuck fields and

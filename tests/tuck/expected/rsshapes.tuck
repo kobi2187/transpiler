@@ -78,7 +78,7 @@ fn main() [io]:
   let tmp = {xs: v} sum
   {text: "sum=" + tmp.toStr} printLine
   var counts: Map[str, int] = {keys: [], values: []} Map
-  for w in {s: "a b a c", sep: " "} strSplitAll:
+  for w in {recv: "a b a c", pat: " "} str_split:
     let tmp2 = w
     counts = {m: counts, key: tmp2, value: {m: counts, key: tmp2, zero: 0} mapGet + 1} mapSet
   let tmp3 = {m: counts, key: "a", zero: 0} mapGet
