@@ -571,6 +571,16 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   of "nil", "null", "None", "undefined":
     return ex("none", if expected != nil and expected.kind == tkOpt: expected else: tUnknown)
   else: discard
+  if e.m.sourceLang == "php":
+    # PHP's predefined constants, as on a 64-bit build
+    case src
+    of "PHP_INT_SIZE": return ex("8", tInt)
+    of "PHP_INT_MAX": return ex("9223372036854775807", tInt)
+    of "PHP_INT_MIN": return ex("(-9223372036854775807 - 1)", tInt, fBin, 1)
+    of "PHP_EOL": return ex("\"\\n\"", tStr)
+    of "TRUE": return ex("true", tBool)
+    of "FALSE": return ex("false", tBool)
+    else: discard
   # a unit variant named bare (`use Dir::*`, then `North`)
   let (sti, svi) = e.sumVariantOf(n, expected)
   if sti != nil and sti.genericParams.len == 0 and sti.variants[svi].fields.len == 0:
@@ -1073,7 +1083,27 @@ proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType
     if g.isSome: return g
   case name
   of "print", "println", "echo", "puts":
-    return some(e.printCall("printLine", args))
+    # PHP's `echo` and `print` write their text as it is, newline included
+    return some(e.printCall(if e.m.sourceLang == "php" and name in ["echo", "print"]: "print"
+                            else: "printLine", args))
+  of "count":
+    if e.m.sourceLang == "php" and args.len == 1:
+      return e.builtinCall("len", args, expected, isStmt)
+  of "in_array":
+    if e.m.sourceLang == "php" and args.len >= 2:
+      let xs = e.expr(args[1].argOf)
+      if xs.typ.kind == tkSeq:
+        let v = e.coerce(e.expr(args[0].argOf, xs.typ.elem), xs.typ.elem)
+        return some(e.libCall("seqContains", @[xs, v], tBool))
+  of "extension_loaded":
+    if e.m.sourceLang == "php" and args.len == 1:
+      e.note "`extension_loaded` is false: no PHP extension is available in Tuck"
+      return some(ex("false", tBool))
+  of "intdiv":
+    if e.m.sourceLang == "php" and args.len == 2:
+      let a = e.asOperand(e.coerce(e.expr(args[0].argOf, tInt), tInt), 2, false)
+      let b = e.asOperand(e.coerce(e.expr(args[1].argOf, tInt), tInt), 2, true)
+      return some(ex(a.code & " /i " & b.code, tInt, fBin, 2))
   of "len":
     if args.len == 1:
       let x = e.expr(args[0].argOf)
@@ -3270,6 +3300,13 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       return (if it.wraps(op): e.wrapTo(res, it) else: res)
     ex(e.asOperand(l, prec, false).code & sym & e.asOperand(r, prec, true).code, t, fBin, prec)
   of opPow:
+    # int ** int is an int in Python and PHP (a non-negative exponent)
+    let saved = e.mark
+    let lt = e.expr(n.binaryLeft).typ
+    let rt = e.expr(n.binaryRight).typ
+    e.rewind saved
+    if lt.kind == tkInt and rt.kind == tkInt and e.m.sourceLang in ["python", "php"]:
+      return e.libCall("intPow", @[e.expr(n.binaryLeft, tInt), e.expr(n.binaryRight, tInt)], tInt)
     return e.mathCall("pow", @[n.binaryLeft, n.binaryRight], expected).get
   of opBitAnd, opBitOr, opBitXor, opShiftLeft, opShiftRight, opShiftRightUnsigned:
     e.useImport "bits"
@@ -5257,6 +5294,7 @@ proc stmt(e: Emitter, n: XLangNode) =
     if n.label.isSome: e.note "`continue " & n.label.get & "` treated as plain `continue`: no loop of that label encloses it here"
     e.line "continue"
   of xnkThrowStmt: e.throwStmt(n.throwExpr)
+  of xnkExternal_ThrowExpr: e.throwStmt(n.extThrowExprValue)   # PHP 8 `throw` as a statement
   of xnkRaiseStmt: e.throwStmt(if n.raiseExpr.isSome: n.raiseExpr.get else: nil)
   of xnkTryStmt: e.tryStmt(n)
   of xnkDeferStmt:

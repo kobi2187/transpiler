@@ -15,6 +15,9 @@
 #               `javac` is absent). Its jars are fetched into the parser's
 #               ignored lib/ by its build.sh; the classes are built under the
 #               work dir. The expected output is what `java` prints
+#   NAME.php    PHP, read by src/parsers/php (nikic/php-parser; skipped when
+#               `php` is absent; its vendor/ is installed by `composer install`).
+#               The expected output is what `php` prints
 #   NAME.xljs   XLang JSON as-is, for the source-specific (xnkExternal_*) kinds
 #               no parser that builds here produces; make_lowering_xljs.py
 #               writes lowering.xljs
@@ -141,6 +144,12 @@ to_xljs() {
           cp "$src" "$dir/$name.java"
           java -cp "$jcp" JavaToXLangParser "$dir/$name.java" > "$dir/$name.xljs" \
             2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "Java parse failed"; return 1; } ;;
+    *.php) command -v php >/dev/null 2>&1 || { echo "no php"; return 2; }
+          [ -d "$ROOT/src/parsers/php/vendor" ] \
+            || (cd "$ROOT/src/parsers/php" && composer install -q) > "$dir/parse.log" 2>&1 \
+            || { echo "no PHP parser dependencies (composer install)"; return 2; }
+          php "$ROOT/src/parsers/php/php_to_xlang.php" "$src" > "$dir/$name.xljs" \
+            2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "PHP parse failed"; return 1; } ;;
     *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }
           local rsp; rsp="$(rs_parser)" || { echo "Rust parser build failed"; return 1; }
           cp "$src" "$dir/$name.rs"
@@ -204,7 +213,7 @@ run_case() {
 # --- all cases -----------------------------------------------------------------
 
 echo
-for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.xljs; do
+for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.php "$CASES"/*.xljs; do
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi

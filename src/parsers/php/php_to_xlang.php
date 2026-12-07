@@ -284,7 +284,7 @@ function convertStmt(Node $node): ?array
     }
     // Expression statement
     if ($node instanceof Stmt\Expression) {
-        return convertExpr($node->expr);
+        return convertStmtExpr($node->expr);
     }
     // Return
     if ($node instanceof Stmt\Return_) {
@@ -517,6 +517,21 @@ function convertGroupUse(Stmt\GroupUse $groupUse): array
 // ===========================================================================
 function convertClass(Stmt\Class_ $cls): array
 {
+    // `self::`, `static::` and `parent::` inside it name these classes
+    $savedClass = $GLOBALS['phpClass'] ?? null;
+    $savedParent = $GLOBALS['phpParent'] ?? null;
+    $GLOBALS['phpClass'] = $cls->name !== null ? $cls->name->toString() : null;
+    $GLOBALS['phpParent'] = $cls->extends !== null ? $cls->extends->toString() : null;
+    try {
+        return convertClassBody($cls);
+    } finally {
+        $GLOBALS['phpClass'] = $savedClass;
+        $GLOBALS['phpParent'] = $savedParent;
+    }
+}
+
+function convertClassBody(Stmt\Class_ $cls): array
+{
     $members = [];
     foreach ($cls->stmts as $stmt) {
         $docComments = extractDocComments($stmt);
@@ -710,6 +725,75 @@ function convertEnumCase(Stmt\EnumCase $case): array
 // ===========================================================================
 // Function declaration
 // ===========================================================================
+// ===========================================================================
+// Local declarations: PHP declares a local by assigning it. The first
+// assignment to a name the function has not seen (no parameter, no earlier
+// assignment, no foreach variable) is emitted as an xnkVarDecl.
+// ===========================================================================
+$GLOBALS['phpScopes'] = [];
+
+function enterScope(array $params): void
+{
+    $names = [];
+    foreach ($params as $p) {
+        if ($p->var instanceof Expr\Variable && is_string($p->var->name)) {
+            $names[$p->var->name] = true;
+        }
+    }
+    $GLOBALS['phpScopes'][] = $names;
+}
+
+function scopedBlock(array $params, array $stmts): array
+{
+    enterScope($params);
+    $b = convertBlock($stmts);
+    leaveScope();
+    return $b;
+}
+
+function leaveScope(): void
+{
+    array_pop($GLOBALS['phpScopes']);
+}
+
+/** Records `name` as declared; true when it was not already. */
+function declareLocal(string $name): bool
+{
+    $n = count($GLOBALS['phpScopes']);
+    if ($n === 0 || $name === 'this') return false;
+    if (isset($GLOBALS['phpScopes'][$n - 1][$name])) return false;
+    $GLOBALS['phpScopes'][$n - 1][$name] = true;
+    return true;
+}
+
+/** An expression in statement position: a first assignment declares. */
+function convertStmtExpr(Node\Expr $expr): array
+{
+    if ($expr instanceof Expr\Assign && $expr->var instanceof Expr\Variable &&
+        is_string($expr->var->name) && declareLocal($expr->var->name)) {
+        return [
+            'kind'        => 'xnkVarDecl',
+            'declName'    => $expr->var->name,
+            'declType'    => null,
+            'initializer' => convertExpr($expr->expr),
+        ];
+    }
+    if ($expr instanceof Expr\Assign && $expr->var instanceof Expr\ArrayDimFetch &&
+        $expr->var->dim === null) {
+        // `$xs[] = v`: an append
+        return [
+            'kind'   => 'xnkCallExpr',
+            'callee' => [
+                'kind'       => 'xnkMemberAccessExpr',
+                'memberExpr' => convertExpr($expr->var->var),
+                'memberName' => 'append',
+            ],
+            'args'   => [convertExpr($expr->expr)],
+        ];
+    }
+    return convertExpr($expr);
+}
+
 function convertFunction(Stmt\Function_ $func): array
 {
     $params = [];
@@ -722,7 +806,7 @@ function convertFunction(Stmt\Function_ $func): array
         'funcName'       => $func->name->toString(),
         'params'         => $params,
         'returnType'     => $func->returnType !== null ? convertTypeNode($func->returnType) : null,
-        'body'           => convertBlock($func->stmts),
+        'body'           => scopedBlock($func->params, $func->stmts),
         'isAsync'        => false,
         'funcVisibility' => 'public',
         'funcIsStatic'   => false,
@@ -750,7 +834,7 @@ function convertClassMethod(Stmt\ClassMethod $method): array
     if ($name === '__destruct') {
         return [
             'kind'           => 'xnkDestructorDecl',
-            'destructorBody' => $method->stmts !== null ? convertBlock($method->stmts) : null,
+            'destructorBody' => $method->stmts !== null ? scopedBlock([], $method->stmts) : null,
         ];
     }
 
@@ -760,7 +844,7 @@ function convertClassMethod(Stmt\ClassMethod $method): array
     $isFinal    = (bool)($method->flags & Stmt\Class_::MODIFIER_FINAL);
 
     // Body may be null for abstract methods
-    $body = $method->stmts !== null ? convertBlock($method->stmts) : [
+    $body = $method->stmts !== null ? scopedBlock($method->params, $method->stmts) : [
         'kind'      => 'xnkBlockStmt',
         'blockBody' => [],
     ];
@@ -805,7 +889,7 @@ function convertConstructor(Stmt\ClassMethod $method, array $params): array
         }
     }
 
-    $body = $method->stmts !== null ? convertBlock($method->stmts) : [
+    $body = $method->stmts !== null ? scopedBlock($method->params, $method->stmts) : [
         'kind'      => 'xnkBlockStmt',
         'blockBody' => [],
     ];
@@ -870,7 +954,7 @@ function convertProperty(Stmt\Property $prop): array
     return [
         'kind'             => 'xnkFieldDecl',
         'fieldName'        => $firstProp->name->toString(),
-        'fieldType'        => $prop->type !== null ? convertTypeNode($prop->type) : ['kind' => 'xnkNamedType', 'typeName' => 'mixed'],
+        'fieldType'        => $prop->type !== null ? convertTypeNode($prop->type) : inferredPropertyType($prop, $firstProp->default),
         'fieldInitializer' => $firstProp->default !== null ? convertExpr($firstProp->default) : null,
         'fieldIsStatic'    => false,
         'fieldIsFinal'     => $isReadonly,
@@ -1026,10 +1110,10 @@ function convertFor(Stmt\For_ $forStmt): array
     $init = null;
     if (!empty($forStmt->init)) {
         $init = count($forStmt->init) === 1
-            ? convertExpr($forStmt->init[0])
+            ? convertStmtExpr($forStmt->init[0])
             : [
                 'kind'      => 'xnkBlockStmt',
-                'blockBody' => array_map(fn($e) => convertExpr($e), $forStmt->init),
+                'blockBody' => array_map(fn($e) => convertStmtExpr($e), $forStmt->init),
             ];
     }
 
@@ -1071,6 +1155,10 @@ function convertFor(Stmt\For_ $forStmt): array
 // ===========================================================================
 function convertForeach(Stmt\Foreach_ $forEach): array
 {
+    // the loop's variables are declared by the loop
+    foreach ([$forEach->keyVar, $forEach->valueVar] as $v) {
+        if ($v instanceof Expr\Variable && is_string($v->name)) declareLocal($v->name);
+    }
     $varNode = convertExpr($forEach->valueVar);
 
     // If there's a key, wrap as a tuple
@@ -1714,7 +1802,7 @@ function convertCast(Expr\Cast $cast): array
 function convertFuncCall(Expr\FuncCall $call): array
 {
     $callee = $call->name instanceof Name
-        ? convertNameNode($call->name)
+        ? ['kind' => 'xnkIdentifier', 'identName' => $call->name->toString()]
         : convertExpr($call->name);
 
     return [
@@ -1902,9 +1990,10 @@ function convertNew(Expr\New_ $new): array
             : convertExpr($new->class));
 
     return [
-        'kind'   => 'xnkCallExpr',
-        'callee' => $callee,
-        'args'   => convertArgList($new->args),
+        'kind'          => 'xnkCallExpr',
+        'callee'        => $callee,
+        'args'          => convertArgList($new->args),
+        'isConstructor' => true,
     ];
 }
 
@@ -2070,7 +2159,7 @@ function convertClosure(Expr\Closure $closure): array
         'kind'             => 'xnkLambdaExpr',
         'lambdaParams'     => $params,
         'lambdaReturnType' => $closure->returnType !== null ? convertTypeNode($closure->returnType) : null,
-        'lambdaBody'       => convertBlock($closure->stmts),
+        'lambdaBody'       => scopedBlock(array_merge($closure->params, $closure->uses), $closure->stmts),
     ];
 
     // Track use() variables
@@ -2255,12 +2344,40 @@ function convertTypeNode(Node $type): array
 // ===========================================================================
 function convertNameNode(Name $name): array
 {
-    return ['kind' => 'xnkNamedType', 'typeName' => $name->toString()];
+    return ['kind' => 'xnkNamedType', 'typeName' => nameToString($name)];
 }
 
 function nameToString(Name $name): string
 {
-    return $name->toString();
+    $n = $name->toString();
+    $lower = strtolower($n);
+    if (($lower === 'self' || $lower === 'static') && !empty($GLOBALS['phpClass'])) {
+        return $GLOBALS['phpClass'];
+    }
+    if ($lower === 'parent' && !empty($GLOBALS['phpParent'])) {
+        return $GLOBALS['phpParent'];
+    }
+    return $n;
+}
+
+/** The type of an untyped property: its `@var` tag, else its default's. */
+function inferredPropertyType(Stmt\Property $prop, $default): array
+{
+    $doc = $prop->getDocComment();
+    if ($doc !== null && preg_match('/@var\s+\??([A-Za-z_\\\\][A-Za-z0-9_\\\\]*(\[\])?)\s/', $doc->getText() . ' ', $m)) {
+        $t = ltrim($m[1], '\\');
+        if (str_ends_with($t, '[]')) {
+            return ['kind' => 'xnkArrayType', 'elementType' => ['kind' => 'xnkNamedType', 'typeName' => substr($t, 0, -2)], 'arraySize' => null];
+        }
+        return ['kind' => 'xnkNamedType', 'typeName' => $t];
+    }
+    if ($default instanceof Scalar\String_) return ['kind' => 'xnkNamedType', 'typeName' => 'string'];
+    if ($default instanceof Scalar\LNumber || $default instanceof Scalar\Int_) return ['kind' => 'xnkNamedType', 'typeName' => 'int'];
+    if ($default instanceof Scalar\DNumber || $default instanceof Scalar\Float_) return ['kind' => 'xnkNamedType', 'typeName' => 'float'];
+    if ($default instanceof Expr\ConstFetch && in_array(strtolower($default->name->toString()), ['true', 'false'])) {
+        return ['kind' => 'xnkNamedType', 'typeName' => 'bool'];
+    }
+    return ['kind' => 'xnkNamedType', 'typeName' => 'mixed'];
 }
 
 // ===========================================================================
