@@ -132,17 +132,19 @@ proc flush(e: Emitter) =
   for p in e.pre: e.line(p)
   e.pre.setLen 0
 
-type Mark = tuple[pre: seq[string], lines: int]
+type Mark = tuple[pre: seq[string], lines: int, lifted: int]
 
 proc mark(e: Emitter): Mark =
   ## Where emission stands, so a probe (evaluating an expression only for its
   ## type) can take back everything it emitted: hoisted lines, and lines a
   ## store flushed out (`s.append(x)` used as a receiver).
-  (e.pre, e.lines.len)
+  (e.pre, e.lines.len, e.lifted.len)
 
 proc rewind(e: Emitter, m: Mark) =
+  ## (and the lambdas it lifted: the call site lifts them again)
   e.pre = m.pre
   e.lines.setLen m.lines
+  e.lifted.setLen m.lifted
 
 proc note(e: Emitter, msg: string) =
   if msg notin e.notes: e.notes.add msg
@@ -597,6 +599,14 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
     let s = e.staticTable(c0, src)
     if s.isSome: return s.get
     c0 = c0.outer
+  block:
+    # a class's constant read where the class is not in scope here but was in
+    # the source: a parameter default evaluated at the call site, a lambda
+    # lifted out of its method. Taken when one class alone has it.
+    var found: seq[ConstInfo]
+    for k, c in e.m.classConsts:
+      if k.endsWith("." & src): found.add c
+    if found.len == 1 and src notin e.m.consts: return ex(found[0].name, found[0].typ)
   if e.cls != nil and e.cls.kind == tyEnum:
     # a rich enum's own member, named bare in its methods
     for (s, tn) in e.cls.enumMembers:
@@ -1402,6 +1412,15 @@ proc builtinCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType
         if p.kind != xnkTupleExpr or p.elements.len != 2: return none(Ex)
         entries.add XLangNode(kind: xnkDictEntry, key: p.elements[0], value: p.elements[1])
       return some(e.mapLiteral(XLangNode(kind: xnkMapLiteral, entries: entries), expected))
+  of "toHexString", "toOctalString", "toBinaryString":
+    if e.m.sourceLang in JvmLangs and args.len == 1:
+      # `Long.toHexString(n)`, of a non-negative n
+      let base = case name
+                 of "toHexString": "16"
+                 of "toOctalString": "8"
+                 else: "2"
+      return some(e.libCall("rsRadix", @[e.expr(args[0].argOf, tInt), ex(base, tInt),
+                                         ex("false", tBool)], tStr))
   of "in_array":
     if e.m.sourceLang == "php" and args.len >= 2:
       let xs = e.expr(args[1].argOf)
@@ -2756,6 +2775,191 @@ proc optPanic(e: Emitter, msg: Ex): seq[string] =
   e.markIo()
   @["{text: " & e.asPayload(msg).code & "} printError", "{code: 101} exit"]
 
+# --- Kotlin's standard library ----------------------------------------------------
+# What jvMethod (Java's) does not cover: the collection operations that take
+# a lambda (`map`, `any`, `filter`, ...), written as comprehensions, the
+# conversions (`toInt`, `toSet`, `joinToString`), an iterator as the list
+# it has left, `also`, and a regex that is one character class.
+
+proc blockValue(n: XLangNode): XLangNode
+
+const KtMutators = ["next"]   ## an iterator's `next` consumes it (ktMethod)
+
+proc lambdaParts(n: XLangNode): (XLangNode, XLangNode) =
+  ## A one-parameter lambda's parameter (an identifier) and its body's value.
+  if n.isNil or n.kind != xnkLambdaExpr or n.lambdaParams.len != 1: return (nil, nil)
+  let v = blockValue(n.lambdaBody)
+  if v.isNil: return (nil, nil)
+  (ident(n.lambdaParams[0].paramName), v)
+
+proc ktComp(iter, v, value, test: XLangNode): XLangNode =
+  ## `[value for v in iter if test]`
+  XLangNode(kind: xnkExternal_Comprehension, extCompExpr: value,
+            extCompFors: @[XLangNode(kind: xnkCompFor, vars: @[v], iter: iter)],
+            extCompIf: if test.isNil: @[] else: @[test])
+
+proc ktMethod(e: Emitter, base: XLangNode, name: string, args: seq[XLangNode],
+              isStmt: bool): Option[Ex] =
+  ## Kotlin's own methods; none when `name` on this receiver is not one.
+  let n = args.len
+  let lam = if n == 1 and args[0].argOf.kind == xnkLambdaExpr: args[0].argOf else: nil
+  let (lv, lbody) = lambdaParts(lam)
+  case name
+  of "map", "filter", "any", "all", "none", "count", "sumOf":
+    if lv.isNil: return none(Ex)
+    let xs = e.asSeq(e.expr(base))
+    if xs.typ.kind != tkSeq: return none(Ex)
+    let it = e.hoist(xs)
+    e.scopes[^1][" " & it.code] = Local(name: it.code, typ: it.typ)
+    let src = ident(" " & it.code)
+    case name
+    of "map": return some(e.comprehension(ktComp(src, lv, lbody, nil)))
+    of "sumOf":
+      let c = e.comprehension(ktComp(src, lv, lbody, nil))
+      return some(e.libCall(if c.typ.elem.kind == tkFloat: "seqSumF64" else: "seqSumInt",
+                            @[c], c.typ.elem))
+    of "filter": return some(e.comprehension(ktComp(src, lv, lv, lbody)))
+    else:
+      # how many pass (fail, for `all`): every element is tested, as the
+      # predicate is read as pure
+      let test = if name == "all":
+                   XLangNode(kind: xnkUnaryExpr, unaryOp: opNot, unaryOperand: lbody)
+                 else: lbody
+      let c = e.comprehension(ktComp(src, lv, lv, test))
+      e.useImport "seq"
+      let len = c.code & ".len"
+      case name
+      of "count": return some(ex(len, tInt, fChain))
+      of "any": return some(ex(len & " > 0", tBool, fBin, 0))
+      else: return some(ex(len & " == 0", tBool, fBin, 0))   # all, none
+  of "forEach":
+    if lv.isNil or not isStmt: return none(Ex)
+    e.stmt(XLangNode(kind: xnkForeachStmt, foreachVar: lv, foreachIter: base,
+                     foreachBody: lam.lambdaBody))
+    return some(ex("", tVoid))
+  of "also", "apply":
+    # `x.also { ... }`: the block runs with `it` (`this`) bound to x, and the
+    # value is x (`a[i] = a[j].also { a[j] = a[i] }` swaps)
+    if lam.isNil or lam.lambdaParams.len > 1: return none(Ex)
+    let x = e.hoist(e.expr(base))
+    e.flush()
+    e.pushScope()
+    if lam.lambdaParams.len == 1:
+      e.scopes[^1][lam.lambdaParams[0].paramName] = Local(name: x.code, typ: x.typ)
+    e.emitStmts(lam.lambdaBody)
+    e.popScope()
+    return some(x)
+  else: discard
+  let recv = e.expr(base)
+  let t = recv.typ
+  case name
+  of "toSet", "toHashSet", "toMutableSet", "distinct", "toSortedSet":
+    if n == 0 and t.kind in {tkStr, tkSeq}:
+      let xs = e.asSeq(recv)
+      var st = seqOf(xs.typ.elem)
+      st.name = if name == "toSortedSet": "sortedset" elif name == "distinct": "" else: "set"
+      var u = e.libCall("seqUnique", @[xs], st)
+      if name == "toSortedSet": u = e.libCall("seqSorted", @[u], st)
+      return some(u)
+  of "toList", "toMutableList", "asList", "toLongArray", "toIntArray", "toCharArray",
+     "toTypedArray", "iterator", "asSequence", "toCollection":
+    if n == 0 and t.kind in {tkStr, tkSeq}:
+      # an iterator is the list of what it has yet to give
+      var xs = e.asSeq(recv)
+      xs.typ = seqOf(xs.typ.elem)
+      return some(xs)
+  of "intersect", "subtract", "minus", "union", "plus":
+    if n == 1 and t.kind == tkSeq and args[0].argOf.kind != xnkLambdaExpr:
+      let other = e.asSeq(e.expr(args[0].argOf))
+      if other.typ.kind == tkSeq:
+        if name in ["union", "plus"]:
+          let c = e.libCall("seqConcat", @[recv, other], t)
+          return some(if name == "union": e.libCall("seqUnique", @[c], t) else: c)
+        # every element of the receiver the other has (has not), as a set
+        let a = e.hoist(recv)
+        let b = e.hoist(other)
+        e.scopes[^1][" " & a.code] = Local(name: a.code, typ: a.typ)
+        e.scopes[^1][" " & b.code] = Local(name: b.code, typ: b.typ)
+        let v = ident(" ktElem")
+        let test = XLangNode(kind: xnkBinaryExpr, binaryLeft: v, binaryRight: ident(" " & b.code),
+                             binaryOp: if name == "intersect": opIn else: opNotIn)
+        var c = e.comprehension(ktComp(ident(" " & a.code), v, v, test))
+        c.typ = t
+        return some(c)
+  of "joinToString":
+    if n <= 1 and t.kind == tkSeq:
+      var xs = recv
+      if xs.typ.elem.kind != tkStr: xs = e.libCall("seqStrs", @[xs], seqOf(tStr))
+      let sep = if n == 1: e.asPayload(e.expr(args[0].argOf, tStr)) else: ex("\", \"", tStr)
+      e.useImport "str"
+      return some(ex("{parts: " & e.asPayload(xs).code & ", sep: " & sep.code & "} joinStr",
+                     tStr, fCall))
+  of "sum":
+    if n == 0 and t.kind == tkSeq and t.elem.kind in {tkInt, tkFloat}:
+      return some(e.libCall(if t.elem.kind == tkInt: "seqSumInt" else: "seqSumF64", @[recv], t.elem))
+  of "first", "last":
+    if n == 0 and t.kind in {tkStr, tkSeq}:
+      let xs = e.asReceiver(e.hoist(e.asSeq(recv)))
+      e.useImport "seq"
+      let i = if name == "first": "0" else: xs.code & ".len - 1"
+      return some(ex(xs.code & "[" & i & "]", if t.kind == tkStr: tStr else: t.elem, fChain))
+  of "isNotEmpty", "isEmpty":
+    if n == 0 and t.kind in {tkStr, tkSeq, tkMap}:
+      let l = if t.kind == tkStr: ex(e.asReceiver(recv).code & ".len", tInt, fChain)
+              else: ex(e.asReceiver(e.asSeq(recv)).code & ".len", tInt, fChain)
+      if t.kind != tkStr: e.useImport "seq"
+      return some(ex(l.code & (if name == "isEmpty": " == 0" else: " > 0"), tBool, fBin, 0))
+  of "hasNext":
+    if n == 0 and t.kind == tkSeq:
+      e.useImport "seq"
+      return some(ex(e.asReceiver(recv).code & ".len > 0", tBool, fBin, 0))
+  of "next":
+    if n == 0 and t.kind == tkSeq:
+      # the iterator's first element; the iterator is what is left after it
+      let v = e.hoist(ex(e.asReceiver(recv).code & "[0]", t.elem, fChain))
+      let rest = e.libCall("seqSlice", @[recv, ex("1", tInt),
+                                         ex(e.asReceiver(recv).code & ".len", tInt, fChain)], t)
+      let place = e.assignTarget(base)
+      e.flush()
+      e.line place.code & " = " & rest.code
+      return some(v)
+  of "toInt", "toLong", "toShort", "toByte", "code":
+    if n == 0:
+      case t.kind
+      of tkStr:   # a Char: its code
+        e.useImport "str"
+        return some(ex("{ch: " & e.asPayload(recv).code & "} ord", tInt, fCall))
+      of tkFloat: return some(ex(e.asReceiver(recv).code & " ~int", tInt, fUnary))
+      of tkInt: return some(recv)
+      else: discard
+  of "toDouble", "toFloat":
+    if n == 0 and t.kind in {tkInt, tkFloat}: return some(e.coerce(recv, tFloat))
+  of "pow":
+    if n == 1 and t.kind in {tkInt, tkFloat}:
+      e.useImport "math"
+      let a = e.asPayload(e.coerce(recv, tFloat))
+      let b = e.asPayload(e.coerce(e.expr(args[0].argOf, tFloat), tFloat))
+      return some(ex("{base: " & a.code & ", exp: " & b.code & "} pow", tFloat, fCall))
+  of "toRegex", "Regex":
+    if n == 0 and t.kind == tkStr:
+      # a pattern that is one character class, `"[$chars]"`: those characters
+      let b = base
+      if b.kind == xnkBinaryExpr and b.binaryOp in {opAdd, opConcat} and
+         b.binaryLeft.kind == xnkBinaryExpr and b.binaryLeft.binaryOp in {opAdd, opConcat} and
+         b.binaryLeft.binaryLeft.kind == xnkStringLit and
+         b.binaryLeft.binaryLeft.literalValue == "[" and
+         b.binaryRight.kind == xnkStringLit and b.binaryRight.literalValue == "]":
+        var chars = e.expr(b.binaryLeft.binaryRight, tStr)
+        chars.typ = TType(kind: tkStr, name: "charclass")
+        return some(chars)
+  of "replace":
+    if n == 2 and t.kind == tkStr:
+      let pat = e.expr(args[0].argOf)
+      if pat.typ.kind == tkStr and pat.typ.name == "charclass":
+        return some(e.libCall("strReplaceAnyOf", @[recv, pat, e.expr(args[1].argOf, tStr)], tStr))
+  else: discard
+  none(Ex)
+
 proc rsOptMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option[Ex] =
   ## Rust's `Option<T>` methods on a Tuck `T?`.
   let el = recv.typ.elem
@@ -3338,6 +3542,11 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       let r = e.rsMethod(base, name, args, expected, isStmt)
       if r.isSome: return r.get
       e.rewind saved   # not one of std's: the receiver is read again below
+    if e.m.sourceLang == "kotlin":
+      let saved = e.mark
+      let k = e.ktMethod(base, name, args, isStmt)
+      if k.isSome: return k.get
+      e.rewind saved
     # a method of a known receiver
     let recv = e.expr(base)
     let rti = e.m.userType(recv.typ)
@@ -3477,6 +3686,15 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
           return ex(s.name & "." & s.variants[i].name, named(s.name), fChain)
         return e.hole("variant " & name & " as a fn value", expected)
     else: discard
+  if e.m.sourceLang == "kotlin" and name in ["indices", "lastIndex"]:
+    let saved = e.mark
+    let x = e.expr(base)
+    if x.typ.kind in {tkSeq, tkStr}:
+      e.useImport "seq"
+      let l = ex(e.asReceiver(x).code & ".len", tInt, fChain)
+      if name == "lastIndex": return ex(l.code & " - 1", tInt, fBin, 1)
+      return e.libCall("seqIota", @[l], seqOf(tInt))
+    e.rewind saved
   let dn = dottedName(base)
   if dn.len > 0 and e.lookup(dn.split('.')[0]).isNone and ti.isNil and
      not (e.inMember and e.cls.findField(dn.split('.')[0]) >= 0):
@@ -4638,6 +4856,13 @@ proc fieldsOf(e: Emitter, rhs: XLangNode, count: int): seq[XLangNode] =
     else:
       e.rewind saved
   if v.typ.isNil: v = e.expr(rhs)
+  let ti = e.m.userType(v.typ)
+  if e.m.sourceLang == "kotlin" and ti != nil and ti.kind == tyObject and ti.fields.len >= count:
+    # Kotlin's `val (a, b) = obj`: a data class's componentN, its fields in order
+    let t = e.bindTemp(v)
+    for f in ti.fields[0 ..< count]:
+      result.add XLangNode(kind: xnkMemberAccessExpr, memberExpr: t, memberName: f.src)
+    return
   if v.typ.kind != tkRecord or v.typ.fields.len != count:
     e.rewind saved
     return
@@ -6206,6 +6431,8 @@ proc newEmitter*(m: Model): Emitter =
     for n in RsMutators: result.mutators.incl n   # rsMethod
   if m.sourceLang in JvmLangs:
     for n in JvMutators: result.mutators.incl n   # jvMethod
+  if m.sourceLang == "kotlin":
+    for n in KtMutators: result.mutators.incl n   # ktMethod
 
 proc mainFn(m: Model): FnInfo =
   for f in m.fns.getOrDefault("main", @[]) & m.fns.getOrDefault("Main", @[]):

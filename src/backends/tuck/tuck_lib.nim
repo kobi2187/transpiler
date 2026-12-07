@@ -1043,6 +1043,18 @@ fn pyReprStrs({items: Seq[str]}) -> str:
   for x in items:
     parts = parts.push {value: "'" + x + "'"}
   return "[" + ({parts: parts, sep: ", "} joinStr) + "]"""", [], ["str", "seq"]),
+  # every character of `s` that is one of `chars` replaced by `repl`
+  # (Kotlin's `s.replace("[$chars]".toRegex(), repl)`)
+  "strReplaceAnyOf": lib("""
+fn strReplaceAnyOf({s: str, chars: str, repl: str}) -> str:
+  let set = {s: chars} strChars
+  var out = ""
+  for c in ({s: s} strChars):
+    if {items: set, value: c} seqContains:
+      out = out + repl
+    else:
+      out = out + c
+  return out""", ["strChars", "seqContains"]),
 }.toTable
 
 proc libNames*(): seq[string] =
