@@ -140,6 +140,14 @@ The header of each file lists the ones it hit.
 | C# `StringBuilder` | a `str`, its text so far: `new StringBuilder(s)` is `s`, `Append(x)` is `sb = sb + x`, `AppendLine`, `Clear`, `ToString()` and `Length`. |
 | C# `List<T>`, `Dictionary<K, V>` | a `Seq` and a `Map`: `new List<T>()` is `[]` and a collection initializer a list literal. `Add`, `Insert`, `RemoveAt`, `Remove`, `AddRange`, `Clear`, `Sort`, `Reverse` assign the receiver its new value; `Contains`, `IndexOf`, `Count`. On a dictionary: `ContainsKey`, `Add`, `Remove`, `Clear`, `Count`, `Keys`, `Values`, `d[k]`. `Sort` on strings is ordinal where .NET's default compares by culture. |
 | C# interface properties | `string Name { get; }` in an interface is a getter fn the implementing objects define (`fn name`), as a computed property in an object is; a setter adds `setName`. An object that implements one with an auto-property (a field) does not satisfy the interface (reported). |
+| Rust `println!`, `print!`, `eprintln!`, `format!` | the format string is read at emit time into a concatenation: `{}`, `{0}`, `{name}` (a captured local or a `name = v` argument), `{{`/`}}`, and the spec `[[fill]align][+][#][0][width][.prec][type]`. Numbers align right and text left by default; `^` puts the odd space on the right; `{:05}` pads after the sign; `{:x}`, `{:X}`, `{:b}`, `{:o}`, `{:#x}`, `{:+}`; a precision on a `str` keeps that many chars. `eprint!` writes a newline after its text. |
+| Rust text of an `f64` | `{}` never uses an exponent and drops `.0` (`7`, `0.00001`, `1000…0`), `{:?}` switches to `1e16` / `1.25e-5` and keeps `7.0`, both from the shortest round-trip digits; `inf`, `NaN`, `-0`. `{:.N}` rounds the exact binary value half to even, as Rust does (`{:.2}` of 0.125 is `0.12`, of 2.675 `2.67`; `{:.0}` of 2.5 is `2`, and of 1e300 every digit of the double): the value is expanded to its exact decimal digits first (`floatExact`). |
+| Rust `{:?}` | a `str` quoted with Rust's escapes, a char literal single-quoted, a list `[1, 2]` / `["x", "y"]`, floats as above. A `str`'s and a char's Debug ignore width, as Rust's do. A `char` that is not a literal is a one-char `str` by then, so it prints double-quoted; a padded list (`{:5?}`, which Rust pads per element) is a `pending` stub. |
+| Rust `String`, `Vec`, `HashMap` methods | `String::from`/`new`, `push_str`, `push`, `len`, `is_empty`, `contains`, `starts_with`, `ends_with`, `to_uppercase`/`to_lowercase` (ASCII), `trim`, `replace`, `split`, `split_whitespace`, `chars`, `bytes`, `lines`, `repeat`; `Vec::new`/`with_capacity`, `vec![x; n]`, `push`, `pop`, `insert`, `remove`, `truncate`, `clear`, `sort`, `reverse`, `extend`, `contains`, `join`, `iter().sum()`; `HashMap`/`BTreeMap::new`, `insert`, `remove`, `contains_key`, `get(k).unwrap()` / `unwrap_or(d)`, `m[k]`, `keys`, `values`, and `*m.entry(k).or_insert(v) += x`. `iter`, `into_iter`, `collect`, `clone`, `cloned` are their collection. `Option<T>` is read as `T`: `v.pop()` of an empty list, and `m.get(k).unwrap()` of an absent key, give the zero value where Rust has `None` or panics (reported). Keys iterate in insertion order, where a `HashMap`'s order is unspecified and a `BTreeMap`'s sorted. |
+| Rust `&mut T` parameters | as Go's pointer parameters: a fn that writes through one returns it, and each call assigns it back (`take_last(&mut v)`). |
+| Rust `panic!`, `assert!`, `assert_eq!` | the message to stderr and exit 101, Rust's panic status; `unreachable!`, `todo!`, `unimplemented!` the same. |
+| numeric limits and IEEE values | `f64::NAN`, `f64::INFINITY`, `i32::MAX`, `u8::MAX`, ... (Rust), `double.NaN`, `int.MaxValue`, `double.Epsilon` (C#), `Integer.MAX_VALUE`, `Double.MIN_VALUE` (Java), `math.MaxInt64`, `math.SmallestNonzeroFloat64` (Go): literals, each with its own language's meaning (Rust's `f64::MIN` is the most negative double, Java's `MIN_VALUE` the smallest positive one; Rust's `EPSILON` is the gap above 1, C#'s the smallest subnormal). NaN and infinity have no Tuck literal and are computed (`f64Nan`, `f64Inf`). `u64::MAX` does not fit Tuck's `int` and stays a stub. |
+| casts to and from a char | where a char is a one-char `str` (every source but Go), `65 as char` / `(char)65` is the char with that code and `c as u32` the code of `c`. |
 | generics, async, LINQ, comprehensions, events, ... | not lowered: each value becomes a `pending` stub (`untranslatedX`) and the construct is reported |
 
 A `pending` fn checks and builds. `tuck ch` lists every one. When a stub is
@@ -156,17 +164,25 @@ end to end:
 3. `tuck b`
 4. run, comparing stdout and the exit code with `expected/NAME.out`
 
-The cases come in four forms: XLang text (`.xlang`), Go (`.go`), C# (`.cs`,
+The cases come in five forms: XLang text (`.xlang`), Go (`.go`), C# (`.cs`,
 through the Roslyn parser, built from a copy of its sources so its tracked
-`obj/` is untouched), and raw `.xljs` for source-specific kinds no parser
+`obj/` is untouched), Rust (`.rs`, through the `syn` parser, built into
+`$CARGO_TARGET_DIR` when set and the work directory otherwise, never into the
+tracked `target/`), and raw `.xljs` for source-specific kinds no parser
 produces.
 `make_lowering_xljs.py` writes the raw one. `--bless` rewrites the expected
 files, and their diff is the review of an emitter change.
 
 The script needs `nim` on PATH. For stages 2-4 it uses the Tuck compiler from
 `$TUCK`, else `tuck` on PATH, else `../tuck/tuck`; without one those stages
-SKIP. Go cases need `go`, C# cases `dotnet`. The expected output of every Go
-and C# case is the source program's own output, byte for byte.
+SKIP. Go cases need `go`, C# cases `dotnet`, Rust cases `cargo`. The expected
+output of every Go, C# and Rust case is the source program's own output
+(`go run`, `dotnet run`, a `rustc` build), byte for byte; `--bless` writes
+what the Tuck build prints, so a blessed `.out` is checked against the source
+program's before it is committed. `rsformat.rs` holds the float layouts and
+roundings above; the `{:.N}` rounding was also compared with rustc on 310
+lines of random doubles (random bit patterns, binary ties, precisions 0 to
+20), all identical.
 
 ## Tuck compiler defects worked around
 
@@ -207,6 +223,10 @@ These limit what reaches the backend from real sources; none is the backend's.
   initializers were untyped, `var` locals had no type (the semantic model now
   supplies one), and return, parameter, foreach, cast and other written types
   were raw text (`"List<string>"`) rather than type nodes.
+- Rust: rewritten alongside this backend to write the schema (see its
+  README). Since then, `self` inside a method folded into its struct arrives
+  as `xnkThisExpr`, the receiver, rather than as a name: it read as an
+  unknown module (`self.items.len()` became an external call).
 - Python: function bodies arrive empty.
 - TypeScript: `typescript_json_to_xlang.nim` does not compile
   (`convertTypeParameter` is undeclared).

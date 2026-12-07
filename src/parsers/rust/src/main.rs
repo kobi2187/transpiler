@@ -40,7 +40,7 @@
 
 use quote::ToTokens;
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -95,6 +95,20 @@ fn with_self<T>(ty: Option<String>, f: impl FnOnce() -> T) -> T {
     let prev = SELF_TYPE.with(|s| s.replace(ty));
     let r = f();
     SELF_TYPE.with(|s| *s.borrow_mut() = prev);
+    r
+}
+
+thread_local! {
+    /// Inside a method folded into its struct, where `self` is the receiver
+    /// (`xnkThisExpr`) rather than a parameter.
+    static SELF_IS_THIS: Cell<bool> = Cell::new(false);
+}
+
+/// Runs `f` with `self` read as the receiver when `this` is true.
+fn with_this<T>(this: bool, f: impl FnOnce() -> T) -> T {
+    let prev = SELF_IS_THIS.with(|s| s.replace(this));
+    let r = f();
+    SELF_IS_THIS.with(|s| s.set(prev));
     r
 }
 
@@ -387,7 +401,7 @@ fn convert_impl_member(item: &ImplItem) -> Option<Value> {
                 "methodName": sig.ident.to_string(),
                 "mparams": method_params(sig),
                 "mreturnType": convert_return_type(&sig.output),
-                "mbody": fn_body(&f.block, has_ret),
+                "mbody": with_this(has_self(sig), || fn_body(&f.block, has_ret)),
                 "methodIsAsync": sig.asyncness.is_some(),
                 "methodIsStatic": !has_self(sig),
                 "methodIsPublic": !matches!(f.vis, Visibility::Inherited),
@@ -456,7 +470,7 @@ fn convert_trait(t: &ItemTrait) -> Value {
             // a default method's body is kept, though an interface holds
             // signatures only: a target decides what to do with it
             let body = match &f.default {
-                Some(b) => fn_body(b, has_return(&sig.output)),
+                Some(b) => with_this(has_self(sig), || fn_body(b, has_return(&sig.output))),
                 None => block(vec![]),
             };
             Some(json!({
@@ -906,7 +920,11 @@ fn range_value(r: &ExprRange) -> Option<Value> {
 
 fn convert_path_expr(p: &Path) -> Value {
     let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
-    let mut v = ident(&resolve_self(&segs[0]));
+    let mut v = if segs[0] == "self" && SELF_IS_THIS.with(|s| s.get()) {
+        json!({"kind": "xnkThisExpr"})
+    } else {
+        ident(&resolve_self(&segs[0]))
+    };
     for s in &segs[1..] {
         v = member(v, s);
     }

@@ -661,6 +661,8 @@ proc toStr(e: Emitter, x: Ex): Ex =
     return e.libCall("u64Str", @[x], tStr)   # its unsigned value
   if x.typ.kind == tkSeq and e.m.sourceLang == "go":
     return e.libCall("fmtSeq", @[x], tStr)   # `[1 2 3]`, as fmt prints a slice
+  if e.m.sourceLang == "rust" and x.typ.kind == tkFloat:
+    return e.libCall("rsFloatStr", @[x], tStr)   # Display: `7`, never `1e20`
   if e.m.sourceLang == "csharp":
     # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
     if x.typ.kind == tkFloat: return e.libCall("csFloatStr", @[x], tStr)
@@ -895,6 +897,248 @@ proc concat(e: Emitter, parts: seq[Ex]): Ex =
 proc runeText(e: Emitter, x: Ex): Ex =
   ## Go `string(r)`: the UTF-8 text of code point `r`.
   e.libCall("strFromRune", @[x], tStr)
+
+# --- Rust's format strings ------------------------------------------------------
+# `format!`, `println!` and the rest take a literal format: `{}` (Display),
+# `{:?}` (Debug), positional `{0}`, named `{x}` (a captured local or a
+# `name = value` argument), and the spec `[[fill]align][+][#][0][width][.prec]
+# [type]`. Each piece becomes a str, the whole a concatenation.
+
+type RsSpec = object
+  fill: string
+  align: string     ## "", "<", ">", "^"
+  plus, alt, zero: bool
+  width: int        ## -1: none
+  prec: int         ## -1: none
+  kind: string      ## "", "?", "x", "X", "b", "o", "e"
+
+proc parseRsSpec(spec: string): RsSpec =
+  result = RsSpec(fill: " ", width: -1, prec: -1)
+  var i = 0
+  if spec.len >= 2 and spec[1] in {'<', '>', '^'}:
+    result.fill = $spec[0]
+    result.align = $spec[1]
+    i = 2
+  elif spec.len >= 1 and spec[0] in {'<', '>', '^'}:
+    result.align = $spec[0]
+    i = 1
+  if i < spec.len and spec[i] == '+':
+    result.plus = true
+    inc i
+  if i < spec.len and spec[i] == '#':
+    result.alt = true
+    inc i
+  if i < spec.len and spec[i] == '0':
+    result.zero = true
+    inc i
+  var w = ""
+  while i < spec.len and spec[i] in Digits:
+    w.add spec[i]
+    inc i
+  if w.len > 0: result.width = parseInt(w)
+  if i < spec.len and spec[i] == '.':
+    inc i
+    var p = ""
+    while i < spec.len and spec[i] in Digits:
+      p.add spec[i]
+      inc i
+    if p.len > 0: result.prec = parseInt(p)
+  result.kind = spec[i .. ^1]
+
+proc rsDebug(e: Emitter, x: Ex): Ex =
+  ## `{:?}`: strs quoted, floats as `7.0` / `1e16`, lists bracketed.
+  case x.typ.kind
+  of tkStr: e.libCall("rsDebugStr", @[x], tStr)
+  of tkFloat: e.libCall("rsFloatDebug", @[x], tStr)
+  of tkInt, tkBool: e.toStr(x)
+  of tkSeq:
+    case x.typ.elem.kind
+    of tkStr: e.libCall("rsDebugStrs", @[x], tStr)
+    of tkFloat: e.libCall("rsDebugFloats", @[x], tStr)
+    of tkInt, tkBool: e.libCall("rsDebugInts", @[x], tStr)
+    else: e.hole("{:?} of " & $x.typ, tStr)
+  else: e.hole("{:?} of " & $x.typ, tStr)
+
+proc rsDebugChar(c: string): string =
+  ## `{:?}` of a char literal: single-quoted, `'` and `\` escaped, `"` not
+  case c
+  of "'": "'\\''"
+  of "\\": "'\\\\'"
+  of "\n": "'\\n'"
+  of "\t": "'\\t'"
+  of "\r": "'\\r'"
+  of "\0": "'\\0'"
+  else: "'" & c & "'"
+
+proc rsFormatValue(e: Emitter, x: Ex, sp: RsSpec, charLit = none(string)): Ex =
+  ## `charLit`: the argument is this char literal (a char is a `str` once
+  ## mapped, so only a literal can still be told apart)
+  var s: Ex
+  case sp.kind
+  of "?":
+    # a str's and a char's Debug write their quoted text and ignore width and
+    # precision; a list's pass both down to each element
+    if charLit.isSome: return ex(tuckString(rsDebugChar(charLit.get)), tStr)
+    if x.typ.kind == tkStr: return e.rsDebug(x)
+    if x.typ.kind == tkSeq and (sp.width >= 0 or sp.prec >= 0):
+      return e.hole("{:" & $sp.width & "?} of a list (Rust pads each element)", tStr)
+    s = if x.typ.kind == tkFloat and sp.prec >= 0:
+          e.libCall("rsFloatFixed", @[x, ex($sp.prec, tInt)], tStr)
+        else: e.rsDebug(x)
+  of "x", "X", "b", "o":
+    let base = case sp.kind
+      of "x", "X": "16"
+      of "b": "2"
+      else: "8"
+    s = e.libCall("rsRadix", @[e.coerce(x, tInt), ex(base, tInt),
+                               ex(if sp.kind == "X": "true" else: "false", tBool)], tStr)
+    if sp.alt:
+      let prefix = case sp.kind
+        of "x", "X": "0x"
+        of "b": "0b"
+        else: "0o"
+      s = e.concat(@[ex(tuckString(prefix), tStr), s])
+    e.note "{:" & sp.kind & "} formats a non-negative value (a negative one prints its magnitude)"
+  of "":
+    if x.typ.kind == tkFloat and sp.prec >= 0:
+      s = e.libCall("rsFloatFixed", @[x, ex($sp.prec, tInt)], tStr)
+    elif x.typ.kind == tkStr and sp.prec >= 0:
+      # a str's precision is its most chars
+      s = e.libCall("rsTruncate", @[x, ex($sp.prec, tInt)], tStr)
+    else:
+      s = e.toStr(x)
+  else:
+    return e.hole("format {:" & sp.kind & "}", tStr)
+  if sp.plus and x.typ.kind in {tkInt, tkFloat}:
+    let v = e.hoist(s)
+    s = ex("if " & v.code & ".len > 0 and ({t: " & v.code & ", index: 0} charAt) == \"-\": " &
+           v.code & " else: \"+\" + " & v.code, tStr, fIf)
+    s = e.hoist(s)
+  if sp.width >= 0:
+    if sp.zero and x.typ.kind in {tkInt, tkFloat}:
+      s = e.libCall("rsZeroPad", @[s, ex($sp.width, tInt)], tStr)
+    else:
+      let align = if sp.align.len > 0: sp.align
+                  elif x.typ.kind in {tkInt, tkFloat}: ">"
+                  else: "<"
+      s = e.libCall("rsPad", @[s, ex($sp.width, tInt), ex(tuckString(sp.fill), tStr),
+                               ex(tuckString(align), tStr)], tStr)
+  s
+
+proc rsFormat(e: Emitter, args: seq[XLangNode]): Ex =
+  ## The text `format!(args)` builds.
+  if args.len == 0: return ex("\"\"", tStr)
+  if args[0].argOf.kind != xnkStringLit:
+    return e.hole("format string that is not a literal", tStr)
+  let f = args[0].argOf.literalValue
+  var positional: seq[XLangNode]
+  var named: Table[string, XLangNode]
+  for a in args[1 .. ^1]:
+    let v = a.argOf
+    if v.kind == xnkAsgn and v.asgnLeft.kind == xnkIdentifier:
+      named[v.asgnLeft.identName] = v.asgnRight
+    else:
+      positional.add v
+  var parts: seq[Ex]
+  var lit = ""
+  var next = 0
+  var i = 0
+  while i < f.len:
+    let c = f[i]
+    if c == '{' and i + 1 < f.len and f[i + 1] == '{':
+      lit.add '{'
+      i += 2
+    elif c == '}' and i + 1 < f.len and f[i + 1] == '}':
+      lit.add '}'
+      i += 2
+    elif c == '{':
+      let close = f.find('}', i)
+      if close < 0: return e.hole("format string " & f, tStr)
+      let inner = f[i + 1 ..< close]
+      let colon = inner.find(':')
+      let argPart = if colon >= 0: inner[0 ..< colon] else: inner
+      let spec = parseRsSpec(if colon >= 0: inner[colon + 1 .. ^1] else: "")
+      var node: XLangNode = nil
+      if argPart.len == 0:
+        if next < positional.len: node = positional[next]
+        inc next
+      elif argPart[0] in Digits:
+        let k = parseInt(argPart)
+        if k < positional.len: node = positional[k]
+      elif argPart in named:
+        node = named[argPart]
+      else:
+        node = XLangNode(kind: xnkIdentifier, identName: argPart)
+      if lit.len > 0:
+        parts.add ex(tuckString(lit), tStr)
+        lit = ""
+      if node.isNil:
+        parts.add e.hole("format argument {" & inner & "}", tStr)
+      else:
+        let ch = if node.kind == xnkCharLit: some(node.literalValue) else: none(string)
+        parts.add e.rsFormatValue(e.expr(node), spec, ch)
+      i = close + 1
+    else:
+      lit.add c
+      inc i
+  if lit.len > 0: parts.add ex(tuckString(lit), tStr)
+  e.concat(parts)
+
+proc rsPanic(e: Emitter, text: Ex) =
+  ## A Rust panic: the message on stderr, exit status 101.
+  e.useImport "console"
+  e.useImport "sys"
+  e.markIo()
+  let t = e.asPayload(text)
+  e.flush()
+  e.line "{text: " & t.code & "} printError"
+  e.line "{code: 101} exit"
+
+proc rsMacro(e: Emitter, name: string, args: seq[XLangNode], expected: TType): Option[Ex] =
+  ## `println!` and the other macros the Rust parser passes on as calls.
+  case name
+  of "println!", "print!", "eprintln!", "eprint!":
+    e.useImport "console"
+    e.markIo()
+    let text = e.asPayload(e.rsFormat(args))
+    let fn = case name
+      of "println!": "printLine"
+      of "print!": "print"
+      else: "printError"
+    if name == "eprint!": e.note "eprint! writes a newline after its text"
+    return some(ex("{text: " & text.code & "} " & fn, tVoid, fCall))
+  of "format!":
+    return some(e.rsFormat(args))
+  of "panic!", "unreachable!", "todo!", "unimplemented!":
+    let msg = if args.len > 0: e.rsFormat(args)
+              else: ex(tuckString(name[0 .. ^2]), tStr)
+    e.rsPanic(msg)
+    return some(ex("", tVoid))
+  of "assert!", "assert_eq!", "assert_ne!", "debug_assert!", "debug_assert_eq!",
+     "debug_assert_ne!":
+    let two = name.endsWith("_eq!") or name.endsWith("_ne!")
+    let need = if two: 2 else: 1
+    if args.len < need: return none(Ex)
+    var cond: Ex
+    if two:
+      let a = e.expr(args[0].argOf)
+      let b = e.coerce(e.expr(args[1].argOf, a.typ), a.typ)
+      let op = if name.endsWith("_eq!"): " == " else: " != "
+      cond = ex(e.asOperand(a, 0, false).code & op & e.asOperand(b, 0, true).code, tBool, fBin, 0)
+    else:
+      cond = e.expr(args[0].argOf, tBool)
+    let c = e.asCondition(cond)
+    e.flush()
+    e.line "if not (" & c.code & "):"
+    e.ind += 2
+    let msg = if args.len > need: e.rsFormat(args[need .. ^1])
+              else: ex(tuckString("assertion failed"), tStr)
+    e.rsPanic(msg)
+    e.ind -= 2
+    return some(ex("", tVoid))
+  else:
+    discard
+  none(Ex)
 
 proc goFormat(e: Emitter, args: seq[XLangNode]): Ex =
   ## `fmt.Sprintf(format, args...)` with a literal format, as concatenation.
@@ -1305,6 +1549,269 @@ proc csMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
   else: discard
   none(Ex)
 
+# --- Rust's std ------------------------------------------------------------------
+# String and &str (a str), Vec<T> (a Seq), HashMap<K, V> (a Map). An iterator
+# chain over a collection (`.iter()`, `.collect()`, `.cloned()`) is the
+# collection itself; a method that changes its receiver assigns it its new
+# value, as C#'s do (csMethod). `Option` is not modelled: `m.get(&k)` and its
+# `.unwrap()`/`.unwrap_or(d)` read the map, the default when absent.
+
+const RsMutators = ["push", "push_str", "insert", "remove", "clear", "sort",
+                    "sort_unstable", "reverse", "extend", "truncate", "pop"]
+
+proc mapStore(e: Emitter, m, key, value: Ex)
+
+proc rsEntry(n: XLangNode): (XLangNode, XLangNode, XLangNode) =
+  ## `m.entry(k).or_insert(v)` (under a `*`): its map, key and default, or nils.
+  var l = n
+  if l.kind == xnkUnaryExpr and l.unaryOp == opDereference: l = l.unaryOperand
+  if l.kind == xnkCallExpr and l.callee.kind == xnkMemberAccessExpr and
+     l.callee.memberName == "or_insert" and l.args.len == 1:
+    let en = l.callee.memberExpr
+    if en.kind == xnkCallExpr and en.callee.kind == xnkMemberAccessExpr and
+       en.callee.memberName == "entry" and en.args.len == 1:
+      return (en.callee.memberExpr, en.args[0].argOf, l.args[0].argOf)
+  (nil, nil, nil)
+
+proc rsIsMapGet(n: XLangNode): bool =
+  ## `m.get(k)`, the receiver of an `unwrap`
+  n.kind == xnkCallExpr and n.callee.kind == xnkMemberAccessExpr and
+    n.callee.memberName == "get" and n.args.len == 1
+
+proc rsMethod(e: Emitter, base: XLangNode, name: string,
+              args: seq[XLangNode], expected: TType, isStmt: bool): Option[Ex] =
+  # `m.get(&k).unwrap()` and friends: before the receiver is read, since
+  # `m.get(k)` alone has no value here
+  if name in ["unwrap", "unwrap_or", "unwrap_or_default", "copied", "cloned", "expect"] and
+     base.rsIsMapGet:
+    let saved = e.pre.len
+    let m = e.expr(base.callee.memberExpr)
+    if m.typ.kind == tkMap:
+      let k = e.coerce(e.expr(base.args[0].argOf, m.typ.key), m.typ.key)
+      let zero = if name == "unwrap_or" and args.len == 1:
+                   e.coerce(e.expr(args[0].argOf, m.typ.elem), m.typ.elem)
+                 else: e.defaultValue(m.typ.elem)
+      if name in ["unwrap", "expect"]:
+        e.note "`.get(k).unwrap()` reads the map's zero value where Rust would panic"
+      return some(e.libCall("mapGet", @[m, k, zero], m.typ.elem))
+    e.pre.setLen saved
+  if name == "or_insert" and args.len == 1:
+    # `m.entry(k).or_insert(v)`: k set to v when absent; its value m[k]
+    let (mn, kn, dn) = rsEntry(XLangNode(kind: xnkCallExpr, args: args,
+      callee: XLangNode(kind: xnkMemberAccessExpr, memberExpr: base, memberName: name)))
+    if mn != nil:
+      let saved = e.pre.len
+      let m = e.assignTarget(mn)
+      if m.typ.kind == tkMap:
+        let k = e.hoist(e.coerce(e.expr(kn, m.typ.key), m.typ.key))
+        let v = e.hoist(e.libCall("mapGet", @[m, k, e.coerce(e.expr(dn, m.typ.elem), m.typ.elem)],
+                                  m.typ.elem))
+        e.mapStore(m, k, v)
+        return some(v)
+      e.pre.setLen saved
+  let recv = e.expr(base)
+  proc arg(i: int, t: TType = nil): Ex =
+    let x = e.expr(args[i].argOf, t)
+    if t.isNil: x else: e.coerce(x, t)
+  proc store(value: Ex): Option[Ex] =
+    let place = e.assignTarget(base)
+    e.flush()
+    e.line place.code & " = " & value.code
+    some(ex("", tVoid))
+  # iterator adapters and conversions that leave a value as it is
+  if args.len == 0 and name in ["iter", "into_iter", "iter_mut", "collect", "cloned",
+                                "copied", "to_vec", "to_owned", "clone", "as_str",
+                                "as_slice", "into", "to_string", "unwrap", "as_ref",
+                                "by_ref", "enumerate"]:
+    if name == "to_string" and recv.typ.kind != tkStr: return some(e.toStr(recv))
+    if name == "enumerate":
+      e.note "`.enumerate()` read as its collection: right in `for (i, x) in ...`, where the index comes first"
+    if recv.typ.kind in {tkStr, tkSeq, tkMap} or name in ["clone", "to_owned", "into", "unwrap"]:
+      return some(recv)
+  case recv.typ.kind
+  of tkStr:
+    let sig: (string, int, TType) = case name
+      of "contains": ("strContains", 1, tBool)
+      of "starts_with": ("strHasPrefix", 1, tBool)
+      of "ends_with": ("strHasSuffix", 1, tBool)
+      of "to_uppercase", "to_ascii_uppercase": ("strToUpper", 0, tStr)
+      of "to_lowercase", "to_ascii_lowercase": ("strToLower", 0, tStr)
+      of "trim": ("strTrimSpace", 0, tStr)
+      of "replace": ("strReplaceAll", 2, tStr)
+      of "split": ("strSplit", 1, seqOf(tStr))
+      of "split_whitespace": ("strFields", 0, seqOf(tStr))
+      of "chars": ("strChars", 0, seqOf(tStr))
+      of "bytes": ("strBytes", 0, seqOf(tByte))
+      else: ("", 0, tVoid)
+    if sig[0].len > 0 and args.len == sig[1]:
+      var xs = @[recv]
+      for i in 0 ..< args.len: xs.add arg(i, tStr)
+      return some(e.libCall(sig[0], xs, sig[2]))
+    case name
+    of "len":
+      if args.len == 0: return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
+    of "is_empty":
+      if args.len == 0:
+        return some(ex(e.asReceiver(recv).code & ".len == 0", tBool, fBin, 0))
+    of "push_str", "push":
+      if args.len == 1: return store(e.concat(@[recv, e.toStr(arg(0))]))
+    of "repeat":
+      if args.len == 1: return some(e.libCall("strRepeat", @[recv, arg(0, tInt)], tStr))
+    of "lines":
+      if args.len == 0:
+        e.useImport "str"
+        return some(ex("{s: " & e.asPayload(recv).code & "} splitLines", seqOf(tStr), fCall))
+    else: discard
+  of tkSeq:
+    let el = recv.typ.elem
+    case name
+    of "len":
+      if args.len == 0:
+        e.useImport "seq"
+        return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
+    of "count":
+      if args.len == 0:
+        e.useImport "seq"
+        return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
+    of "is_empty":
+      if args.len == 0:
+        e.useImport "seq"
+        return some(ex(e.asReceiver(recv).code & ".len == 0", tBool, fBin, 0))
+    of "push":
+      if args.len == 1:
+        let v = e.pushValue(arg(0, el))
+        e.useImport "seq"
+        return store(ex(e.asReceiver(recv).code & ".push {value: " & v.code & "}", recv.typ, fCall))
+    of "contains":
+      if args.len == 1: return some(e.libCall("seqContains", @[recv, arg(0, el)], tBool))
+    of "insert":
+      if args.len == 2:
+        return store(e.libCall("seqInsert", @[recv, arg(0, tInt), arg(1, el)], recv.typ))
+    of "remove":
+      if args.len == 1:
+        # `v.remove(i)` is the element it took out
+        let i = if isStmt: arg(0, tInt) else: e.hoist(arg(0, tInt))
+        let taken = if isStmt: ex("", tVoid)
+                    else: e.hoist(ex(e.asReceiver(recv).code & "[" & i.code & "]", el, fChain))
+        let done = store(e.libCall("seqRemoveAt", @[recv, i], recv.typ))
+        return if isStmt: done else: some(taken)
+    of "clear":
+      if args.len == 0: return store(Ex(code: "[]", typ: recv.typ, form: fAtom))
+    of "sort", "sort_unstable":
+      if args.len == 0: return store(e.libCall("seqSorted", @[recv], recv.typ))
+    of "reverse":
+      if args.len == 0: return store(e.libCall("seqReversed", @[recv], recv.typ))
+    of "rev":
+      if args.len == 0: return some(e.libCall("seqReversed", @[recv], recv.typ))
+    of "extend", "extend_from_slice":
+      if args.len == 1: return store(e.libCall("seqConcat", @[recv, arg(0, recv.typ)], recv.typ))
+    of "truncate":
+      if args.len == 1:
+        let n = e.libCall("intMin", @[arg(0, tInt), ex(e.asReceiver(recv).code & ".len", tInt, fChain)], tInt)
+        return store(e.libCall("seqSlice", @[recv, ex("0", tInt), n], recv.typ))
+    of "pop":
+      if args.len == 0:
+        let r = e.asReceiver(recv).code
+        var last: Ex
+        if not isStmt:
+          # Rust's Option<T> is read as T: the last element, or T's zero
+          # value when the list is empty
+          e.note "`.pop()` of an empty list gives the zero value (Rust's None)"
+          last = e.hoist(ex("if " & r & ".len > 0: " & r & "[" & r & ".len - 1] else: " &
+                            e.defaultValue(el).code, el, fIf))
+        let n = ex(r & ".len - 1", tInt, fBin, 1)
+        let hi = e.libCall("intMax", @[n, ex("0", tInt)], tInt)
+        let done = store(e.libCall("seqSlice", @[recv, ex("0", tInt), hi], recv.typ))
+        return if isStmt: done else: some(last)
+    of "join", "concat":
+      if el.kind == tkStr and args.len <= 1:
+        e.useImport "str"
+        let sep = if args.len == 1: e.asPayload(arg(0, tStr)) else: ex("\"\"", tStr)
+        return some(ex("{parts: " & e.asPayload(recv).code & ", sep: " & sep.code & "} joinStr",
+                       tStr, fCall))
+    of "sum":
+      if args.len == 0 and el.kind in {tkInt, tkFloat}:
+        return some(e.libCall(if el.kind == tkInt: "seqSumInt" else: "seqSumF64", @[recv], el))
+    else: discard
+  of tkMap:
+    case name
+    of "len":
+      if args.len == 0:
+        e.useImport "seq"
+        return some(ex(e.asReceiver(recv).code & ".keys.len", tInt, fChain))
+    of "is_empty":
+      if args.len == 0:
+        e.useImport "seq"
+        return some(ex(e.asReceiver(recv).code & ".keys.len == 0", tBool, fBin, 0))
+    of "contains_key":
+      if args.len == 1:
+        let i = e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt)
+        return some(ex(e.hoist(i).code & " >= 0", tBool, fBin, 0))
+    of "insert":
+      if args.len == 2:
+        return store(e.libCall("mapSet", @[recv, arg(0, recv.typ.key), arg(1, recv.typ.elem)],
+                               recv.typ))
+    of "remove":
+      if args.len == 1:
+        return store(e.libCall("mapDelete", @[recv, arg(0, recv.typ.key)], recv.typ))
+    of "clear":
+      if args.len == 0: return store(e.defaultValue(recv.typ))
+    of "keys": return some(ex(e.asReceiver(recv).code & ".keys", seqOf(recv.typ.key), fChain))
+    of "values": return some(ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain))
+    else: discard
+  of tkFloat:
+    case name
+    of "sqrt", "sin", "cos", "ln", "abs", "floor", "ceil", "round", "trunc":
+      if args.len == 0:
+        let m = e.mathCall(if name == "ln": "log" else: name,
+                           @[XLangNode(kind: xnkArgument, argValue: base)], tFloat)
+        if m.isSome: return m
+    of "powi", "powf":
+      if args.len == 1:
+        return e.mathCall("pow", @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tFloat)
+    of "max", "min":
+      if args.len == 1:
+        return e.mathCall(name, @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tFloat)
+    else: discard
+  of tkInt:
+    case name
+    of "abs":
+      if args.len == 0:
+        return e.mathCall("abs", @[XLangNode(kind: xnkArgument, argValue: base)], tInt)
+    of "max", "min":
+      if args.len == 1:
+        return e.mathCall(name, @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tInt)
+    of "pow":
+      if args.len == 1: return some(e.libCall("intPow", @[recv, arg(0, tInt)], tInt))
+    else: discard
+  else: discard
+  none(Ex)
+
+proc rsQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
+                     expected: TType): Option[Ex] =
+  ## `String::from`, `Vec::new`, `HashMap::new`, `vec::from_elem`, `std::cmp::max`.
+  let o = owner.split('.')[^1]
+  case o & "::" & name
+  of "String::from", "String::from_str":
+    if args.len == 1: return some(e.toStr(e.expr(args[0].argOf, tStr)))
+  of "String::new", "String::with_capacity":
+    return some(ex("\"\"", tStr))
+  of "Vec::new", "Vec::with_capacity", "HashMap::new", "HashMap::with_capacity",
+     "BTreeMap::new":
+    var t = expected
+    if t.isNil or t.kind notin {tkSeq, tkMap}:
+      t = if o == "Vec": seqOf(tUnknown) else: mapOf(tUnknown, tUnknown)
+    return some(e.defaultValue(t))
+  of "vec::from_elem":
+    if args.len == 2:
+      let el = if expected != nil and expected.kind == tkSeq: expected.elem else: nil
+      let v = e.expr(args[0].argOf, el)
+      return some(e.libCall("seqFilled", @[v, e.expr(args[1].argOf, tInt)], seqOf(v.typ)))
+  of "cmp::max", "cmp::min":
+    return e.mathCall(name, args, expected)
+  else: discard
+  none(Ex)
+
 proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
                    expected: TType): Option[Ex] =
   ## `Console.WriteLine`, `fmt.Println`, `System.out.println`, `Math.Sqrt`,
@@ -1312,6 +1819,9 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   if e.m.sourceLang == "go":
     let g = e.goQualifiedCall(owner, name, args, expected)
     if g.isSome: return g
+  if e.m.sourceLang == "rust":
+    let r = e.rsQualifiedCall(owner, name, args, expected)
+    if r.isSome: return r
   let o = owner.toLowerAscii
   if e.m.sourceLang == "csharp" and o in ["string", "system.string"]:
     if name == "Join" and args.len == 2:
@@ -1392,6 +1902,10 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   of xnkIdentifier:
     let name = callee.identName
     if name == "$" and args.len == 1: return e.toStr(e.expr(args[0].argOf))
+    if e.m.sourceLang == "rust" and name.endsWith("!"):
+      let r = e.rsMacro(name, args, expected)
+      if r.isSome: return r.get
+      return e.stubCall(name[0 .. ^2] & "Macro", none(Ex), args, expected, name & "(...)")
     let cl = e.closureCall(name, args)
     if cl.isSome: return cl.get
     let local = e.lookup(name)
@@ -1433,6 +1947,11 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
          e.cls.findField(dn.split('.')[0]) >= 0) and dn notin ["this", "self"]:
         return e.stubCall(valueName(dn.replace(".", "_")) & typeName(name), none(Ex),
                           args, expected, dn & "." & name & "(...)")
+    if e.m.sourceLang == "rust":
+      let saved = e.pre.len
+      let r = e.rsMethod(base, name, args, expected, isStmt)
+      if r.isSome: return r.get
+      e.pre.setLen saved   # not one of std's: the receiver is read again below
     # a method of a known receiver
     let recv = e.expr(base)
     let rti = e.m.userType(recv.typ)
@@ -1464,6 +1983,78 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
 # Expressions
 # =============================================================================
 
+proc numConst(e: Emitter, ty, name: string): Option[Ex] =
+  ## A numeric type's constant: Rust `f64::NAN`, `i32::MAX`; C# `double.NaN`,
+  ## `int.MaxValue`; Java `Integer.MAX_VALUE`; Go `math.MaxInt64`. The
+  ## languages disagree on what a float's MIN and EPSILON mean, so the table
+  ## is per language. A constant past Tuck's 64-bit `int` (`u64::MAX`) is
+  ## not one of them, and stays a hole.
+  let lang = e.m.sourceLang
+  let t = ty.toLowerAscii
+  proc i(v: string): Option[Ex] = some(ex(v, tInt))
+  proc f(v: string): Option[Ex] = some(ex(v, tFloat))
+  let nan = proc (): Option[Ex] = some(e.libCall("f64Nan", @[], tFloat))
+  let inf = proc (): Option[Ex] = some(e.libCall("f64Inf", @[], tFloat))
+  let ninf = proc (): Option[Ex] =
+    some(ex("(0.0 - " & e.libCall("f64Inf", @[], tFloat).code & ")", tFloat))
+  const
+    I64Min = "(-9223372036854775807 - 1)"
+    F64Max = "1.7976931348623157e308"
+    F32Max = "3.4028234663852886e38"
+  if lang == "go":
+    if t != "math": return none(Ex)
+    case name
+    of "MaxInt", "MaxInt64": return i("9223372036854775807")
+    of "MinInt", "MinInt64": return i(I64Min)
+    of "MaxInt32": return i("2147483647")
+    of "MinInt32": return i("-2147483648")
+    of "MaxInt16": return i("32767")
+    of "MinInt16": return i("-32768")
+    of "MaxInt8": return i("127")
+    of "MinInt8": return i("-128")
+    of "MaxUint32": return i("4294967295")
+    of "MaxUint16": return i("65535")
+    of "MaxUint8": return i("255")
+    of "MaxFloat64": return f(F64Max)
+    of "SmallestNonzeroFloat64": return f("5e-324")
+    of "MaxFloat32": return f(F32Max)
+    else: return none(Ex)
+  # Java's byte is signed, C#'s is not
+  let signedByte = t in ["i8", "sbyte"] or (t == "byte" and lang == "java")
+  let intRange = if signedByte: ("-128", "127") else:
+    case t
+    of "i16", "short": ("-32768", "32767")
+    of "i32", "int", "integer", "int32": ("-2147483648", "2147483647")
+    of "i64", "isize", "long", "int64": (I64Min, "9223372036854775807")
+    of "u8", "byte": ("0", "255")
+    of "u16", "ushort", "uint16": ("0", "65535")
+    of "u32", "uint", "uint32": ("0", "4294967295")
+    else: ("", "")
+  if intRange[0].len > 0:
+    case name
+    of "MAX", "MaxValue", "MAX_VALUE": return i(intRange[1])
+    of "MIN", "MinValue", "MIN_VALUE": return i(intRange[0])
+    else: return none(Ex)
+  let isF64 = t in ["f64", "double"]
+  if not (isF64 or t in ["f32", "float", "single"]): return none(Ex)
+  let max = if isF64: F64Max else: F32Max
+  case name
+  of "NAN", "NaN": return nan()
+  of "INFINITY", "PositiveInfinity", "POSITIVE_INFINITY": return inf()
+  of "NEG_INFINITY", "NegativeInfinity", "NEGATIVE_INFINITY": return ninf()
+  of "MAX", "MaxValue", "MAX_VALUE": return f(max)
+  # Rust's and C#'s MIN is the most negative value; Java's MIN_VALUE the
+  # smallest positive one
+  of "MIN", "MinValue": return f("(0.0 - " & max & ")")
+  of "MIN_VALUE":
+    return f(if isF64: "5e-324" else: "1.401298464324817e-45")
+  of "MIN_POSITIVE": return f(if isF64: "2.2250738585072014e-308" else: "1.1754943508222875e-38")
+  of "EPSILON":   # Rust: the gap above 1.0
+    return f(if isF64: "2.220446049250313e-16" else: "1.1920928955078125e-07")
+  of "Epsilon":   # C#: the smallest positive subnormal
+    return f(if isF64: "5e-324" else: "1.401298464324817e-45")
+  else: return none(Ex)
+
 proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
   let base = n.memberExpr
   let name = n.memberName
@@ -1487,6 +2078,9 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     if e.m.sourceLang == "go":
       let v = e.goFnValue(dn, name)
       if v.isSome: return v.get
+    if '.' notin dn:
+      let c = e.numConst(dn, name)
+      if c.isSome: return c.get
     case (dn & "." & name).toLowerAscii
     of "math.pi": return ex("3.141592653589793", tFloat)
     of "math.e": return ex("2.718281828459045", tFloat)
@@ -2070,9 +2664,21 @@ proc sliceExpr(e: Emitter, n: XLangNode, expected: TType): Ex =
   else:
     e.libCall("strSlice", @[b, lo, hi], tStr)
 
+proc isCharType(n: XLangNode): bool =
+  n != nil and n.kind == xnkNamedType and n.typeName in ["char", "Char", "rune"]
+
 proc castExpr(e: Emitter, n: XLangNode): Ex =
   let target = e.m.mapType(n.castType)
   let x = e.expr(n.castExpr, target)
+  if not e.charIsInt:
+    # a char that is a one-char `str`: `65 as char` is the char with that
+    # code, `c as u32` the code of `c`
+    if n.castType.isCharType and x.typ.kind == tkInt:
+      return e.libCall("strFromRune", @[x], tStr)
+    if target.kind == tkInt and x.typ.kind == tkStr:
+      let d = e.hoist(e.libCall("strDecodeRune", @[x, ex("0", tInt)],
+                                recordOf(@[(name: "code", typ: tInt), (name: "size", typ: tInt)])))
+      return ex(d.code & ".code", tInt, fChain)
   case target.kind
   of tkInt:
     if x.typ.kind == tkFloat:
@@ -2297,6 +2903,28 @@ proc bindTemp(e: Emitter, x: Ex): XLangNode =
 
 proc compoundAssign(e: Emitter, n: XLangNode) =
   let op = n.binaryOp
+  if e.m.sourceLang == "rust":
+    # `*m.entry(k).or_insert(v) += x`: m[k], v when absent, updated
+    let (mn, kn, dn) = rsEntry(n.binaryLeft)
+    if mn != nil:
+      let saved = e.pre.len
+      let m = e.assignTarget(mn)
+      if m.typ.kind == tkMap:
+        let k = e.hoist(e.coerce(e.expr(kn, m.typ.key), m.typ.key))
+        let zero = e.coerce(e.expr(dn, m.typ.elem), m.typ.elem)
+        let cur = e.libCall("mapGet", @[m, k, zero], m.typ.elem)
+        let rhs = e.coerce(e.expr(n.binaryRight, m.typ.elem), m.typ.elem)
+        let (sym, prec) = case op
+          of opAddAssign: (" + ", 1)
+          of opSubAssign: (" - ", 1)
+          of opMulAssign: (" * ", 2)
+          else: ("", 0)
+        if sym.len > 0:
+          let v = ex(e.asOperand(cur, prec, false).code & sym & e.asOperand(rhs, prec, true).code,
+                     m.typ.elem, fBin, prec)
+          e.mapStore(m, k, v)
+          return
+      e.pre.setLen saved
   if n.binaryLeft.kind == xnkIndexExpr:
     let saved = e.pre.len
     let b = e.expr(n.binaryLeft.indexExpr)
@@ -3261,6 +3889,7 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
   ## or the receiver of a mutating call.
   var r: HashSet[string]
   let mutators = e.mutators
+  let rust = e.m.sourceLang == "rust"
   walk(body, proc(k: XLangNode) =
     let t = isUpdate(k)
     if t != nil:
@@ -3283,6 +3912,11 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
         if n.len > 0: r.incl n
     if k.kind == xnkCallExpr and k.callee.kind == xnkMemberAccessExpr and
        k.callee.memberName in mutators:
+      let n = rootName(k.callee.memberExpr)
+      if n.len > 0: r.incl n
+    if rust and k.kind == xnkCallExpr and k.callee.kind == xnkMemberAccessExpr and
+       k.callee.memberName == "entry":
+      # `m.entry(k)` hands out a place in `m`: whatever is done to it writes `m`
       let n = rootName(k.callee.memberExpr)
       if n.len > 0: r.incl n)
   r
@@ -3412,6 +4046,8 @@ proc newEmitter*(m: Model): Emitter =
     for n in ["WriteString", "WriteByte", "WriteRune", "Reset"]: result.mutators.incl n
   if m.sourceLang == "csharp":
     for n in CsMutators: result.mutators.incl n   # csMethod
+  if m.sourceLang == "rust":
+    for n in RsMutators: result.mutators.incl n   # rsMethod
 
 proc mainFn(m: Model): FnInfo =
   for f in m.fns.getOrDefault("main", @[]) & m.fns.getOrDefault("Main", @[]):

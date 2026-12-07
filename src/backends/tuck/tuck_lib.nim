@@ -537,19 +537,13 @@ fn u64Str({a: int}) -> str:
 fn u64Float({a: int}) -> f64:
   let u = a ~u64
   return u ~f64"""),
-  # --- C#'s formatting -------------------------------------------------------
-  # `double.ToString()`: the same shortest round-trip digits as Tuck's toStr,
-  # laid out as .NET does: `7`, `1E+17`, `1.25E-05`, `-0`, `NaN`, `Infinity`.
-  # Scientific when the leading digit's exponent is below -4 or at least 17.
-  "csFloatStr": lib("""
-fn csFloatStr({x: f64}) -> str:
+  # --- float layout (C#, Rust) ---------------------------------------------
+  # Tuck's toStr gives the shortest round-trip digits; these lay them out as
+  # another language does. `floatParts` reads them: the digits without
+  # leading or trailing zeros, and how many of them precede the point.
+  "floatParts": lib("""
+fn floatParts({x: f64}) -> {neg: bool, ds: str, p: int}:
   let s = x.toStr
-  if s == "nan" or s == "-nan":
-    return "NaN"
-  if s == "inf":
-    return "Infinity"
-  if s == "-inf":
-    return "-Infinity"
   var neg = false
   var digits = ""
   var before = 0
@@ -583,37 +577,328 @@ fn csFloatStr({x: f64}) -> str:
   var n = digits.len
   for n > 0 and ({t: digits, index: n - 1} charAt) == "0":
     n -= 1
-  let sign = if neg: "-" else: ""
-  if n == 0:
-    return sign + "0"
   let ds = {s: digits, lo: 0, hi: n} strSlice
-  let p = before + exp
-  let e = p - 1
-  if e < -4 or e >= 17:
+  return {neg: neg, ds: ds, p: before + exp}""", ["strSlice"]),
+  "strZeros": lib("""
+fn strZeros({n: int}) -> str:
+  var z = ""
+  for k in 0 .. (n - 1):
+    z = z + "0"
+  return z""", [], ["str"]),
+  # Scientific when the leading digit's exponent is below `lo` or at least
+  # `hi`. style 0 is .NET (`1E+17`, `1.25E-05`, `Infinity`), 1 Rust's Display
+  # (`7`, `inf`), 2 Rust's Debug (`7.0`, `1e16`, `1.25e-5`).
+  "floatLayout": lib("""
+fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
+  let s = x.toStr
+  if s == "nan" or s == "-nan":
+    return "NaN"
+  if s == "inf" or s == "-inf":
+    var word = "inf"
+    if style == 0:
+      word = "Infinity"
+    if s == "-inf":
+      return "-" + word
+    return word
+  let f = {x: x} floatParts
+  let sign = if f.neg: "-" else: ""
+  let ds = f.ds
+  let n = ds.len
+  if n == 0:
+    if style == 2:
+      return sign + "0.0"
+    return sign + "0"
+  let e = f.p - 1
+  if e < lo or e >= hi:
     var m = {t: ds, index: 0} charAt
     if n > 1:
       m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
     let ea = if e < 0: 0 - e else: e
-    let pad = if ea < 10: "0" else: ""
-    let es = if e < 0: "-" else: "+"
-    return sign + m + "E" + es + pad + ea.toStr
+    if style == 0:
+      let pad = if ea < 10: "0" else: ""
+      let es = if e < 0: "-" else: "+"
+      return sign + m + "E" + es + pad + ea.toStr
+    return sign + m + "e" + e.toStr
+  let p = f.p
   if p <= 0:
-    var z = ""
-    for k in 0 .. (0 - p - 1):
-      z = z + "0"
-    return sign + "0." + z + ds
+    return sign + "0." + ({n: 0 - p} strZeros) + ds
   if p >= n:
-    var z = ""
-    for k in 0 .. (p - n - 1):
-      z = z + "0"
-    return sign + ds + z
+    if style == 2:
+      return sign + ds + ({n: p - n} strZeros) + ".0"
+    return sign + ds + ({n: p - n} strZeros)
   return sign + ({s: ds, lo: 0, hi: p} strSlice) + "." + ({s: ds, lo: p, hi: n} strSlice)""",
-    ["strSlice"]),
+    ["floatParts", "strSlice", "strZeros"]),
+  # C#'s `double.ToString()`
+  "csFloatStr": lib("""
+fn csFloatStr({x: f64}) -> str:
+  return {x: x, lo: -4, hi: 17, style: 0} floatLayout""", ["floatLayout"], []),
+  # Rust's `{}` and `{:?}` of an f64
+  "rsFloatStr": lib("""
+fn rsFloatStr({x: f64}) -> str:
+  return {x: x, lo: -100000, hi: 100000, style: 1} floatLayout""", ["floatLayout"], []),
+  "rsFloatDebug": lib("""
+fn rsFloatDebug({x: f64}) -> str:
+  return {x: x, lo: -4, hi: 16, style: 2} floatLayout""", ["floatLayout"], []),
+  # Rust's `{:.N}`: x rounded to `prec` decimals, half to even on its exact
+  # binary value. The exact value is read off the shortest digits: a cut at a
+  # lone trailing 5 is a true tie only when that decimal is a dyadic rational
+  # (5^(prec+1) divides its digits); otherwise x * 10^prec says which side of
+  # the tie x lies on (2.675 is 2.67499..., so `2.67`).
+  # little-endian decimal digits times a small factor (factor * 9 + carry
+  # must fit an int)
+  "digitsTimes": lib("""
+fn digitsTimes({ds: Seq[int], k: int}) -> Seq[int]:
+  var out: Seq[int] = []
+  var carry = 0
+  for d in ds:
+    let v = d * k + carry
+    out = out.push {value: v % 10}
+    carry = v /i 10
+  for carry > 0:
+    out = out.push {value: carry % 10}
+    carry = carry /i 10
+  return out""", [], ["seq"]),
+  # The exact decimal value of a finite `x >= 0`: x = m * 2^k with m an
+  # integer below 2^53, so its digits are m * 2^k, or m * 5^-k with -k of
+  # them after the point. Halving at or above 2^53 and doubling a fraction
+  # are both exact.
+  "floatExact": lib("""
+fn floatExact({x: f64}) -> {ds: str, point: int}:
+  var m = x
+  var k = 0
+  for m >= 9007199254740992.0:
+    m = m /f 2.0
+    k += 1
+  for ((m ~int) ~f64) != m:
+    m = m * 2.0
+    k -= 1
+  var ds: Seq[int] = []
+  var whole = m ~int
+  if whole == 0:
+    ds = ds.push {value: 0}
+  for whole > 0:
+    ds = ds.push {value: whole % 10}
+    whole = whole /i 10
+  var point = 0
+  if k < 0:
+    point = 0 - k
+  # times 2^k or 5^-k, in factors of at most 2^30 / 5^13
+  let base = if k > 0: 2 else: 5
+  let most = if k > 0: 30 else: 13
+  var left = if k < 0: 0 - k else: k
+  for left > 0:
+    let step = if left < most: left else: most
+    var f = 1
+    for j in 1 .. step:
+      f = f * base
+    ds = {ds: ds, k: f} digitsTimes
+    left -= step
+  var out = ""
+  var i = ds.len - 1
+  for i >= 0:
+    out = out + ds[i].toStr
+    i -= 1
+  return {ds: out, point: point}""", ["digitsTimes"], ["seq", "str"]),
+  # Rust's `{:.N}`: the exact binary value, rounded half to even
+  "rsFloatFixed": lib("""
+fn rsFloatFixed({x: f64, prec: int}) -> str:
+  let s = x.toStr
+  if s == "nan" or s == "-nan":
+    return "NaN"
+  if s == "inf":
+    return "inf"
+  if s == "-inf":
+    return "-inf"
+  let sign = if ({t: s, index: 0} charAt) == "-": "-" else: ""
+  let y = if x < 0.0: 0.0 - x else: x
+  var scaled = y
+  for j in 1 .. prec:
+    scaled = scaled * 10.0
+  if scaled < 0.01:
+    # far below half a unit of the last place
+    if prec == 0:
+      return sign + "0"
+    return sign + "0." + ({n: prec} strZeros)
+  let v = {x: y} floatExact
+  var ds = v.ds
+  var point = v.point
+  if ds.len <= point:
+    ds = ({n: point - ds.len + 1} strZeros) + ds
+  if point < prec:
+    ds = ds + ({n: prec - point} strZeros)
+    point = prec
+  let cut = ds.len - (point - prec)
+  var digits = {s: ds, lo: 0, hi: cut} strSlice
+  var up = false
+  if cut < ds.len:
+    let first = ({t: ds, index: cut} byteAt ^int) - 48
+    var rest = false
+    for j in (cut + 1) .. (ds.len - 1):
+      if ({t: ds, index: j} byteAt ^int) != 48:
+        rest = true
+    let last = ({t: digits, index: digits.len - 1} byteAt ^int) - 48
+    up = first > 5 or (first == 5 and (rest or last % 2 == 1))
+  if up:
+    var out = ""
+    var carry = true
+    var k = digits.len - 1
+    for k >= 0:
+      var d = ({t: digits, index: k} byteAt ^int) - 48
+      if carry:
+        d += 1
+        carry = d == 10
+        if carry:
+          d = 0
+      out = d.toStr + out
+      k -= 1
+    if carry:
+      out = "1" + out
+    digits = out
+  let il = digits.len - prec
+  let ipart = {s: digits, lo: 0, hi: il} strSlice
+  if prec == 0:
+    return sign + ipart
+  return sign + ipart + "." + ({s: digits, lo: il, hi: digits.len} strSlice)""",
+    ["floatExact", "strSlice", "strZeros"], ["str"]),
+  # Rust's `{:.N}` of a str: its first N chars
+  "rsTruncate": lib("""
+fn rsTruncate({s: str, n: int}) -> str:
+  let codes = {s: s} strRuneCodes
+  if codes.len <= n:
+    return s
+  let kept = {items: codes, lo: 0, hi: n} seqSlice
+  return {codes: kept} strFromRunes""", ["strRuneCodes", "seqSlice", "strFromRunes"]),
+  # Rust's width and alignment: `{:>8}`, `{:^9}`, `{:*<5}`; width counts chars
+  "rsPad": lib("""
+fn rsPad({s: str, width: int, fill: str, side: str}) -> str:
+  let n = ({s: s} strRuneCodes).len
+  if n >= width:
+    return s
+  var left = 0
+  var right = width - n
+  if side == ">":
+    left = width - n
+    right = 0
+  elif side == "^":
+    left = (width - n) /i 2
+    right = width - n - left
+  var out = ""
+  for k in 0 .. (left - 1):
+    out = out + fill
+  out = out + s
+  for k in 0 .. (right - 1):
+    out = out + fill
+  return out""", ["strRuneCodes"]),
+  # `{:05}`: zeros after the sign
+  "rsZeroPad": lib("""
+fn rsZeroPad({s: str, width: int}) -> str:
+  if s.len >= width:
+    return s
+  let c = if s.len > 0: {t: s, index: 0} charAt else: ""
+  if c == "-" or c == "+":
+    return c + ({n: width - s.len} strZeros) + ({s: s, lo: 1, hi: s.len} strSlice)
+  return ({n: width - s.len} strZeros) + s""", ["strZeros", "strSlice"]),
+  # `{:?}` of a str: quoted, with Rust's escapes
+  "rsDebugStr": lib("""
+fn rsDebugStr({s: str}) -> str:
+  var out = "\""
+  for i in 0 .. (s.len - 1):
+    let c = {t: s, index: i} charAt
+    if c == "\"":
+      out = out + "\\\""
+    elif c == "\\":
+      out = out + "\\\\"
+    elif c == "\n":
+      out = out + "\\n"
+    elif c == "\t":
+      out = out + "\\t"
+    elif c == "\r":
+      out = out + "\\r"
+    elif c == "\0":
+      out = out + "\\0"
+    else:
+      out = out + c
+  return out + "\"""""),
+  "rsDebugStrs": lib("""
+fn rsDebugStrs({items: Seq[str]}) -> str:
+  var parts: Seq[str] = []
+  for x in items:
+    let d = {s: x} rsDebugStr
+    parts = parts.push {value: d}
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"""", ["rsDebugStr"]),
+  "rsDebugFloats": lib("""
+fn rsDebugFloats({items: Seq[f64]}) -> str:
+  var parts: Seq[str] = []
+  for x in items:
+    let d = {x: x} rsFloatDebug
+    parts = parts.push {value: d}
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"""", ["rsFloatDebug"]),
+  "rsDebugInts": lib("""
+fn rsDebugInts({items: Seq[int]}) -> str:
+  let parts = {items: items} seqStrs
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"""", ["seqStrs"]),
+  # `{:x}`, `{:X}`, `{:b}`, `{:o}` of a non-negative int
+  "rsRadix": lib("""
+fn rsRadix({n: int, base: int, upper: bool}) -> str:
+  let lowerDigits = "0123456789abcdef"
+  let upperDigits = "0123456789ABCDEF"
+  if n == 0:
+    return "0"
+  var v = n
+  var out = ""
+  for v > 0:
+    let d = v % base
+    if upper:
+      out = ({t: upperDigits, index: d} charAt) + out
+    else:
+      out = ({t: lowerDigits, index: d} charAt) + out
+    v = v /i base
+  return out"""),
   "csBoolStr": lib("""
 fn csBoolStr({b: bool}) -> str:
   if b:
     return "True"
   return "False"""", [], []),
+  # IEEE specials: Tuck has no literal for them, so they are computed
+  "f64Nan": lib("""
+fn f64Nan() -> f64:
+  let z = 0.0
+  return z /f z""", [], []),
+  "f64Inf": lib("""
+fn f64Inf() -> f64:
+  let z = 0.0
+  return 1.0 /f z""", [], []),
+  "intMax": lib("""
+fn intMax({a: int, b: int}) -> int:
+  if a > b:
+    return a
+  return b""", [], []),
+  "intPow": lib("""
+fn intPow({a: int, n: int}) -> int:
+  var r = 1
+  for k in 1 .. n:
+    r = r * a
+  return r""", [], []),
+  "seqSumInt": lib("""
+fn seqSumInt({items: Seq[int]}) -> int:
+  var t = 0
+  for x in items:
+    t += x
+  return t""", [], ["seq"]),
+  "seqSumF64": lib("""
+fn seqSumF64({items: Seq[f64]}) -> f64:
+  var t = 0.0
+  for x in items:
+    t += x
+  return t""", [], ["seq"]),
+  "strChars": lib("""
+fn strChars({s: str}) -> Seq[str]:
+  var out: Seq[str] = []
+  let codes = {s: s} strRuneCodes
+  for c in codes:
+    let one = {code: c} strFromRune
+    out = out.push {value: one}
+  return out""", ["strRuneCodes", "strFromRune"]),
   "intMin": lib("""
 fn intMin({a: int, b: int}) -> int:
   if a < b:

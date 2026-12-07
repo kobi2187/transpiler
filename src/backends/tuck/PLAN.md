@@ -23,15 +23,13 @@ transpiler checkouts. The rest is design.
 
 | Source | Parser | State (measured) | Types? |
 |---|---|---|---|
-| Go | `go/ast`, Go | Loads and runs end to end (tests/tuck). Known losses: tuple assignment keeps one target, `x, err := f()` one name, `range` drops the value, composite literals arrive untyped, named results lost. | **No**: `go/ast` only; `go/types` is not used |
-| Rust | `syn`, Rust | Builds. **Its output does not load.** It invents kinds (`xnkInherentImpl`, `xnkTraitImpl`, `xnkTryExpr`, `xnkStructLiteral`, `xnkRangeExpr`). It uses its own field names (`callExpr`/`callArgs` for `callee`/`args`) and operator spellings (`"binop::mul(star)"`), and writes `xnkUnknown` for patterns. | **No**: syntax only; Rust has no cheap type oracle |
-| C# | Roslyn, .NET 8 | The most mature producer (the Nim backend was built against it). Not runnable here: no .NET SDK in this environment. | **Yes**: Roslyn's semantic model |
+| Go | `go/ast`, Go | Loads and runs end to end (tests/tuck, 13 cases). Tuple assignment, `x, err := f()`, `range` values, typed composite literals, named results, `iota`, `fallthrough` and `f(xs...)` were fixed. | **No**: `go/ast` only; `go/types` is not used |
+| Rust | `syn`, Rust | Rewritten to the schema; `xljs_check` passes on its whole test file. Impls fold into their struct, tail values become returns, `match` becomes `switch`, macros arrive as calls with parsed arguments. Not translated: `?`, `if let`, data-carrying enums, match guards (each an `xnkUnknown`). Three cases run end to end, output equal to rustc's. | **No**: syntax only; Rust has no cheap type oracle |
+| C# | Roslyn, .NET 8 | Builds and runs here; written types are now type nodes, `var` gets its type from the semantic model. Three cases run end to end, output equal to `dotnet run`'s. | **Yes**: Roslyn's semantic model |
 
-**A hazard I introduced.** The loader now fills every *missing* field with its
-zero value (commit 04f1d5e). That also means a *misspelled* field (the Rust
-parser's `callArgs`) silently becomes an empty list instead of an error. A
-strict schema check (Phase 0) must come before any new parser output is
-trusted.
+The loader fills a *missing* field with its zero value, so a *misspelled* one
+would have read as empty; the strict schema check (`xlang_schema.nim`,
+`xljs_check`) now runs first and refuses such a file.
 
 ### Tuck facts that decide the lowering
 

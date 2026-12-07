@@ -21,6 +21,7 @@ cargo build --release
 | `trait` | `xnkInterfaceDecl` of method signatures (a default body is kept in `mbody`) |
 | `enum` of unit variants | `xnkEnumDecl` |
 | `enum` with data-carrying variants | not translated (`xnkUnknown`): XLang has no sum type |
+| `self` in a method of a struct | `xnkThisExpr`; in a free fn made from an enum's impl it is the parameter `self` |
 | `let x = e` / `let mut x = e` | `xnkLetDecl` / `xnkVarDecl`; `let (a, b) = e` is `xnkExternal_Destructure` |
 | a block's tail value | the fn's `return`, pushed into each branch of a tail `if`/`match` |
 | `let x = if .. / match ..` with statements in a branch | the declaration, then the statement with each branch assigning `x` |

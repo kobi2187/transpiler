@@ -478,6 +478,9 @@ proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
       let pt = p.paramType.get
       byRef = pt.kind in {xnkPointerType, xnkMapType} or
               (pt.kind == xnkArrayType and pt.arraySize.isNone)
+    elif m.sourceLang == "rust" and p.paramType.isSome:
+      # `&mut T`, the one Rust parameter whose writes the caller sees
+      byRef = p.paramType.get.kind == xnkPointerType
     result.add ParamInfo(src: p.paramName,
                          name: names.fresh(base),
                          typ: t,

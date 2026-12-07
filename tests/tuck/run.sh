@@ -7,6 +7,10 @@
 #   NAME.cs     C#, read by src/parsers/csharp (Roslyn; skipped when `dotnet`
 #               is absent). The parser is built from a copy of its sources, so
 #               the tracked obj/ under src/parsers/csharp stays untouched
+#   NAME.rs     Rust, read by src/parsers/rust (syn; skipped when `cargo` is
+#               absent). Built into $CARGO_TARGET_DIR when set, else under the
+#               work dir, never into the tracked target/; the expected output
+#               is what rustc's build of NAME.rs prints
 #   NAME.xljs   XLang JSON as-is, for the source-specific (xnkExternal_*) kinds
 #               no parser that builds here produces; make_lowering_xljs.py
 #               writes lowering.xljs
@@ -79,6 +83,18 @@ cs_parser() {
   fi
   echo "$out"
 }
+rs_parser() {
+  # builds the Rust parser on first use; prints the binary, or fails
+  local target="${CARGO_TARGET_DIR:-$WORK/rust-target}"
+  local out="$target/release/rust_to_xlang"
+  if [ ! -f "$WORK/rsparser.built" ]; then
+    command -v cargo >/dev/null 2>&1 || return 1
+    (cd "$ROOT/src/parsers/rust" && CARGO_TARGET_DIR="$target" cargo build --release) \
+      > "$WORK/rsbuild.log" 2>&1 || return 1
+    touch "$WORK/rsparser.built"
+  fi
+  echo "$out"
+}
 [ -n "$TUCK" ] || echo -e "${YELLOW}No Tuck compiler found: check, build and run stages SKIP${NC}"
 
 # --- one case ------------------------------------------------------------------
@@ -99,6 +115,11 @@ to_xljs() {
           local dll; dll="$(cs_parser)" || { echo "C# parser build failed"; return 1; }
           dotnet "$dll" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" \
             || { echo "C# parse failed"; return 1; } ;;
+    *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }
+          local rsp; rsp="$(rs_parser)" || { echo "Rust parser build failed"; return 1; }
+          cp "$src" "$dir/$name.rs"
+          "$rsp" "$dir/$name.rs" > "$dir/parse.log" 2>&1 \
+            || { echo "Rust parse failed"; return 1; } ;;
   esac
 }
 
@@ -153,7 +174,7 @@ run_case() {
 # --- all cases -----------------------------------------------------------------
 
 echo
-for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.xljs; do
+for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.xljs; do
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
