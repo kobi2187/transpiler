@@ -185,7 +185,7 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
     return "NaN"
   if s == "inf" or s == "-inf":
     var word = "inf"
-    if style == 0:
+    if style == 0 or style == 4:
       word = "Infinity"
     if style == 3:
       word = "Inf"
@@ -199,7 +199,7 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
   let ds = f.fpDigits
   let n = ds.len
   if n == 0:
-    if style == 2:
+    if style == 2 or style == 4:
       return sign + "0.0"
     return sign + "0"
   let e = f.fpPoint - 1
@@ -207,6 +207,10 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
     var m = {t: ds, index: 0} charAt
     if n > 1:
       m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
+    elif style == 4:
+      m = m + ".0"
+    if style == 4:
+      return sign + m + "E" + e.toStr
     let ea = if e < 0: 0 - e else: e
     if style == 0 or style == 3:
       let pad = if ea < 10: "0" else: ""
@@ -218,7 +222,7 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
   if p <= 0:
     return sign + "0." + ({n: 0 - p} strZeros) + ds
   if p >= n:
-    if style == 2:
+    if style == 2 or style == 4:
       return sign + ds + ({n: p - n} strZeros) + ".0"
     return sign + ds + ({n: p - n} strZeros)
   return sign + ({s: ds, lo: 0, hi: p} strSlice) + "." + ({s: ds, lo: p, hi: n} strSlice)

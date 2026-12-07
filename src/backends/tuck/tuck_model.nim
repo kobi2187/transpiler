@@ -13,6 +13,8 @@
 
 import std/[strutils, tables, options, sets, unicode]
 import ../../core/xlangtypes
+import ../../core/xlang_children
+import ../../core/apply_to_kids
 import tuck_names, tuck_lib
 
 # =============================================================================
@@ -230,6 +232,8 @@ type
     generic*: TypeInfo            ## an instance: the template it was made from
     typeArgs*: seq[TType]         ## an instance: its arguments
     staticVars*: seq[string]      ## mutable statics: unsupported, reported
+    staticFields*: seq[XLangNode] ## non-constant static field declarations
+    staticInits*: seq[XLangNode]  ## bodies of the type's `static { }` blocks, in order
     flattened: bool
 
   ConstInfo* = object
@@ -292,6 +296,8 @@ const
               "Array", "seq", "Seq", "Vec", "vector", "Iterable", "Sequence",
               "MutableList", "Slice", "Span", "ReadOnlySpan", "ImmutableArray"]
   OptNames = ["Optional", "Option", "Nullable", "Maybe"]
+  SetNames = ["Set", "HashSet", "LinkedHashSet", "MutableSet", "ISet"]
+  SortedSetNames = ["TreeSet", "SortedSet", "NavigableSet", "SortedDictionary.Keys"]
   MapNames = ["Dictionary", "IDictionary", "IReadOnlyDictionary", "SortedDictionary",
               "Map", "HashMap", "TreeMap", "LinkedHashMap", "BTreeMap", "MutableMap"]
 
@@ -340,6 +346,11 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     return named(m.types[name].name)
   if short in SeqNames:
     return seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+  if short in SetNames or short in SortedSetNames:
+    # a Seq that holds each value once (and, sorted, in order): see jvMethod
+    result = seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+    result.name = if short in SetNames: "set" else: "sortedset"
+    return
   if short in MapNames and args.len == 2:
     return mapOf(m.mapType(args[0]), m.mapType(args[1]))
   if short in OptNames and args.len > 0:
@@ -715,6 +726,7 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
         m.addConst(mem.fieldName, some(mem.fieldType), init, ti)
       else:
         ti.staticVars.add mem.fieldName
+        ti.staticFields.add mem
       return
     ti.fields.add FieldInfo(src: mem.fieldName, typ: m.mapType(mem.fieldType),
                             init: if mem.fieldInitializer.isSome: mem.fieldInitializer.get else: nil,
@@ -757,6 +769,9 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
     discard   # lifted by declareTypes / collectDecls
   of xnkBlockStmt:
     for x in mem.blockBody: m.collectMember(ti, x)
+  of xnkInitializerBlock:
+    if mem.initIsStatic: ti.staticInits.add mem.initBody
+    else: m.warnings.add "instance initializer block of " & ti.src & " not translated"
   of xnkComment, xnkEmptyStmt, xnkPassStmt, xnkDecorator, xnkAttribute,
      xnkDestructorDecl:
     discard
@@ -856,6 +871,8 @@ proc collectType(m: Model, d: XLangNode, src: string) =
     for em in d.enumMembers:
       if em.kind == xnkEnumMember:
         ti.enumMembers.add (em.enumMemberName, names.fresh(enumMemberName(em.enumMemberName)))
+    # a rich enum's (Java) methods are fns over it; its statics are module fns
+    for mem in d.enumBody: m.collectMember(ti, mem)
   of xnkSumTypeDecl:
     # a template's own fields are untyped (its parameters are unknown): only
     # its variants' names are read off it. Each instance types its own.
@@ -1133,6 +1150,90 @@ proc promoteGlobals*(m: Model, written: HashSet[string]) =
     f.name = m.taken.fresh(valueName(g.declName))
     m.addFreeFn f
   m.globals = keep
+
+proc staticRefs(n: XLangNode, ti: TypeInfo, names: HashSet[string]): HashSet[string] =
+  ## The statics of `ti` among `names` that `n` reads or writes, bare or
+  ## qualified (`Base32.characters`).
+  var r: HashSet[string]
+  walkAll(n, proc(k: XLangNode) =
+    if k.kind == xnkIdentifier and k.identName in names: r.incl k.identName
+    elif k.kind == xnkMemberAccessExpr and k.memberName in names and
+         k.memberExpr.kind == xnkIdentifier and k.memberExpr.identName == ti.src:
+      r.incl k.memberName)
+  r
+
+proc unqualifyStatics(n: var XLangNode, ti: TypeInfo, names: HashSet[string]) =
+  ## `Base32.characters` → `characters`: inside a promoted static's own fn
+  ## the statics it replays are locals.
+  let cls = ti.src
+  visit(n, proc(x: var XLangNode) =
+    if x.kind == xnkMemberAccessExpr and x.memberName in names and
+       x.memberExpr.kind == xnkIdentifier and x.memberExpr.identName == cls:
+      x = XLangNode(kind: xnkIdentifier, identName: x.memberName))
+
+proc promoteStatics*(m: Model, written: HashSet[string]) =
+  ## A static field nothing but its own initializer and the type's
+  ## `static { }` blocks writes is a table computed once in the source. Tuck
+  ## has no module state, so it becomes a static fn of no parameters that
+  ## computes it: the statics it depends on are declared as locals (with
+  ## their initializers, in declaration order), the static blocks that touch
+  ## any of them are replayed, and the field is returned. Each read calls the
+  ## fn, which recomputes the table: the value is the same, the time is not.
+  ## A static written anywhere else is state, and stays in `staticVars`.
+  for ti in m.types.values:
+    if ti.staticFields.len == 0: continue
+    var all: HashSet[string]
+    for f in ti.staticFields: all.incl f.fieldName
+    var keep: seq[string]
+    for target in ti.staticFields:
+      let tname = target.fieldName
+      if tname in written or (target.fieldInitializer.isNone and ti.staticInits.len == 0):
+        keep.add tname
+        continue
+      # the statics `target` depends on, and the blocks that compute them
+      var need = toHashSet([tname])
+      var blocks: seq[bool] = newSeq[bool](ti.staticInits.len)
+      var changed = true
+      while changed:
+        changed = false
+        for f in ti.staticFields:
+          if f.fieldName in need and f.fieldInitializer.isSome:
+            for r in staticRefs(f.fieldInitializer.get, ti, all):
+              if r notin need: need.incl r; changed = true
+        for i, b in ti.staticInits:
+          let refs = staticRefs(b, ti, all)
+          if not blocks[i] and (refs * need).len > 0:
+            blocks[i] = true; changed = true
+          if blocks[i]:
+            for r in refs:
+              if r notin need: need.incl r; changed = true
+      var stmts: seq[XLangNode]
+      for f in ti.staticFields:
+        if f.fieldName notin need: continue
+        var d = XLangNode(kind: xnkVarDecl, declName: f.fieldName, declType: some(f.fieldType))
+        if f.fieldInitializer.isSome:
+          var v: XLangNode
+          deepCopy(v, f.fieldInitializer.get)
+          unqualifyStatics(v, ti, need)
+          d.initializer = some(v)
+        stmts.add d
+      for i, b in ti.staticInits:
+        if not blocks[i]: continue
+        var c: XLangNode
+        deepCopy(c, b)
+        unqualifyStatics(c, ti, need)
+        if c.kind == xnkBlockStmt: stmts.add c.blockBody else: stmts.add c
+      stmts.add XLangNode(kind: xnkReturnStmt,
+                          returnExpr: some(XLangNode(kind: xnkIdentifier, identName: tname)))
+      let f = m.newFn(fkStatic, ti, tname, @[], m.mapType(target.fieldType),
+                      XLangNode(kind: xnkBlockStmt, blockBody: stmts), target)
+      f.isGlobal = true
+      # named as assignNames names a static
+      let plain = valueName(tname)
+      f.name = if plain notin m.taken and not m.fns.hasKey(tname): m.taken.fresh(plain)
+               else: m.taken.fresh(valueName(ti.name) & typeName(tname))
+      ti.statics.add f
+    ti.staticVars = keep
 
 # =============================================================================
 # Inheritance flattening and conformance

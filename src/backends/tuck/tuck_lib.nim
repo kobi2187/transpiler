@@ -595,7 +595,7 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
     return "NaN"
   if s == "inf" or s == "-inf":
     var word = "inf"
-    if style == 0:
+    if style == 0 or style == 4:
       word = "Infinity"
     if style == 3:
       word = "Inf"
@@ -609,7 +609,7 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
   let ds = f.fpDigits
   let n = ds.len
   if n == 0:
-    if style == 2:
+    if style == 2 or style == 4:
       return sign + "0.0"
     return sign + "0"
   let e = f.fpPoint - 1
@@ -617,6 +617,10 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
     var m = {t: ds, index: 0} charAt
     if n > 1:
       m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
+    elif style == 4:
+      m = m + ".0"
+    if style == 4:
+      return sign + m + "E" + e.toStr
     let ea = if e < 0: 0 - e else: e
     if style == 0 or style == 3:
       let pad = if ea < 10: "0" else: ""
@@ -628,7 +632,7 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
   if p <= 0:
     return sign + "0." + ({n: 0 - p} strZeros) + ds
   if p >= n:
-    if style == 2:
+    if style == 2 or style == 4:
       return sign + ds + ({n: p - n} strZeros) + ".0"
     return sign + ds + ({n: p - n} strZeros)
   return sign + ({s: ds, lo: 0, hi: p} strSlice) + "." + ({s: ds, lo: p, hi: n} strSlice)""",
@@ -879,6 +883,98 @@ fn rsRadix({n: int, base: int, upper: bool}) -> str:
       out = ({t: lowerDigits, index: d} charAt) + out
     v = v /i base
   return out"""),
+  # --- Java -------------------------------------------------------------------
+  # `Double.toString`: the shortest digits, an exponent below 1e-3 or from
+  # 1e7 (`1.0E-5`, `1.234E7`), a fraction always (`45.0`)
+  "jvFloatStr": lib("""
+fn jvFloatStr({x: f64}) -> str:
+  return {x: x, lo: -3, hi: 7, style: 4} floatLayout""", ["floatLayout"], []),
+  # `AbstractCollection.toString`: `[a, b]`
+  "jvSeqStr": lib("""
+fn jvSeqStr({parts: Seq[str]}) -> str:
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"""", [], ["str"]),
+  # `AbstractMap.toString`: `{k=v, k2=v2}`
+  "jvMapStr": lib("""
+fn jvMapStr({keys: Seq[str], vals: Seq[str]}) -> str:
+  var parts: Seq[str] = []
+  for i, k in keys:
+    parts = parts.push {value: k + "=" + vals[i]}
+  return "{" + ({parts: parts, sep: ", "} joinStr) + "}"""", [], ["str", "seq"]),
+  # a HashSet's `add`: no duplicates
+  "seqAddUnique": lib("""
+fn seqAddUnique[T]({items: Seq[T], value: T}) -> Seq[T]:
+  for x in items:
+    if x == value:
+      return items
+  return items.push {value: value}""", [], ["seq"]),
+  # a TreeSet's `add`: sorted, no duplicates
+  "seqAddSorted": lib("""
+fn seqAddSorted[T]({items: Seq[T], value: T}) -> Seq[T]:
+  var out: Seq[T] = []
+  var placed = false
+  for x in items:
+    if x == value:
+      return items
+    if not placed and value < x:
+      out = out.push {value: value}
+      placed = true
+    out = out.push {value: x}
+  if not placed:
+    out = out.push {value: value}
+  return out""", [], ["seq"]),
+  # `String.split(sep)` with a literal separator: trailing empty strings dropped
+  "jvSplit": lib("""
+fn jvSplit({s: str, sep: str}) -> Seq[str]:
+  let parts = {s: s, sep: sep} strSplit
+  var n = parts.len
+  for n > 0 and parts[n - 1] == "":
+    n -= 1
+  if n == 0 and s == "":
+    return [""]
+  return {items: parts, lo: 0, hi: n} seqSlice""", ["strSplit", "seqSlice"]),
+  # `String.compareTo`: the first differing char's difference, else the lengths'
+  "jvStrCompare": lib("""
+fn jvStrCompare({a: str, b: str}) -> int:
+  let n = if a.len < b.len: a.len else: b.len
+  for i in 0 .. (n - 1):
+    let x = ({t: a, index: i} byteAt) ~int
+    let y = ({t: b, index: i} byteAt) ~int
+    if x != y:
+      return x - y
+  return a.len - b.len""", [], ["str"]),
+  "strIndexFrom": lib("""
+fn strIndexFrom({s: str, sub: str, start: int}) -> int:
+  let from = if start < 0: 0 else: start
+  for i in from .. (s.len - sub.len):
+    let found = {s: s, sub: sub, pos: i} strMatchAt
+    if found:
+      return i
+  return -1""", ["strMatchAt"]),
+  "strReverse": lib("""
+fn strReverse({s: str}) -> str:
+  var out = ""
+  for c in ({s: s} strChars):
+    out = c + out
+  return out""", ["strChars"]),
+  "f64Floor": lib("""
+fn f64Floor({x: f64}) -> f64:
+  let t = (x ~int) ~f64
+  if t > x:
+    return t - 1.0
+  return t""", [], []),
+  "f64Ceil": lib("""
+fn f64Ceil({x: f64}) -> f64:
+  let t = (x ~int) ~f64
+  if t < x:
+    return t + 1.0
+  return t""", [], []),
+  # `System.arraycopy`: `dst` with `n` elements of `src` from `sp` written at `dp`
+  "seqCopyInto": lib("""
+fn seqCopyInto[T]({dst: Seq[T], dp: int, src: Seq[T], sp: int, n: int}) -> Seq[T]:
+  var out = dst
+  for i in 0 .. (n - 1):
+    {items: out, index: dp + i, value: src[sp + i]} setAt
+  return out""", [], ["seq"]),
   "csBoolStr": lib("""
 fn csBoolStr({b: bool}) -> str:
   if b:

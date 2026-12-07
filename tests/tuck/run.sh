@@ -11,6 +11,10 @@
 #               absent). Built into $CARGO_TARGET_DIR when set, else under the
 #               work dir, never into the tracked target/; the expected output
 #               is what rustc's build of NAME.rs prints
+#   NAME.java   Java, read by src/parsers/java (JavaParser; skipped when
+#               `javac` is absent). Its jars are fetched into the parser's
+#               ignored lib/ by its build.sh; the classes are built under the
+#               work dir. The expected output is what `java` prints
 #   NAME.xljs   XLang JSON as-is, for the source-specific (xnkExternal_*) kinds
 #               no parser that builds here produces; make_lowering_xljs.py
 #               writes lowering.xljs
@@ -24,6 +28,9 @@
 # Stages 2-4 need the Tuck compiler: $TUCK, else `tuck` on PATH, else a
 # sibling checkout's ../tuck/tuck; without one they SKIP. `tuck b` drives the
 # Nim compiler, which must be on PATH.
+#
+# With KEEP=DIR, each case's NAME.xljs is copied to DIR beside its expected
+# NAME.out: a corpus for the reporters (reporters/README.md).
 #
 # Usage: tests/tuck/run.sh [--bless] [NAME...]
 
@@ -97,6 +104,20 @@ rs_parser() {
 }
 [ -n "$TUCK" ] || echo -e "${YELLOW}No Tuck compiler found: check, build and run stages SKIP${NC}"
 
+java_parser() {
+  # prints the classpath of a built Java parser
+  local src="$ROOT/src/parsers/java"
+  if [ ! -f "$WORK/javaparser.built" ]; then
+    ls "$src"/lib/javaparser-core-*.jar >/dev/null 2>&1 \
+      || (cd "$src" && bash build.sh) > "$WORK/javabuild.log" 2>&1 || return 1
+    mkdir -p "$WORK/javaparser"
+    javac -d "$WORK/javaparser" -cp "$(ls "$src"/lib/*.jar | tr '\n' ':')" \
+      "$src/JavaToXLangParser.java" >> "$WORK/javabuild.log" 2>&1 || return 1
+    touch "$WORK/javaparser.built"
+  fi
+  echo "$(ls "$src"/lib/*.jar | tr '\n' ':')$WORK/javaparser"
+}
+
 # --- one case ------------------------------------------------------------------
 
 to_xljs() {
@@ -115,6 +136,11 @@ to_xljs() {
           local dll; dll="$(cs_parser)" || { echo "C# parser build failed"; return 1; }
           dotnet "$dll" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" \
             || { echo "C# parse failed"; return 1; } ;;
+    *.java) command -v javac >/dev/null 2>&1 || { echo "no javac"; return 2; }
+          local jcp; jcp="$(java_parser)" || { echo "Java parser build failed"; return 1; }
+          cp "$src" "$dir/$name.java"
+          java -cp "$jcp" JavaToXLangParser "$dir/$name.java" > "$dir/$name.xljs" \
+            2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "Java parse failed"; return 1; } ;;
     *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }
           local rsp; rsp="$(rs_parser)" || { echo "Rust parser build failed"; return 1; }
           cp "$src" "$dir/$name.rs"
@@ -130,6 +156,10 @@ run_case() {
   local why; why="$(to_xljs "$src" "$name")"; local rc=$?
   if [ $rc -eq 2 ]; then skipped "$name: $why"; return; fi
   if [ $rc -ne 0 ]; then bad "$name: $why"; return; fi
+  if [ -n "${KEEP:-}" ]; then
+    mkdir -p "$KEEP" && cp "$dir/$name.xljs" "$KEEP/" &&
+      { [ ! -f "$EXPECTED/$name.out" ] || cp "$EXPECTED/$name.out" "$KEEP/"; }
+  fi
 
   # 1. transpile; the golden is the review of any emitter change
   (cd "$dir" && "$WORK/transpiler" "$name.xljs" --target-lang:tuck --stdout) \
@@ -174,7 +204,7 @@ run_case() {
 # --- all cases -----------------------------------------------------------------
 
 echo
-for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.xljs; do
+for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.xljs; do
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi

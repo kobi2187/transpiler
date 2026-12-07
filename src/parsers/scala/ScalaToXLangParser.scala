@@ -1,6 +1,5 @@
 import scala.meta._
 import scala.meta.parsers.Parsed
-import scala.io.Source
 import java.io.{File, PrintWriter}
 import java.nio.file.{Files, Paths}
 import scala.collection.mutable
@@ -119,7 +118,7 @@ object ScalaToXLangParser {
   private def processSingleFile(scalaFile: File, outputToStdout: Boolean): Unit = {
     val filePath = scalaFile.getAbsolutePath
     try {
-      val code = Source.fromFile(filePath).mkString
+      val code = scala.io.Source.fromFile(filePath).mkString
       val parsed = code.parse[Source]
 
       parsed match {
@@ -298,12 +297,12 @@ object ScalaToXLangParser {
         ),
         "constructorIsPrivate" -> cls.mods.exists(_.is[Mod.Private]),
         "constructorIsProtected" -> cls.mods.exists(_.is[Mod.Protected]),
-        "constructorIsPublic" -> !cls.mods.exists(_.is[Mod.Private]) && !cls.mods.exists(_.is[Mod.Protected])
+        "constructorIsPublic" -> (!cls.mods.exists(_.is[Mod.Private]) && !cls.mods.exists(_.is[Mod.Protected]))
       )
     }
 
     // Add other members
-    members ++= cls.templ.stats.map(_.map(convertMember).toSeq).getOrElse(Seq.empty)
+    members ++= cls.templ.stats.map(convertMember)
 
     Map(
       "kind" -> "xnkClassDecl",
@@ -315,14 +314,14 @@ object ScalaToXLangParser {
       "typeIsAbstract" -> cls.mods.exists(_.is[Mod.Abstract]),
       "typeIsPrivate" -> cls.mods.exists(_.is[Mod.Private]),
       "typeIsProtected" -> cls.mods.exists(_.is[Mod.Protected]),
-      "typeIsPublic" -> !cls.mods.exists(_.is[Mod.Private]) && !cls.mods.exists(_.is[Mod.Protected])
+      "typeIsPublic" -> (!cls.mods.exists(_.is[Mod.Private]) && !cls.mods.exists(_.is[Mod.Protected]))
     )
   }
 
   private def convertTrait(trt: Defn.Trait): Map[String, Any] = {
     incrementStat("TraitDecl")
 
-    val members = trt.templ.stats.map(_.map(convertMember).toSeq).getOrElse(Seq.empty)
+    val members = trt.templ.stats.map(convertMember)
 
     Map(
       "kind" -> "xnkInterfaceDecl",
@@ -334,14 +333,14 @@ object ScalaToXLangParser {
       "typeIsAbstract" -> true,  // Traits are always abstract
       "typeIsPrivate" -> trt.mods.exists(_.is[Mod.Private]),
       "typeIsProtected" -> trt.mods.exists(_.is[Mod.Protected]),
-      "typeIsPublic" -> !trt.mods.exists(_.is[Mod.Private]) && !trt.mods.exists(_.is[Mod.Protected])
+      "typeIsPublic" -> (!trt.mods.exists(_.is[Mod.Private]) && !trt.mods.exists(_.is[Mod.Protected]))
     )
   }
 
   private def convertObject(obj: Defn.Object): Map[String, Any] = {
     incrementStat("ObjectDecl")
 
-    val members = obj.templ.stats.map(_.map(convertMember).toSeq).getOrElse(Seq.empty)
+    val members = obj.templ.stats.map(convertMember)
 
     // Objects are singleton instances - mark as static class
     Map(
@@ -354,7 +353,7 @@ object ScalaToXLangParser {
       "typeIsAbstract" -> false,
       "typeIsPrivate" -> obj.mods.exists(_.is[Mod.Private]),
       "typeIsProtected" -> obj.mods.exists(_.is[Mod.Protected]),
-      "typeIsPublic" -> !obj.mods.exists(_.is[Mod.Private]) && !obj.mods.exists(_.is[Mod.Protected])
+      "typeIsPublic" -> (!obj.mods.exists(_.is[Mod.Private]) && !obj.mods.exists(_.is[Mod.Protected]))
     )
   }
 
@@ -405,7 +404,7 @@ object ScalaToXLangParser {
       "methodIsFinal" -> defn.mods.exists(_.is[Mod.Final]),
       "methodIsPrivate" -> defn.mods.exists(_.is[Mod.Private]),
       "methodIsProtected" -> defn.mods.exists(_.is[Mod.Protected]),
-      "methodIsPublic" -> !defn.mods.exists(_.is[Mod.Private]) && !defn.mods.exists(_.is[Mod.Protected])
+      "methodIsPublic" -> (!defn.mods.exists(_.is[Mod.Private]) && !defn.mods.exists(_.is[Mod.Protected]))
     )
   }
 
@@ -444,7 +443,7 @@ object ScalaToXLangParser {
           "fieldIsTransient" -> false,
           "fieldIsPrivate" -> mods.exists(_.is[Mod.Private]),
           "fieldIsProtected" -> mods.exists(_.is[Mod.Protected]),
-          "fieldIsPublic" -> !mods.exists(_.is[Mod.Private]) && !mods.exists(_.is[Mod.Protected])
+          "fieldIsPublic" -> (!mods.exists(_.is[Mod.Private]) && !mods.exists(_.is[Mod.Protected]))
         )
       case Defn.Var(mods, pats, decltpe, rhs) =>
         val name = pats.headOption.map(_.syntax).getOrElse("_")
@@ -459,7 +458,7 @@ object ScalaToXLangParser {
           "fieldIsTransient" -> false,
           "fieldIsPrivate" -> mods.exists(_.is[Mod.Private]),
           "fieldIsProtected" -> mods.exists(_.is[Mod.Protected]),
-          "fieldIsPublic" -> !mods.exists(_.is[Mod.Private]) && !mods.exists(_.is[Mod.Protected])
+          "fieldIsPublic" -> (!mods.exists(_.is[Mod.Private]) && !mods.exists(_.is[Mod.Protected]))
         )
       case _ =>
         Map("kind" -> "xnkUnknown")
@@ -568,6 +567,14 @@ object ScalaToXLangParser {
       Map("kind" -> "xnkNamedType", "typeName" -> tpe.syntax)
   }
 
+  private def convertBlockStat(stat: Stat): Map[String, Any] = stat match {
+    case t: Term => convertTerm(t)
+    case v: Defn.Val => convertVal(v)
+    case v: Defn.Var => convertVar(v)
+    case d: Defn.Def => convertDef(d)
+    case other => convertTopLevelStat(other)
+  }
+
   private def convertTerm(term: Term): Map[String, Any] = term match {
     case Term.Apply(fun, args) =>
       incrementStat("CallExpr")
@@ -632,7 +639,7 @@ object ScalaToXLangParser {
       incrementStat("BlockStmt")
       Map(
         "kind" -> "xnkBlockStmt",
-        "blockBody" -> stats.map(convertTerm).toSeq
+        "blockBody" -> stats.map(convertBlockStat).toSeq
       )
 
     case Term.Return(expr) =>

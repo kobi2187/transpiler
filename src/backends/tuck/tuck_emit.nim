@@ -503,6 +503,14 @@ proc fieldRef(e: Emitter, ti: TypeInfo, base: Ex, src: string): Option[Ex] =
       return some(r)
   none(Ex)
 
+proc staticTable(e: Emitter, ti: TypeInfo, src: string): Option[Ex] =
+  ## A static field promoted to a fn (`promoteStatics`): read by calling it.
+  for f in ti.findStatics(src):
+    if f.isGlobal and f.params.len == 0:
+      e.calls(f)
+      return some(ex("{} " & f.name, f.ret, fCall))
+  none(Ex)
+
 proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   let src = n.identName
   let local = e.lookup(src)
@@ -515,6 +523,13 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   if e.cls != nil and (e.cls.src & "." & src) in e.m.classConsts:
     let c = e.m.classConsts[e.cls.src & "." & src]
     return ex(c.name, c.typ)
+  if e.cls != nil:
+    let s = e.staticTable(e.cls, src)
+    if s.isSome: return s.get
+  if e.cls != nil and e.cls.kind == tyEnum:
+    # a rich enum's own member, named bare in its methods
+    for (s, tn) in e.cls.enumMembers:
+      if s == src: return ex(e.cls.name & "." & tn, named(e.cls.name), fChain)
   if src in e.m.consts: return ex(e.m.consts[src].name, e.m.consts[src].typ)
   for f in e.m.fns.getOrDefault(src, @[]):
     if f.isGlobal:
@@ -688,6 +703,51 @@ proc stubCall(e: Emitter, name: string, recv: Option[Ex], args: seq[XLangNode],
   for i, p in params: parts.add p.name & ": " & vals[i]
   ex("{" & parts.join(", ") & "} " & stubName, ret, fCall)
 
+proc jvSeqText(e: Emitter, x: Ex): Ex
+
+proc isTypeName(e: Emitter, n: XLangNode): TypeInfo
+
+proc enumFn(e: Emitter, ti: TypeInfo, what: string): string =
+  ## A fn over enum `ti` by a `match`: `ordinal` (its position) or `name`
+  ## (its source spelling, as Java's `name()` and `toString()` give it).
+  result = what & "Of" & ti.name
+  var body = "fn " & result & "({self: " & ti.name & "}) -> " &
+             (if what == "ordinal": "int" else: "str") & ":\n  match self:"
+  for i, (s, tn) in ti.enumMembers:
+    body.add "\n    " & tn & ":\n      return " &
+             (if what == "ordinal": $i else: "\"" & s & "\"")
+  e.helper(result, body)
+
+proc enumCall(e: Emitter, ti: TypeInfo, what: string, x: Ex): Ex =
+  let f = e.enumFn(ti, what)
+  ex("{self: " & e.asPayload(x).code & "} " & f, if what == "ordinal": tInt else: tStr, fCall)
+
+proc namesValue(e: Emitter, n: XLangNode): bool =
+  ## Whether a dotted name reads a value (a local, a field, an enum member, a
+  ## class constant or static table) rather than naming a class or package:
+  ## `Direction.RIGHT.equals(x)` and `BASE32.charAt(i)` are method calls.
+  proc ofType(ti: TypeInfo, s: string): bool =
+    if (ti.src & "." & s) in e.m.classConsts: return true
+    for f in ti.findStatics(s):
+      if f.isGlobal and f.params.len == 0: return true
+    if ti.kind == tyEnum:
+      for (src, _) in ti.enumMembers:
+        if src == s: return true
+    false
+  case n.kind
+  of xnkIdentifier:
+    let s = n.identName
+    if e.lookup(s).isSome or s in e.m.consts: return true
+    if e.cls != nil:
+      if e.inMember and e.cls.findField(s) >= 0: return true
+      if ofType(e.cls, s): return true
+    false
+  of xnkMemberAccessExpr:
+    let ti = e.isTypeName(n.memberExpr)
+    if ti != nil: return ofType(ti, n.memberName)
+    e.namesValue(n.memberExpr)
+  else: false
+
 proc toStr(e: Emitter, x: Ex): Ex =
   if x.typ.kind == tkStr and x.typ.name == "error":
     return e.libCall("errText", @[x], tStr)   # a nil error prints `<nil>`
@@ -700,6 +760,12 @@ proc toStr(e: Emitter, x: Ex): Ex =
     return e.libCall("rsFloatStr", @[x], tStr)   # Display: `7`, never `1e20`
   if e.m.sourceLang == "go" and x.typ.kind == tkFloat:
     return e.libCall("goFloatStr", @[x], tStr)   # `%v`: `7`, `1e+06`, `+Inf`
+  if e.m.sourceLang == "java":
+    # `Double.toString`: `45.0`, `1.0E-5`; a collection as `[a, b]`
+    if x.typ.kind == tkFloat: return e.libCall("jvFloatStr", @[x], tStr)
+    if x.typ.kind == tkSeq: return e.jvSeqText(x)
+    let ti = e.m.userType(x.typ)
+    if ti != nil and ti.kind == tyEnum: return e.enumCall(ti, "name", x)   # `RIGHT`
   if e.m.sourceLang == "csharp":
     # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
     if x.typ.kind == tkFloat: return e.libCall("csFloatStr", @[x], tStr)
@@ -1696,6 +1762,477 @@ proc csMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
   else: discard
   none(Ex)
 
+# --- Java's std (also what Kotlin and Scala reach through the JVM) -------------
+# String and StringBuilder (a str), List (a Seq), Set (a Seq marked "set" or
+# "sortedset": `add` skips a value already there, a TreeSet keeps its order),
+# Map (a Map, in insertion order where a HashMap's is its hashes'). A method
+# that changes its receiver assigns it its new value, as C#'s do.
+
+proc mapStore(e: Emitter, m, key, value: Ex)
+proc mapRead(e: Emitter, m: Ex, key: XLangNode, fn: string, ret: TType): Ex
+
+const JvMutators = ["add", "addAll", "put", "putAll", "remove", "clear", "append",
+                    "insert", "set", "sort", "setLength", "reverse", "deleteCharAt",
+                    "putIfAbsent", "removeAll", "retainAll"]
+
+proc isSetType(t: TType): bool = t.kind == tkSeq and t.name in ["set", "sortedset"]
+
+proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
+              args: seq[XLangNode], isStmt: bool): Option[Ex] =
+  proc arg(i: int, t: TType = nil): Ex =
+    let x = e.expr(args[i].argOf, t)
+    if t.isNil: x else: e.coerce(x, t)
+  proc store(value: Ex): Option[Ex] =
+    ## the receiver assigned `value`; as a value, the call is the receiver
+    ## (StringBuilder's `append` returns it)
+    let place = e.assignTarget(base)
+    e.flush()
+    e.line place.code & " = " & value.code
+    some(if isStmt: ex("", tVoid) else: place)
+  proc length(x: Ex): Ex = ex(e.asReceiver(x).code & ".len", tInt, fChain)
+  proc slice(x, lo, hi: Ex): Ex = e.libCall("strSlice", @[x, lo, hi], tStr)
+  proc plus(a, b: Ex): Ex =
+    ex(e.asOperand(a, 1, false).code & " + " & e.asOperand(b, 1, true).code, tInt, fBin, 1)
+  let eti = e.m.userType(recv.typ)
+  if eti != nil and eti.kind == tyEnum:
+    case name
+    of "equals":
+      if args.len == 1:
+        return some(ex(e.asOperand(recv, 0, false).code & " == " &
+                       e.asOperand(arg(0, recv.typ), 0, true).code, tBool, fBin, 0))
+    of "ordinal", "hashCode":
+      if args.len == 0: return some(e.enumCall(eti, "ordinal", recv))
+    of "name", "toString":
+      if args.len == 0: return some(e.enumCall(eti, "name", recv))
+    of "compareTo":
+      if args.len == 1:
+        let a = e.enumCall(eti, "ordinal", recv)
+        let b = e.enumCall(eti, "ordinal", arg(0, recv.typ))
+        return some(ex(e.asOperand(a, 1, false).code & " - " & e.asOperand(b, 1, true).code,
+                       tInt, fBin, 1))
+    else: discard
+  case recv.typ.kind
+  of tkStr:
+    case name
+    # StringBuilder: a str that its calls change
+    of "append":
+      if args.len == 1: return store(e.concat(@[recv, e.toStr(arg(0))]))
+    of "insert":
+      if args.len == 2:
+        let r = e.hoist(recv)
+        let at = e.hoist(arg(0, tInt))
+        return store(e.concat(@[slice(r, ex("0", tInt), at), e.toStr(arg(1)),
+                                slice(r, at, length(r))]))
+    of "setLength":
+      if args.len == 1: return store(slice(recv, ex("0", tInt), arg(0, tInt)))
+    of "deleteCharAt":
+      if args.len == 1:
+        let r = e.hoist(recv)
+        let at = e.hoist(arg(0, tInt))
+        return store(e.concat(@[slice(r, ex("0", tInt), at),
+                                slice(r, plus(at, ex("1", tInt)), length(r))]))
+    of "reverse":
+      if args.len == 0: return store(e.libCall("strReverse", @[recv], tStr))
+    of "toString", "intern", "toCharSequence":
+      if args.len == 0: return some(recv)
+    # String
+    of "length":
+      if args.len == 0: return some(length(recv))
+    of "isEmpty":
+      if args.len == 0: return some(ex(e.asOperand(recv, 0, false).code & " == \"\"", tBool, fBin, 0))
+    of "isBlank":
+      if args.len == 0:
+        let t = e.libCall("strTrimSpace", @[recv], tStr)
+        return some(ex(e.asOperand(t, 0, false).code & " == \"\"", tBool, fBin, 0))
+    of "substring", "subSequence":
+      if args.len in 1..2:
+        let r = e.hoist(recv)
+        let lo = arg(0, tInt)
+        let hi = if args.len == 2: arg(1, tInt) else: length(r)
+        return some(slice(r, lo, hi))
+    of "equals", "contentEquals":
+      if args.len == 1:
+        return some(ex(e.asOperand(recv, 0, false).code & " == " &
+                       e.asOperand(e.toStr(arg(0)), 0, true).code, tBool, fBin, 0))
+    of "equalsIgnoreCase":
+      if args.len == 1:
+        let a = e.libCall("strToLower", @[recv], tStr)
+        let b = e.libCall("strToLower", @[arg(0, tStr)], tStr)
+        return some(ex(e.asOperand(a, 0, false).code & " == " & e.asOperand(b, 0, true).code,
+                       tBool, fBin, 0))
+    of "compareTo":
+      if args.len == 1: return some(e.libCall("jvStrCompare", @[recv, arg(0, tStr)], tInt))
+    of "concat":
+      if args.len == 1: return some(e.concat(@[recv, arg(0, tStr)]))
+    of "toCharArray":
+      if args.len == 0: return some(e.libCall("strChars", @[recv], seqOf(tStr)))
+    of "indexOf":
+      if args.len == 2:
+        return some(e.libCall("strIndexFrom", @[recv, e.toStr(arg(0)), arg(1, tInt)], tInt))
+    of "split":
+      if args.len == 1:
+        let sep = arg(0, tStr)
+        if sep.code.len > 2 and sep.code[0] == '"':
+          for c in sep.code[1 .. ^2]:
+            if c in {'\\', '[', '(', '.', '*', '+', '?', '|', '^', '$', '{'}:
+              e.note "`split` with a regular expression read as a literal separator"
+              break
+        return some(e.libCall("jvSplit", @[recv, sep], seqOf(tStr)))
+    of "matches", "replaceAll", "replaceFirst":
+      e.note "`" & name & "` takes a regular expression: Tuck has none, left pending"
+      return none(Ex)
+    else: discard
+    let sig: (string, int, TType) = case name
+      of "contains": ("strContains", 1, tBool)
+      of "startsWith": ("strHasPrefix", 1, tBool)
+      of "endsWith": ("strHasSuffix", 1, tBool)
+      of "indexOf": ("strIndex", 1, tInt)
+      of "lastIndexOf": ("strLastIndex", 1, tInt)
+      of "toUpperCase", "uppercase": ("strToUpper", 0, tStr)
+      of "toLowerCase", "lowercase": ("strToLower", 0, tStr)
+      of "trim", "strip": ("strTrimSpace", 0, tStr)
+      of "replace": ("strReplaceAll", 2, tStr)
+      of "repeat": ("strRepeat", 1, tInt)
+      else: ("", 0, tVoid)
+    # `toUpperCase(Locale.ROOT)`: the locale is dropped (ASCII case mapping)
+    let nargs = if name in ["toUpperCase", "toLowerCase"] and args.len == 1: 0 else: args.len
+    if sig[0].len > 0 and nargs == sig[1]:
+      var xs = @[recv]
+      for i in 0 ..< nargs:
+        xs.add(if sig[0] == "strRepeat": arg(i, tInt) else: e.toStr(arg(i, tStr)))
+      return some(e.libCall(sig[0], xs, if sig[0] == "strRepeat": tStr else: sig[2]))
+  of tkSeq:
+    let el = recv.typ.elem
+    case name
+    of "add", "addLast", "offer", "push":
+      if args.len == 1:
+        let v = arg(0, el)
+        let fn = case recv.typ.name
+                 of "set": "seqAddUnique"
+                 of "sortedset": "seqAddSorted"
+                 else: ""
+        if fn.len > 0: return store(e.libCall(fn, @[recv, v], recv.typ))
+        e.useImport "seq"
+        return store(ex(e.asReceiver(recv).code & ".push {value: " & e.asPayload(v).code & "}",
+                        recv.typ, fChain))
+      if args.len == 2 and not recv.typ.isSetType:
+        return store(e.libCall("seqInsert", @[recv, arg(0, tInt), arg(1, el)], recv.typ))
+    of "addFirst":
+      if args.len == 1:
+        return store(e.libCall("seqInsert", @[recv, ex("0", tInt), arg(0, el)], recv.typ))
+    of "addAll":
+      if args.len == 1:
+        if recv.typ.isSetType:
+          let other = e.hoist(arg(0, recv.typ))
+          var acc = recv
+          let fn = if recv.typ.name == "sortedset": "seqAddSorted" else: "seqAddUnique"
+          let place = e.assignTarget(base)
+          e.flush()
+          let it = e.temp("item")
+          e.line "for " & it & " in " & other.code & ":"
+          e.line "  " & place.code & " = " & e.libCall(fn, @[place, ex(it, el)], recv.typ).code
+          discard acc
+          return some(ex("", tVoid))
+        return store(e.libCall("seqConcat", @[recv, arg(0, recv.typ)], recv.typ))
+    of "get", "elementAt":
+      if args.len == 1:
+        let i = e.asPayload(arg(0, tInt))
+        return some(ex(e.asReceiver(recv).code & "[" & i.code & "]", el, fChain))
+    of "set":
+      if args.len == 2 and isStmt:
+        let place = e.assignTarget(base)
+        let i = e.asPayload(arg(0, tInt))
+        let v = e.asPayload(arg(1, el))
+        e.flush()
+        e.line place.code & "[" & i.code & "] = " & v.code
+        return some(ex("", tVoid))
+    of "size", "length", "count":
+      if args.len == 0: return some(length(recv))
+    of "isEmpty":
+      if args.len == 0: return some(ex(length(recv).code & " == 0", tBool, fBin, 0))
+    of "contains":
+      if args.len == 1: return some(e.libCall("seqContains", @[recv, arg(0, el)], tBool))
+    of "indexOf":
+      if args.len == 1: return some(e.libCall("seqIndexOf", @[recv, arg(0, el)], tInt))
+    of "remove":
+      if args.len == 1:
+        let a = arg(0)
+        # List.remove(int) takes an index, Collection.remove(Object) a value
+        if a.typ.kind == tkInt and el.kind != tkInt and not recv.typ.isSetType:
+          return store(e.libCall("seqRemoveAt", @[recv, a], recv.typ))
+        if a.typ.kind == tkInt and el.kind == tkInt and not recv.typ.isSetType:
+          e.note "`remove` of an int list read as remove-at-index (Java's `remove(int)`)"
+          return store(e.libCall("seqRemoveAt", @[recv, a], recv.typ))
+        return store(e.libCall("seqRemove", @[recv, e.coerce(a, el)], recv.typ))
+    of "clear":
+      if args.len == 0: return store(Ex(code: "[]", typ: recv.typ, form: fAtom))
+    of "sort":
+      if args.len == 0 or (args.len == 1 and args[0].argOf.kind == xnkNoneLit):
+        return store(e.libCall("seqSorted", @[recv], recv.typ))
+    of "reverse":
+      if args.len == 0: return store(e.libCall("seqReversed", @[recv], recv.typ))
+    of "subList":
+      if args.len == 2:
+        return some(e.libCall("seqSlice", @[recv, arg(0, tInt), arg(1, tInt)], recv.typ))
+    of "first", "getFirst", "peek", "peekFirst", "element":
+      if args.len == 0: return some(ex(e.asReceiver(recv).code & "[0]", el, fChain))
+    of "last", "getLast", "peekLast":
+      if args.len == 0:
+        let r = e.hoist(recv)
+        return some(ex(r.code & "[" & r.code & ".len - 1]", el, fChain))
+    of "toArray", "toList", "stream", "boxed", "asList":
+      if args.len == 0: return some(recv)
+    of "equals":
+      if args.len == 1:
+        return some(ex(e.asOperand(recv, 0, false).code & " == " &
+                       e.asOperand(arg(0, recv.typ), 0, true).code, tBool, fBin, 0))
+    else: discard
+  of tkMap:
+    case name
+    of "put":
+      if args.len == 2 and isStmt:
+        e.mapStore(e.assignTarget(base), arg(0, recv.typ.key), arg(1, recv.typ.elem))
+        return some(ex("", tVoid))
+    of "get":
+      if args.len == 1: return some(e.mapRead(recv, args[0].argOf, "mapGet", recv.typ.elem))
+    of "getOrDefault":
+      if args.len == 2:
+        return some(e.libCall("mapGet", @[recv, arg(0, recv.typ.key), arg(1, recv.typ.elem)],
+                              recv.typ.elem))
+    of "containsKey":
+      if args.len == 1:
+        let i = e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt)
+        return some(ex(e.hoist(i).code & " >= 0", tBool, fBin, 0))
+    of "containsValue":
+      if args.len == 1:
+        return some(e.libCall("seqContains", @[ex(e.asReceiver(recv).code & ".values",
+                                                  seqOf(recv.typ.elem), fChain),
+                                               arg(0, recv.typ.elem)], tBool))
+    of "remove":
+      if args.len == 1 and isStmt:
+        return store(e.libCall("mapDelete", @[recv, arg(0, recv.typ.key)], recv.typ))
+    of "size":
+      if args.len == 0: return some(ex(e.asReceiver(recv).code & ".keys.len", tInt, fChain))
+    of "isEmpty":
+      if args.len == 0: return some(ex(e.asReceiver(recv).code & ".keys.len == 0", tBool, fBin, 0))
+    of "keySet", "keys":
+      if args.len == 0:
+        e.note "a HashMap's keys are visited in insertion order here, not in Java's hash order"
+        return some(ex(e.asReceiver(recv).code & ".keys", seqOf(recv.typ.key), fChain))
+    of "values":
+      if args.len == 0:
+        return some(ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain))
+    of "clear":
+      if args.len == 0: return store(e.defaultValue(recv.typ))
+    else: discard
+  else: discard
+  none(Ex)
+
+proc jvSeqText(e: Emitter, x: Ex): Ex =
+  ## A collection's text as Java writes it: `[a, b]`, `{k=v}`.
+  if x.typ.kind == tkSeq:
+    var parts = x
+    if x.typ.elem.kind != tkStr:
+      let r = e.hoist(x)
+      let it = e.temp("item")
+      let acc = e.temp("texts")
+      e.flush()
+      e.line "var " & acc & ": Seq[str] = []"
+      e.line "for " & it & " in " & r.code & ":"
+      e.ind += 2
+      let t = e.toStr(ex(it, x.typ.elem))
+      e.flush()
+      e.line acc & " = " & acc & ".push {value: " & e.asPayload(t).code & "}"
+      e.ind -= 2
+      parts = ex(acc, seqOf(tStr))
+    return e.libCall("jvSeqStr", @[parts], tStr)
+  e.hole("a Map's text", tStr)
+
+proc jvQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
+                     expected: TType): Option[Ex] =
+  ## `Math.floor`, `String.valueOf`, `Integer.parseInt`, `Collections.emptySet`,
+  ## `Arrays.toString`, `System.arraycopy`, ...
+  proc arg(i: int, t: TType = nil): Ex =
+    let x = e.expr(args[i].argOf, t)
+    if t.isNil: x else: e.coerce(x, t)
+  let o = (let p = owner.rfind('.'); if p >= 0: owner[p + 1 .. ^1] else: owner)
+  case o
+  of "Math", "StrictMath":
+    case name
+    of "floor", "ceil":
+      if args.len == 1:
+        return some(e.libCall(if name == "floor": "f64Floor" else: "f64Ceil",
+                              @[arg(0, tFloat)], tFloat))
+    of "round":
+      if args.len == 1:
+        let x = arg(0, tFloat)
+        let f = e.libCall("f64Floor", @[ex(e.asOperand(x, 1, false).code & " + 0.5", tFloat, fBin, 1)], tFloat)
+        return some(ex(e.asReceiver(f).code & " ~int", tInt, fUnary))
+    of "floorDiv", "floorMod":
+      if args.len == 2:
+        let a = e.hoist(arg(0, tInt))
+        let b = e.hoist(arg(1, tInt))
+        e.helper("floorDivInt", "fn floorDivInt({a: int, b: int}) -> int:\n  let q = a /i b\n" &
+                 "  if (a % b != 0) and ((a < 0) != (b < 0)):\n    return q - 1\n  return q")
+        if name == "floorDiv": return some(ex("{a: " & a.code & ", b: " & b.code & "} floorDivInt", tInt, fCall))
+        return some(ex(a.code & " - " & e.asOperand(ex("{a: " & a.code & ", b: " & b.code &
+                       "} floorDivInt", tInt, fCall), 2, true).code & " * " & b.code, tInt, fBin, 1))
+    else: discard
+    return e.mathCall(name, args, expected)
+  of "String":
+    case name
+    of "valueOf", "copyValueOf":
+      if args.len == 1:
+        let x = arg(0)
+        if x.typ.kind == tkSeq and x.typ.elem.kind == tkStr:   # a char[]
+          return some(ex("{parts: " & e.asPayload(x).code & ", sep: \"\"} joinStr", tStr, fCall))
+        return some(e.toStr(x))
+    of "join":
+      if args.len >= 2:
+        e.useImport "str"
+        let sep = e.asPayload(e.toStr(arg(0, tStr)))
+        var parts: Ex
+        if args.len == 2:
+          parts = arg(1)
+          if parts.typ.kind != tkSeq:
+            parts = ex("[" & e.asPayload(e.toStr(parts)).code & "]", seqOf(tStr), fAtom)
+        else:
+          var xs: seq[string]
+          for i in 1 ..< args.len: xs.add e.asPayload(e.toStr(arg(i))).code
+          parts = ex("[" & xs.join(", ") & "]", seqOf(tStr), fAtom)
+        if parts.typ.elem.kind != tkStr: parts = e.libCall("seqStrs", @[parts], seqOf(tStr))
+        return some(ex("{parts: " & e.asPayload(parts).code & ", sep: " & sep.code & "} joinStr",
+                       tStr, fCall))
+    else: discard
+  of "Integer", "Long", "Short", "Byte":
+    case name
+    of "toString", "valueOf":
+      if args.len == 1:
+        let x = arg(0)
+        if name == "valueOf" and x.typ.kind == tkStr:
+          let r = e.hoist(e.libCall("strAtoi", @[x],
+                                    recordOf(@[(name: "v0", typ: tInt), (name: "v1", typ: tStr)])))
+          return some(ex(r.code & ".v0", tInt, fChain))
+        return some(if name == "toString": e.toStr(x) else: x)
+    of "parseInt", "parseLong":
+      if args.len == 1:
+        let r = e.hoist(e.libCall("strAtoi", @[arg(0, tStr)],
+                                  recordOf(@[(name: "v0", typ: tInt), (name: "v1", typ: tStr)])))
+        return some(ex(r.code & ".v0", tInt, fChain))
+    of "compare":
+      if args.len == 2:
+        let a = e.hoist(arg(0, tInt))
+        let b = e.hoist(arg(1, tInt))
+        return some(e.hoist(ex("if " & a.code & " < " & b.code & ": -1 elif " & a.code & " > " &
+                               b.code & ": 1 else: 0", tInt, fIf)))
+    of "max", "min", "abs":
+      return e.mathCall(name, args, expected)
+    else: discard
+  of "Double", "Float":
+    case name
+    of "compare":
+      if args.len == 2:
+        let a = e.hoist(arg(0, tFloat))
+        let b = e.hoist(arg(1, tFloat))
+        return some(e.hoist(ex("if " & a.code & " < " & b.code & ": -1 elif " & a.code & " > " &
+                               b.code & ": 1 else: 0", tInt, fIf)))
+    of "toString", "valueOf":
+      if args.len == 1:
+        let x = arg(0, tFloat)
+        return some(if name == "toString": e.toStr(x) else: x)
+    of "isNaN":
+      if args.len == 1:
+        let x = e.hoist(arg(0, tFloat))
+        return some(ex(x.code & " != " & x.code, tBool, fBin, 0))
+    of "max", "min", "abs":
+      return e.mathCall(name, args, expected)
+    else: discard
+  of "Objects":
+    case name
+    of "equals":
+      if args.len == 2:
+        let a = arg(0)
+        let b = e.coerce(arg(1, a.typ), a.typ)
+        return some(ex(e.asOperand(a, 0, false).code & " == " & e.asOperand(b, 0, true).code,
+                       tBool, fBin, 0))
+    of "requireNonNull", "requireNonNullElse":
+      if args.len >= 1: return some(arg(0, expected))
+    else: discard
+  of "Collections":
+    case name
+    of "emptySet", "emptyList", "emptyMap", "emptySortedSet":
+      if args.len == 0 and expected != nil and expected.isKnown:
+        return some(e.defaultValue(expected))
+    of "unmodifiableList", "unmodifiableSet", "unmodifiableMap", "unmodifiableCollection",
+       "unmodifiableSortedSet", "synchronizedList", "synchronizedMap":
+      if args.len == 1: return some(arg(0, expected))
+    of "singletonList", "singleton":
+      if args.len == 1:
+        let x = arg(0)
+        return some(ex("[" & e.asPayload(x).code & "]", seqOf(x.typ), fAtom))
+    else: discard
+  of "Arrays":
+    case name
+    of "toString":
+      if args.len == 1: return some(e.jvSeqText(arg(0)))
+    of "asList":
+      if args.len == 1:
+        let x = arg(0)
+        if x.typ.kind == tkSeq: return some(x)
+      var xs: seq[string]
+      var el = tUnknown
+      for i in 0 ..< args.len:
+        let x = arg(i, el)
+        if not el.isKnown: el = x.typ
+        xs.add e.asPayload(x).code
+      return some(ex("[" & xs.join(", ") & "]", seqOf(el), fAtom))
+    of "copyOf":
+      if args.len == 2:
+        let a = e.hoist(arg(0))
+        let n = arg(1, tInt)
+        return some(e.libCall("seqSlice", @[a, ex("0", tInt), n], a.typ))
+    of "copyOfRange":
+      if args.len == 3:
+        return some(e.libCall("seqSlice", @[arg(0), arg(1, tInt), arg(2, tInt)], arg(0).typ))
+    of "equals":
+      if args.len == 2:
+        let a = arg(0)
+        return some(ex(e.asOperand(a, 0, false).code & " == " &
+                       e.asOperand(arg(1, a.typ), 0, true).code, tBool, fBin, 0))
+    else: discard
+  of "Character":
+    case name
+    of "isDigit":
+      if args.len == 1:
+        let c = e.hoist(e.toStr(arg(0)))
+        return some(ex(c.code & " >= \"0\" and " & c.code & " <= \"9\"", tBool, fBin, 0))
+    of "isLetter", "isAlphabetic":
+      if args.len == 1:
+        let c = e.hoist(e.toStr(arg(0)))
+        return some(ex("(" & c.code & " >= \"a\" and " & c.code & " <= \"z\") or (" & c.code &
+                       " >= \"A\" and " & c.code & " <= \"Z\")", tBool, fBin, 0))
+    of "isWhitespace", "isSpaceChar":
+      if args.len == 1:
+        return some(e.libCall("strIsSpace", @[e.toStr(arg(0)), ex("0", tInt)], tBool))
+    of "toUpperCase", "toLowerCase":
+      if args.len == 1:
+        return some(e.libCall(if name == "toUpperCase": "strToUpper" else: "strToLower",
+                              @[e.toStr(arg(0))], tStr))
+    of "toString", "valueOf":
+      if args.len == 1: return some(e.toStr(arg(0)))
+    else: discard
+  of "System":
+    if name == "arraycopy" and args.len == 5:
+      let dstNode = args[2].argOf
+      let dst = e.assignTarget(dstNode)
+      let c = e.libCall("seqCopyInto", @[dst, arg(3, tInt), arg(0, dst.typ), arg(1, tInt),
+                                          arg(4, tInt)], dst.typ)
+      e.flush()
+      e.line dst.code & " = " & c.code
+      return some(ex("", tVoid))
+  else: discard
+  none(Ex)
+
 # --- Rust's std ------------------------------------------------------------------
 # String and &str (a str), Vec<T> (a Seq), HashMap<K, V> (a Map). An iterator
 # chain over a collection (`.iter()`, `.collect()`, `.cloned()`) is the
@@ -1704,8 +2241,6 @@ proc csMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
 
 const RsMutators = ["push", "push_str", "insert", "remove", "clear", "sort",
                     "sort_unstable", "reverse", "extend", "truncate", "pop"]
-
-proc mapStore(e: Emitter, m, key, value: Ex)
 
 proc rsEntry(n: XLangNode): (XLangNode, XLangNode, XLangNode) =
   ## `m.entry(k).or_insert(v)` (under a `*`): its map, key and default, or nils.
@@ -2083,6 +2618,9 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   if e.m.sourceLang == "rust":
     let r = e.rsQualifiedCall(owner, name, args, expected)
     if r.isSome: return r
+  if e.m.sourceLang == "java":
+    let j = e.jvQualifiedCall(owner, name, args, expected)
+    if j.isSome: return j
   let o = owner.toLowerAscii
   if e.m.sourceLang == "csharp" and o in ["string", "system.string"]:
     if name == "Join" and args.len == 2:
@@ -2215,8 +2753,14 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if ti != nil:
       let s = pickOverload(ti.findStatics(name), args.len)
       if s != nil: return e.callFn(s, args)
+      if ti.kind == tyEnum and name == "values" and args.len == 0:
+        var vs: seq[string]
+        for (_, tn) in ti.enumMembers: vs.add ti.name & "." & tn
+        # hoisted when read through: `[..].len` crashes tuck's nim lowering
+        return e.hoist(ex("[" & vs.join(", ") & "]", seqOf(named(ti.name))))
     let dn = dottedName(base)
-    if dn.len > 0 and (dn.find('.') >= 0 or e.lookup(dn).isNone) and ti.isNil:
+    if dn.len > 0 and (dn.find('.') >= 0 or e.lookup(dn).isNone) and ti.isNil and
+       not e.namesValue(base):
       let q = e.qualifiedCall(dn, name, args, expected)
       if q.isSome: return q.get
       if e.lookup(dn.split('.')[0]).isNone and not (e.inMember and
@@ -2247,6 +2791,9 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if e.m.sourceLang == "csharp":
       let c = e.csMethod(base, recv, name, args)
       if c.isSome: return c.get
+    if e.m.sourceLang == "java":
+      let j = e.jvMethod(base, recv, name, args, isStmt)
+      if j.isSome: return j.get
     let s = e.strMethod(recv, name, args)
     if s.isSome: return s.get
     let q = e.seqMethod(base, recv, name, args)
@@ -2340,13 +2887,15 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
   let ti = e.isTypeName(base)
   if ti != nil:
     case ti.kind
-    of tyEnum:
-      for (s, tn) in ti.enumMembers:
-        if s == name: return ex(ti.name & "." & tn, named(ti.name), fChain)
-    of tyObject:
+    of tyEnum, tyObject:
+      if ti.kind == tyEnum:
+        for (s, tn) in ti.enumMembers:
+          if s == name: return ex(ti.name & "." & tn, named(ti.name), fChain)
       if (ti.src & "." & name) in e.m.classConsts:
         let c = e.m.classConsts[ti.src & "." & name]
         return ex(c.name, c.typ)
+      let st = e.staticTable(ti, name)
+      if st.isSome: return st.get
     of tySum:
       let s = e.sumFor(ti, expected)
       let i = s.findVariant(name)
@@ -4624,6 +5173,7 @@ proc callees(e: Emitter, call: XLangNode): seq[FnInfo] =
   ## static, or every method of that name (over-approximate, which is the
   ## safe side for the write-back analysis).
   let c = call.callee
+  if c.isNil: return
   case c.kind
   of xnkIdentifier:
     for f in e.m.fns.getOrDefault(c.identName, @[]):
@@ -4674,7 +5224,7 @@ proc computeWriteBacks(e: Emitter) =
   var fns: seq[FnInfo]
   for fs in e.m.fns.values: fns.add fs
   for ti in e.m.types.values:
-    if ti.kind == tyObject: fns.add ti.methods & ti.statics
+    if ti.kind in {tyObject, tyEnum}: fns.add ti.methods & ti.statics
   var changed = true
   while changed:
     changed = false
@@ -4863,6 +5413,8 @@ proc newEmitter*(m: Model): Emitter =
     for n in CsMutators: result.mutators.incl n   # csMethod
   if m.sourceLang == "rust":
     for n in RsMutators: result.mutators.incl n   # rsMethod
+  if m.sourceLang == "java":
+    for n in JvMutators: result.mutators.incl n   # jvMethod
 
 proc mainFn(m: Model): FnInfo =
   for f in m.fns.getOrDefault("main", @[]) & m.fns.getOrDefault("Main", @[]):
@@ -4897,7 +5449,9 @@ proc writtenAnywhere(e: Emitter): HashSet[string] =
 
 proc emitModule*(e: Emitter, header: seq[string]): string =
   let m = e.m
-  m.promoteGlobals(e.writtenAnywhere)
+  let written = e.writtenAnywhere
+  m.promoteGlobals(written)
+  m.promoteStatics(written)
   e.computeWriteBacks()
   # scripts: statements outside any fn become main's body when there is none
   if m.topLevelStmts.len > 0:
@@ -4918,7 +5472,7 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
   for fs in m.fns.values:
     for f in fs: e.outs.add e.emitFnBody(f)
   for ti in m.types.values:
-    if ti.kind != tyObject: continue
+    if ti.kind notin {tyObject, tyEnum}: continue
     for f in ti.ctors: e.outs.add e.emitFnBody(f)
     for f in ti.statics: e.outs.add e.emitFnBody(f)
     for f in ti.methods:
@@ -4981,6 +5535,16 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       for (_, n) in ti.enumMembers: names.add n
       o.add "type " & ti.name & " = {" & names.join(", ") & "}"
       o.add ""
+      # its methods: fns taking it as `self` (called `{self: d} f` or `d.f`)
+      for f in ti.methods:
+        if f.body.isNil: continue
+        o.add e.signature(f, f.name, ti.name) & ":"
+        for l in byFn[f].lines: o.add "  " & l
+        o.add ""
+      for f in ti.statics:
+        o.add e.signature(f, f.name, "") & ":"
+        for l in byFn[f].lines: o.add "  " & l
+        o.add ""
   # sum types; a generic one (Tuck has none) as an instance per use
   var sums: seq[TypeInfo]
   for ti in m.types.values:

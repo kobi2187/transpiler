@@ -368,9 +368,18 @@ public class JavaToXLangParser {
                 ObjectNode memberNode = mapper.createObjectNode();
                 memberNode.put("kind", "xnkEnumMember");
                 memberNode.put("enumMemberName", entry.getNameAsString());
+                if (!entry.getArguments().isEmpty()) {
+                    ArrayNode args = mapper.createArrayNode();
+                    entry.getArguments().forEach(a -> args.add(convertExpression(a)));
+                    memberNode.set("enumMemberArgs", args);
+                }
                 enumMembers.add(memberNode);
             });
             node.set("enumMembers", enumMembers);
+            // methods, fields and constructors of a rich enum
+            ArrayNode enumBody = mapper.createArrayNode();
+            enumDecl.getMembers().forEach(member -> enumBody.add(convertClassMember(member)));
+            node.set("enumBody", enumBody);
 
             // Inline visibility fields
             node.put("enumIsPrivate", enumDecl.isPrivate());
@@ -545,11 +554,14 @@ public class JavaToXLangParser {
     private static ObjectNode convertInitializerDeclaration(InitializerDeclaration initializer) {
         incrementStat("InitializerDeclaration");
         ObjectNode node = mapper.createObjectNode();
-        node.put("kind", "xnkBlockStmt");
-        node.put("isStaticInitializer", initializer.isStatic());
+        node.put("kind", "xnkInitializerBlock");
+        node.put("initIsStatic", initializer.isStatic());
+        ObjectNode body = mapper.createObjectNode();
+        body.put("kind", "xnkBlockStmt");
         ArrayNode statements = mapper.createArrayNode();
         initializer.getBody().getStatements().forEach(stmt -> statements.add(convertStatement(stmt)));
-        node.set("blockBody", statements);
+        body.set("blockBody", statements);
+        node.set("initBody", body);
         return node;
     }
 
@@ -748,8 +760,11 @@ public class JavaToXLangParser {
                 entry.getStatements().forEach(s -> statements.add(convertStatement(s)));
                 bodyNode.set("blockBody", statements);
                 entryNode.set("caseBody", bodyNode);
-                // Java has implicit fallthrough unless break is present
-                entryNode.put("caseFallthrough", !hasBreakStatement(entry.getStatements()));
+                // a statement-group case falls into the next one when its
+                // statements can complete normally (JLS 14.22); `case X ->` never does
+                entryNode.put("caseFallthrough",
+                    entry.getType() == SwitchEntry.Type.STATEMENT_GROUP &&
+                    canCompleteNormally(entry.getStatements()));
             } else {
                 entryNode.put("kind", "xnkDefaultClause");
                 ObjectNode bodyNode = mapper.createObjectNode();
@@ -763,6 +778,24 @@ public class JavaToXLangParser {
         });
         node.set("switchCases", entries);
         return node;
+    }
+
+    /** Whether control can run off the end of these statements (a simplified JLS 14.22). */
+    private static boolean canCompleteNormally(NodeList<Statement> statements) {
+        if (statements.isEmpty()) return true;
+        return canCompleteNormally(statements.get(statements.size() - 1));
+    }
+
+    private static boolean canCompleteNormally(Statement stmt) {
+        if (stmt instanceof BreakStmt || stmt instanceof ReturnStmt ||
+            stmt instanceof ThrowStmt || stmt instanceof ContinueStmt) return false;
+        if (stmt instanceof BlockStmt) return canCompleteNormally(((BlockStmt) stmt).getStatements());
+        if (stmt instanceof IfStmt) {
+            IfStmt i = (IfStmt) stmt;
+            return !i.getElseStmt().isPresent() || canCompleteNormally(i.getThenStmt()) ||
+                   canCompleteNormally(i.getElseStmt().get());
+        }
+        return true;
     }
 
     private static boolean hasBreakStatement(NodeList<Statement> statements) {
@@ -1006,12 +1039,8 @@ public class JavaToXLangParser {
         expr.getArguments().forEach(arg -> arguments.add(convertExpression(arg)));
         node.set("args", arguments);
 
-        if (expr.getTypeArguments().isPresent()) {
-            ArrayNode typeArgs = mapper.createArrayNode();
-            expr.getTypeArguments().get().forEach(arg -> typeArgs.add(convertType(arg)));
-            node.set("typeArguments", typeArgs);
-        }
-
+        // Explicit type arguments (`Collections.<String>emptySet()`) have no
+        // place in the schema: the expected type supplies them.
         return node;
     }
 
@@ -1028,7 +1057,7 @@ public class JavaToXLangParser {
         incrementStat("ObjectCreationExpr");
         ObjectNode node = mapper.createObjectNode();
         node.put("kind", "xnkCallExpr");
-        node.put("isNewExpr", true);
+        node.put("isConstructor", true);
         // Callee is the type being constructed
         node.set("callee", convertType(expr.getType()));
         ArrayNode arguments = mapper.createArrayNode();
@@ -1186,7 +1215,7 @@ public class JavaToXLangParser {
     private static ObjectNode convertArrayCreationExpression(ArrayCreationExpr expr) {
         incrementStat("ArrayCreationExpr");
         ObjectNode node = mapper.createObjectNode();
-        // Use xnkCallExpr with isNewExpr for array creation with dimensions
+        // Use xnkCallExpr on an xnkArrayType for array creation with dimensions
         // Use xnkArrayLiteral for initializer-based creation
         if (expr.getInitializer().isPresent()) {
             node.put("kind", "xnkArrayLiteral");
@@ -1194,8 +1223,7 @@ public class JavaToXLangParser {
         } else {
             // Array creation with dimensions: new int[5]
             node.put("kind", "xnkCallExpr");
-            node.put("isNewExpr", true);
-            node.put("isArrayCreation", true);
+            node.put("isConstructor", true);
             ObjectNode arrayType = mapper.createObjectNode();
             arrayType.put("kind", "xnkArrayType");
             arrayType.set("elementType", convertType(expr.getElementType()));
@@ -1329,12 +1357,17 @@ public class JavaToXLangParser {
         ObjectNode node = mapper.createObjectNode();
         if (type.isClassOrInterfaceType()) {
             ClassOrInterfaceType cit = type.asClassOrInterfaceType();
-            node.put("kind", "xnkNamedType");
-            node.put("typeName", cit.getNameAsString());
             if (cit.getTypeArguments().isPresent()) {
+                // `List<Integer>`, or the diamond `ArrayList<>` (no arguments:
+                // the declared type supplies them)
+                node.put("kind", "xnkGenericType");
+                node.put("genericTypeName", cit.getNameAsString());
                 ArrayNode typeArgs = mapper.createArrayNode();
                 cit.getTypeArguments().get().forEach(arg -> typeArgs.add(convertType(arg)));
-                node.set("typeArgs", typeArgs);
+                node.set("genericArgs", typeArgs);
+            } else {
+                node.put("kind", "xnkNamedType");
+                node.put("typeName", cit.getNameAsString());
             }
         } else if (type.isPrimitiveType()) {
             node.put("kind", "xnkNamedType");

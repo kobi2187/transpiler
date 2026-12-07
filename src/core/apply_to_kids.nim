@@ -44,6 +44,7 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
 
   of xnkEnumDecl:
     for item in node.enumMembers.mitems: visit item, p
+    for item in node.enumBody.mitems: visit item, p
 
   of xnkVarDecl, xnkLetDecl, xnkConstDecl:
     if node.declType.isSome(): visit node.declType.get, p
@@ -123,6 +124,8 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     for item in node.orAlternatives.mitems: visit item, p
   of xnkPropagateExpr:
     visit node.propagated, p
+  of xnkInitializerBlock:
+    visit node.initBody, p
   of xnkExternal_ForStmt:
     if node.extForInit.isSome(): visit node.extForInit.get, p
     if node.extForCond.isSome(): visit node.extForCond.get, p
@@ -370,6 +373,7 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     for item in node.abstractBody.mitems: visit item, p
   of xnkEnumMember:
     if node.enumMemberValue.isSome(): visit node.enumMemberValue.get, p
+    for item in node.enumMemberArgs.mitems: visit item, p
 
   of xnkLibDecl:
     for item in node.libBody.mitems: visit item, p

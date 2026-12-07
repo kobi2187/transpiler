@@ -416,6 +416,10 @@ proc printNode(node: XLangNode, indent: int): string =
   of xnkPropagateExpr:
     result = i & printNode(node.propagated, 0) & "?"
 
+  of xnkInitializerBlock:
+    result = i & (if node.initIsStatic: "static init:\n" else: "init:\n") &
+             printNode(node.initBody, indent + 1)
+
   of xnkSwitchStmt:
     result = i & "match " & printNode(node.switchExpr, 0) & "\n"
     for c in node.switchCases:

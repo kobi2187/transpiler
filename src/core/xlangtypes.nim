@@ -211,6 +211,8 @@ type
     xnkTuplePattern, xnkOrPattern
     # Rust's `e?`: unwraps an Option/Result, or returns its absence/error
     xnkPropagateExpr
+    # A class's initializer block: Java's `static { }` / `{ }`, Kotlin's `init { }`
+    xnkInitializerBlock
 
     # ==========================================================================
     # External/Source-Specific Kinds (xnkExternal_*)
@@ -360,6 +362,7 @@ type
     of xnkEnumDecl:
       enumName*: string
       enumMembers*: seq[XLangNode]
+      enumBody*: seq[XLangNode]   ## methods, fields, constructors (Java, Kotlin)
       enumIsPrivate*: bool
       enumIsProtected*: bool
       enumIsPublic*: bool
@@ -455,6 +458,11 @@ type
       ## Result that is Ok); otherwise the enclosing function returns at once
       ## with its absence or its error.
       propagated*: XLangNode
+    of xnkInitializerBlock:
+      ## Statements a class runs once when it is loaded (`initIsStatic`), or
+      ## at the start of each constructor (an instance initializer).
+      initBody*: XLangNode
+      initIsStatic*: bool
     of xnkSwitchStmt:
       switchExpr*: XLangNode
       switchCases*: seq[XLangNode]       # Contains xnkCaseClause and xnkDefaultClause nodes
@@ -775,6 +783,7 @@ type
     of xnkEnumMember:
       enumMemberName*: string
       enumMemberValue*: Option[XLangNode]
+      enumMemberArgs*: seq[XLangNode]  ## its constructor's arguments (Java `RED(1, "r")`)
     of xnkLibDecl:
       libName*: string
       libBody*: seq[XLangNode]
@@ -1240,7 +1249,7 @@ proc `$`*(node: XLangNode): string =
   of xnkFieldPattern:
     result &= "(" & node.fieldPatName & ")"
   of xnkMatchStmt, xnkMatchArm, xnkWildcardPattern, xnkTuplePattern, xnkOrPattern,
-     xnkPropagateExpr:
+     xnkPropagateExpr, xnkInitializerBlock:
     discard
   of xnkVarDecl, xnkLetDecl, xnkConstDecl:
     result &= "(" & node.declName & ")"

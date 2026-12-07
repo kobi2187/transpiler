@@ -1272,7 +1272,7 @@ class KotlinToXLangParser {
                     put("catchType", convertTypeReference(it))
                 }
             }
-            put("catchBody", convertBlockExpression(clause.catchBody))
+            put("catchBody", convertBlockExpression(clause.catchBody as? KtBlockExpression))
         }
     }
 
@@ -1347,7 +1347,7 @@ class KotlinToXLangParser {
         }
     }
 
-    private fun convertValueArgument(arg: KtValueArgument): JsonObject {
+    private fun convertValueArgument(arg: ValueArgument): JsonObject {
         incrementStat("KtValueArgument")
         return buildJsonObject {
             put("kind", "xnkArgument")
@@ -1356,7 +1356,7 @@ class KotlinToXLangParser {
             }
 
             val argExpr = arg.getArgumentExpression()
-            if (arg.isSpread) {
+            if (arg.getSpreadElement() != null) {
                 put("argValue", buildJsonObject {
                     put("kind", "xnkUnaryExpr")
                     put("unaryOp", "spread")
@@ -1701,7 +1701,7 @@ class KotlinToXLangParser {
                 put("funcReturnType", convertTypeReference(it))
             }
 
-            if (type.isSuspendModifier) {
+            if ((type.parent as? KtTypeReference)?.hasModifier(KtTokens.SUSPEND_KEYWORD) == true) {
                 put("isSuspend", true)
             }
         }
