@@ -767,6 +767,7 @@ type
       moduleMembers*: seq[XLangNode]
     of xnkTypeAlias:
       aliasName*: string
+      aliasGenericParams*: seq[XLangNode]   # xnkGenericParameter: `type R<T> = ...`
       aliasTarget*: XLangNode
     of xnkAbstractDecl:
       abstractName*: string

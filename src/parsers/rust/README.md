@@ -44,6 +44,7 @@ cargo build --release
 | `while let P = e` | `while true { match e { P => body, _ => break } }` |
 | `let P = e;` (P not a name), `let P = e else { ... };` | a `match` whose `P` arm holds the rest of the block; `let-else` adds a `_` arm with the else block |
 | `e?` | `xnkPropagateExpr` |
+| `type R<T> = ...` | `xnkTypeAlias` with its type parameters in `aliasGenericParams` |
 | `#[test]` fns, `#[cfg(test)]` items | left out |
 
 Not translated, each an `xnkUnknown` naming what was lost: a slice pattern,

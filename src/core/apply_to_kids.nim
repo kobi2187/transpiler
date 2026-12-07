@@ -364,6 +364,7 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
   of xnkModuleDecl:
     for item in node.moduleMembers.mitems: visit item, p
   of xnkTypeAlias:
+    for item in node.aliasGenericParams.mitems: visit item, p
     visit node.aliasTarget, p
   of xnkAbstractDecl:
     for item in node.abstractBody.mitems: visit item, p

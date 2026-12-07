@@ -84,6 +84,7 @@ type
     sigRefs: Table[string, seq[FnInfo]]   ## fnsig → fns taken as its values
     lifted: seq[FnInfo]                   ## lambdas lifted to fns, to emit
     closures: Table[string, tuple[f: FnInfo, caps: seq[string]]]
+    debugFns: Table[string, string]   ## a type's `{:?}` helper fn, by type
       ## local closures of the fn being emitted, by source name: the lifted
       ## fn, and the captured locals each call passes after its arguments
 
@@ -366,7 +367,8 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
       ex("{" & parts.join(", ") & "} " & ti.name, t, fCall)
 
 proc callMethod(e: Emitter, recv: Ex, f: FnInfo, args: seq[XLangNode]): Ex
-proc sumVariantOf(e: Emitter, callee: XLangNode): (TypeInfo, int)
+proc sumVariantOf(e: Emitter, callee: XLangNode, expected: TType): (TypeInfo, int)
+proc sumFor(e: Emitter, ti: TypeInfo, expected: TType): TypeInfo
 proc variantValue(e: Emitter, ti: TypeInfo, vi: int, args: seq[XLangNode]): Ex
 
 proc coerce(e: Emitter, x: Ex, target: TType): Ex =
@@ -526,6 +528,10 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   of "nil", "null", "None", "undefined":
     return ex("none", if expected != nil and expected.kind == tkOpt: expected else: tUnknown)
   else: discard
+  # a unit variant named bare (`use Dir::*`, then `North`)
+  let (sti, svi) = e.sumVariantOf(n, expected)
+  if sti != nil and sti.genericParams.len == 0 and sti.variants[svi].fields.len == 0:
+    return ex(sti.name & "." & sti.variants[svi].name, named(sti.name), fChain)
   # module state Tuck cannot hold, or a name from outside the file
   e.note "unresolved name `" & src & "`"
   let ret = concrete(expected)
@@ -974,8 +980,15 @@ proc parseRsSpec(spec: string): RsSpec =
     if p.len > 0: result.prec = parseInt(p)
   result.kind = spec[i .. ^1]
 
+proc debugFn(e: Emitter, t: TType): string
+
 proc rsDebug(e: Emitter, x: Ex): Ex =
-  ## `{:?}`: strs quoted, floats as `7.0` / `1e16`, lists bracketed.
+  ## `{:?}`: strs quoted, floats as `7.0` / `1e16`, lists bracketed; a user
+  ## type as `#[derive(Debug)]` writes it, through a helper fn of its own.
+  if x.typ.kind == tkNamed or (x.typ.kind == tkSeq and x.typ.elem.kind notin
+                               {tkStr, tkFloat, tkInt, tkBool}):
+    let f = e.debugFn(x.typ)
+    if f.len > 0: return ex("{v: " & e.asPayload(x).code & "} " & f, tStr, fCall)
   case x.typ.kind
   of tkStr: e.libCall("rsDebugStr", @[x], tStr)
   of tkFloat: e.libCall("rsFloatDebug", @[x], tStr)
@@ -998,6 +1011,76 @@ proc rsDebug(e: Emitter, x: Ex): Ex =
     e.preBlock("if " & o.code & ".ok:", inner & @[d & " = " & v.code])
     ex(d, tStr)
   else: e.hole("{:?} of " & $x.typ, tStr)
+
+proc debugField(e: Emitter, f: FieldInfo, read: string): Ex =
+  ## One field's `{:?}`: a char is single-quoted.
+  let x = ex(read, f.typ, fChain)
+  if f.isChar and f.typ.kind == tkStr: e.libCall("rsDebugCharText", @[x], tStr)
+  else: e.rsDebug(x)
+
+proc debugParts(e: Emitter, label: string, fields: seq[FieldInfo], isTup: bool,
+                self: string): Ex =
+  ## `Circle(1.0)`, `Rect { w: 1.0, h: 2.0 }` or `Unit`: what Rust's derived
+  ## Debug writes for one variant or struct.
+  if fields.len == 0: return ex(tuckString(label), tStr)
+  var parts: seq[Ex]
+  var text = label & (if isTup: "(" else: " { ")
+  for i, f in fields:
+    if i > 0: text.add ", "
+    if not isTup: text.add f.src & ": "
+    parts.add ex(tuckString(text), tStr)
+    text = ""
+    parts.add e.debugField(f, self & "." & f.name)
+  parts.add ex(tuckString(if isTup: ")" else: " }"), tStr)
+  e.concat(parts)
+
+proc debugFn(e: Emitter, t: TType): string =
+  ## The name of the helper fn writing `t`'s `{:?}` (declared once per type,
+  ## before its body, so a recursive type calls itself); "" for a type
+  ## without one.
+  let key = $t
+  if key in e.debugFns: return e.debugFns[key]
+  let ti = e.m.userType(t)
+  if t.kind == tkNamed and (ti.isNil or ti.kind notin {tySum, tyObject}): return ""
+  if t.kind == tkSeq and not t.elem.isKnown: return ""
+  let base = if t.kind == tkSeq: "debugSeq" & typeName(($t.elem).replace("[", "").replace("]", "").replace(", ", "").replace("?", "Opt"))
+             else: "debug" & ti.name
+  let name = e.m.taken.fresh(base)
+  e.debugFns[key] = name
+  # the body, emitted apart from the fn being written
+  let (savedLocals, savedCur, savedScopes) = (e.locals, e.cur, e.scopes)
+  e.locals = NameSet()
+  discard e.locals.fresh("v")
+  e.cur = nil
+  e.scopes = @[initTable[string, Local]()]
+  var body: seq[string]
+  if t.kind == tkSeq:
+    let (pre, d) = e.nested(proc (): Ex = e.asPayload(e.rsDebug(ex("x", t.elem))))
+    body = @["var parts: Seq[str] = []", "for x in v:"]
+    for l in pre: body.add "  " & l
+    body.add "  parts = parts.push {value: " & d.code & "}"
+    body.add "return \"[\" + ({parts: parts, sep: \", \"} joinStr) + \"]\""
+    e.useImport "str"
+    e.useImport "seq"
+  elif ti.kind == tySum:
+    body.add "match v:"
+    for i in 0 ..< ti.variants.len:
+      let vi = ti.variants[i]
+      let (pre, d) = e.nested(proc (): Ex = e.debugParts(vi.src, vi.fields, vi.isTuple, "v"))
+      body.add "  " & vi.name & ":"
+      for l in pre: body.add "    " & l
+      body.add "    return " & d.code
+  else:
+    var isTup = ti.fields.len > 0
+    for f in ti.fields:
+      if not f.src.allCharsInSet(Digits): isTup = false
+    let (pre, d) = e.nested(proc (): Ex = e.debugParts(ti.src, ti.fields, isTup, "v"))
+    body = pre & @["return " & d.code]
+  (e.locals, e.cur, e.scopes) = (savedLocals, savedCur, savedScopes)
+  var lines = @["fn " & name & "({v: " & $concrete(t) & "}) -> str:"]
+  for l in body: lines.add "  " & l
+  e.helper(name, lines.join("\n"))
+  name
 
 proc rsDebugChar(c: string): string =
   ## `{:?}` of a char literal: single-quoted, `'` and `\` escaped, `"` not
@@ -1645,6 +1728,80 @@ proc rsOptMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Opti
   else: discard
   none(Ex)
 
+proc rsResult(e: Emitter, t: TType): TypeInfo =
+  ## The `Result` instance `t` names, or nil.
+  let ti = e.m.userType(t)
+  if ti != nil and ti.generic != nil and ti.generic.src == "Result" and
+     ti.findVariant("Ok") >= 0 and ti.findVariant("Err") >= 0: ti
+  else: nil
+
+proc payload(ti: TypeInfo, variant: string): Option[FieldInfo] =
+  ## The one field of a one-field variant (`Ok(T)`); none for `Ok(())`.
+  let v = ti.variants[ti.findVariant(variant)]
+  if v.fields.len == 1: some(v.fields[0]) else: none(FieldInfo)
+
+proc preMatch(e: Emitter, subj: string, arms: seq[(string, seq[string])]) =
+  ## A hoisted `match` whose arms are labels with their lines.
+  e.pre.add "match " & subj & ":"
+  for (lbl, body) in arms:
+    e.pre.add "  " & lbl & ":"
+    for l in (if body.len == 0: @["discard"] else: body): e.pre.add "    " & l
+
+proc rsResultMethod(e: Emitter, recv: Ex, ti: TypeInfo, name: string,
+                    args: seq[XLangNode]): Option[Ex] =
+  ## Rust's `Result<T, E>` methods on its instance sum: each a `match`.
+  let okV = ti.variants[ti.findVariant("Ok")]
+  let errV = ti.variants[ti.findVariant("Err")]
+  let (want, other) = if name in ["unwrap_err", "expect_err", "err", "is_err"]: (errV, okV)
+                      else: (okV, errV)
+  let field = payload(ti, want.src)
+  case name
+  of "is_ok", "is_err":
+    if args.len != 0: return none(Ex)
+    let o = e.named(recv)
+    let b = e.temp("matches")
+    e.pre.add "var " & b & " = false"
+    e.preMatch(o.code, @[(want.name, @[b & " = true"]), (other.name, @[])])
+    return some(ex(b, tBool))
+  of "ok", "err":
+    # the payload as an Option
+    if args.len != 0 or field.isNone: return none(Ex)
+    let o = e.named(recv)
+    let f = field.get
+    let v = e.temp("value")
+    e.pre.add "var " & v & ": " & $concrete(optOf(f.typ)) & " = none"
+    e.preMatch(o.code, @[(want.name, @[v & " = " & o.code & "." & f.name]), (other.name, @[])])
+    return some(ex(v, optOf(f.typ)))
+  of "unwrap", "expect", "unwrap_err", "expect_err", "unwrap_or", "unwrap_or_default":
+    let need = if name in ["expect", "expect_err", "unwrap_or"]: 1 else: 0
+    if args.len != need: return none(Ex)
+    let o = e.named(recv)
+    let panics = name notin ["unwrap_or", "unwrap_or_default"]
+    var lines: seq[string]
+    if panics:
+      # Rust's message, then the other payload's Debug
+      let what = if want.src == "Ok": "an `Err` value" else: "an `Ok` value"
+      let head = if name.startsWith("expect"): e.expr(args[0].argOf, tStr)
+                 else: ex(tuckString("called `Result::" & name & "()` on " & what), tStr)
+      let otherF = payload(ti, other.src)
+      let (inner, msg) = e.nested(proc (): Ex =
+        if otherF.isNone: head
+        else: e.concat(@[head, ex("\": \"", tStr),
+                         e.rsDebug(ex(o.code & "." & otherF.get.name, otherF.get.typ, fChain))]))
+      lines = inner & e.optPanic(msg)
+    if field.isNone:
+      e.preMatch(o.code, @[(want.name, @[]), (other.name, lines)])
+      return some(ex("", tVoid))
+    let f = field.get
+    let fallback = if name == "unwrap_or": e.coerce(e.expr(args[0].argOf, f.typ), f.typ)
+                   else: e.defaultValue(f.typ)
+    let v = e.temp("value")
+    e.pre.add "var " & v & ": " & $concrete(f.typ) & " = " & e.asPayload(fallback).code
+    e.preMatch(o.code, @[(want.name, @[v & " = " & o.code & "." & f.name]), (other.name, lines)])
+    return some(ex(v, f.typ))
+  else: discard
+  none(Ex)
+
 proc rsMethod(e: Emitter, base: XLangNode, name: string,
               args: seq[XLangNode], expected: TType, isStmt: bool): Option[Ex] =
   if name == "or_insert" and args.len == 1:
@@ -1662,6 +1819,10 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
         return some(v)
       e.pre.setLen saved
   let recv = e.expr(base)
+  let res = e.rsResult(recv.typ)
+  if res != nil:
+    let r = e.rsResultMethod(recv, res, name, args)
+    if r.isSome: return r
   proc arg(i: int, t: TType = nil): Ex =
     let x = e.expr(args[i].argOf, t)
     if t.isNil: x else: e.coerce(x, t)
@@ -1942,8 +2103,12 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   let callee = n.callee
   let args = n.args
   # a sum's variant: `Shape::Circle(r)`, `Shape::Rect { w, h }`
-  let (sumTi, vi) = e.sumVariantOf(callee)
-  if sumTi != nil: return e.variantValue(sumTi, vi, args)
+  let (sumTi, vi) = e.sumVariantOf(callee, expected)
+  if sumTi != nil:
+    if sumTi.genericParams.len > 0:
+      return e.hole("`" & sumTi.variants[vi].src & "(...)` where nothing says which " &
+                    sumTi.src & " it builds", expected)
+    return e.variantValue(sumTi, vi, args)
   if e.m.sourceLang == "rust" and args.len == 1 and callee.kind == xnkIdentifier and
      callee.identName == "Some":
     # Rust's `Some(x)`: a plain value is a present `T?` wherever one is wanted
@@ -2159,10 +2324,13 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
         let c = e.m.classConsts[ti.src & "." & name]
         return ex(c.name, c.typ)
     of tySum:
-      let i = ti.findVariant(name)
+      let s = e.sumFor(ti, expected)
+      let i = s.findVariant(name)
       if i >= 0:
-        if ti.variants[i].fields.len == 0:
-          return ex(ti.name & "." & ti.variants[i].name, named(ti.name), fChain)
+        if s.genericParams.len > 0:
+          return e.hole("`" & name & "` where nothing says which " & s.src & " it is", expected)
+        if s.variants[i].fields.len == 0:
+          return ex(s.name & "." & s.variants[i].name, named(s.name), fChain)
         return e.hole("variant " & name & " as a fn value", expected)
     else: discard
   let dn = dottedName(base)
@@ -2818,6 +2986,35 @@ proc propagate(e: Emitter, n: XLangNode): Ex =
   ## Rust's `x?` on an Option, in a fn that returns one: its value, after an
   ## early `return none` when it is absent (which also narrows it).
   let x = e.expr(n.propagated)
+  if e.fn != nil and e.fn.writeBack.len > 0:
+    return e.hole("`?` in a fn that writes back its parameters", tUnknown)
+  let res = e.rsResult(x.typ)
+  if res != nil:
+    # Rust's `x?` on a Result: Ok's value, or Err returned as the fn's own
+    let ret = if e.fn.isNil: nil else: e.rsResult(e.fn.ret)
+    let errF = payload(res, "Err")
+    let retErrF = if ret.isNil: none(FieldInfo) else: payload(ret, "Err")
+    if ret.isNil or errF.isSome != retErrF.isSome or
+       (errF.isSome and not sameType(errF.get.typ, retErrF.get.typ)):
+      return e.hole("`?` on " & res.name & (if ret.isNil: " outside a fn returning a Result"
+                                            else: " converting its error to " & ret.name), tUnknown)
+    let o = e.named(x)
+    let retErr = ret.variants[ret.findVariant("Err")]
+    let early = if errF.isSome:
+                  "return {" & retErrF.get.name & ": " & o.code & "." & errF.get.name & "} " &
+                    ret.name & "." & retErr.name
+                else: "return " & ret.name & "." & retErr.name
+    let okF = payload(res, "Ok")
+    let okName = res.variants[res.findVariant("Ok")].name
+    let errName = res.variants[res.findVariant("Err")].name
+    if okF.isNone:
+      e.preMatch(o.code, @[(okName, @[]), (errName, @[early])])
+      return ex("", tVoid)
+    let v = e.temp("value")
+    e.pre.add "var " & v & ": " & $concrete(okF.get.typ) & " = " &
+              e.asPayload(e.defaultValue(okF.get.typ)).code
+    e.preMatch(o.code, @[(okName, @[v & " = " & o.code & "." & okF.get.name]), (errName, @[early])])
+    return ex(v, okF.get.typ)
   if x.typ.kind != tkOpt or e.fn.isNil or e.fn.ret.isNil or e.fn.ret.kind != tkOpt:
     return e.hole("`?` on " & $x.typ & (if x.typ.kind == tkOpt: " outside a fn returning an Option"
                                          else: ""), tUnknown)
@@ -3675,13 +3872,35 @@ proc switchStmt(e: Emitter, n: XLangNode) =
 
 # --- sums and `match` ----------------------------------------------------------
 
-proc sumVariantOf(e: Emitter, callee: XLangNode): (TypeInfo, int) =
-  ## `Shape.Circle` (Rust `Shape::Circle`): the sum and the variant's index.
+proc sumFor(e: Emitter, ti: TypeInfo, expected: TType): TypeInfo =
+  ## The sum a variant of `ti` builds here: `ti`, or for a generic sum the
+  ## instance `expected` names. The template itself when that is unknown.
+  if ti.genericParams.len == 0: return ti
+  let x = e.m.userType(expected)
+  if x != nil and x.generic == ti: x else: ti
+
+proc sumVariantOf(e: Emitter, callee: XLangNode, expected: TType): (TypeInfo, int) =
+  ## `Shape.Circle` (Rust `Shape::Circle`), or a bare `Circle` (after
+  ## `use Shape::*`; `Ok` and `Err` always): the sum and the variant's index.
+  ## A bare name is the expected sum's variant, else the one sum that has it.
+  ## A generic sum is its template when the expected type names no instance.
   if callee.kind == xnkMemberAccessExpr:
     let ti = e.isTypeName(callee.memberExpr)
     if ti != nil and ti.kind == tySum:
       let i = ti.findVariant(callee.memberName)
-      if i >= 0: return (ti, i)
+      if i >= 0:
+        let s = e.sumFor(ti, expected)
+        return (s, if s == ti: i else: s.findVariant(callee.memberName))
+  elif callee.kind == xnkIdentifier and e.lookup(callee.identName).isNone and
+       not e.m.fns.hasKey(callee.identName) and e.m.typeOfDecl(callee.identName).isNil:
+    let name = callee.identName
+    let want = e.m.userType(expected)
+    if want != nil and want.kind == tySum and want.findVariant(name) >= 0:
+      return (want, want.findVariant(name))
+    var found: seq[TypeInfo]
+    for ti in e.m.types.values:
+      if ti.kind == tySum and ti.findVariant(name) >= 0: found.add ti
+    if found.len == 1: return (found[0], found[0].findVariant(name))
   (nil, -1)
 
 proc variantValue(e: Emitter, ti: TypeInfo, vi: int, args: seq[XLangNode]): Ex =
@@ -4143,7 +4362,7 @@ proc stmt(e: Emitter, n: XLangNode) =
     e.line "if not (" & c.code & "):"
     e.line "  {text: \"assertion failed\"} printError"
     e.line "  {code: 1} exit"
-  of xnkCallExpr, xnkUnaryExpr, xnkBinaryExpr, xnkMemberAccessExpr:
+  of xnkCallExpr, xnkUnaryExpr, xnkBinaryExpr, xnkMemberAccessExpr, xnkPropagateExpr:
     e.exprStmt(n)
   of xnkFuncDecl, xnkClassDecl, xnkStructDecl, xnkInterfaceDecl, xnkEnumDecl:
     e.note "local declaration of " & $n.kind & " not translated"
@@ -4610,14 +4829,12 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       for (_, n) in ti.enumMembers: names.add n
       o.add "type " & ti.name & " = {" & names.join(", ") & "}"
       o.add ""
-  # sum types
+  # sum types; a generic one (Tuck has none) as an instance per use
+  var sums: seq[TypeInfo]
   for ti in m.types.values:
-    if ti.kind != tySum: continue
-    if ti.genericParams.len > 0:
-      # Tuck cannot build a generic sum yet: even an unused one fails the
-      # Nim build (`undeclared identifier: 'T'`)
-      e.note "generic sum type `" & ti.src & "` not emitted: Tuck cannot build a generic sum"
-      continue
+    if ti.kind == tySum and ti.genericParams.len == 0: sums.add ti
+  for ti in m.instances.values: sums.add ti
+  for ti in sums:
     o.add "type " & ti.name & ":"
     for v in ti.variants:
       if v.fields.len == 0:

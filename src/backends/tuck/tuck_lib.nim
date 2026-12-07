@@ -819,6 +819,22 @@ fn rsDebugStr({s: str}) -> str:
     else:
       out = out + c
   return out + "\"""""),
+  # Rust's `{:?}` of a char: single-quoted, `'` and `\` escaped, `"` not
+  "rsDebugCharText": lib("""
+fn rsDebugCharText({s: str}) -> str:
+  if s == "'":
+    return "'\\''"
+  elif s == "\\":
+    return "'\\\\'"
+  elif s == "\n":
+    return "'\\n'"
+  elif s == "\t":
+    return "'\\t'"
+  elif s == "\r":
+    return "'\\r'"
+  elif s == "\0":
+    return "'\\0'"
+  return "'" + s + "'""""),
   "rsDebugStrs": lib("""
 fn rsDebugStrs({items: Seq[str]}) -> str:
   var parts: Seq[str] = []

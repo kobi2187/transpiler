@@ -120,7 +120,7 @@ proc words(s: string): seq[string] =
     cur.add c
   if cur.len > 0: result.add cur
 
-proc camel(s: string, upperFirstWord: bool): string =
+proc camel*(s: string, upperFirstWord: bool): string =
   ## Join `words(s)` as camelCase (or PascalCase), lower-casing all-caps words
   ## except a leading run that the caller wants upper.
   let ws = words(s)

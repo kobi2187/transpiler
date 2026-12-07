@@ -284,6 +284,7 @@ fn convert_item(item: &Item) -> Vec<Value> {
         Item::Type(t) => vec![json!({
             "kind": "xnkTypeAlias",
             "aliasName": t.ident.to_string(),
+            "aliasGenericParams": type_params(&t.generics),
             "aliasTarget": convert_type(&t.ty)
         })],
         Item::Use(u) => vec![json!({"kind": "xnkImportStmt", "imports": use_paths(&u.tree)})],
@@ -336,13 +337,19 @@ fn convert_enum(e: &ItemEnum) -> Value {
     })
 }
 
-fn convert_sum(e: &ItemEnum) -> Value {
-    let generics: Vec<Value> = e.generics.type_params().map(|t| json!({
+/// The type parameters of `g` as `xnkGenericParameter`s (lifetimes and
+/// const parameters left out).
+fn type_params(g: &Generics) -> Vec<Value> {
+    g.type_params().map(|t| json!({
         "kind": "xnkGenericParameter",
         "genericParamName": t.ident.to_string(),
         "genericParamConstraints": [],
         "bounds": []
-    })).collect();
+    })).collect()
+}
+
+fn convert_sum(e: &ItemEnum) -> Value {
+    let generics = type_params(&e.generics);
     let variants: Vec<Value> = e.variants.iter().map(|v| {
         let (fields, tuple): (Vec<Value>, bool) = match &v.fields {
             Fields::Named(f) => (f.named.iter().enumerate().map(|(i, x)| convert_field(i, x)).collect(), false),

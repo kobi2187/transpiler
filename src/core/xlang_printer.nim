@@ -260,7 +260,10 @@ proc printNode(node: XLangNode, indent: int): string =
     result = i & "type " & node.typeDefName & " = " & printNode(node.typeDefBody, 0)
 
   of xnkTypeAlias:
-    result = i & "alias " & node.aliasName & " = " & printNode(node.aliasTarget, 0)
+    result = i & "alias " & node.aliasName
+    if node.aliasGenericParams.len > 0:
+      result &= "[" & seqNodes(node.aliasGenericParams, 0, ", ") & "]"
+    result &= " = " & printNode(node.aliasTarget, 0)
 
   of xnkAbstractDecl:
     result = i & "abstract " & node.abstractName & "\n"

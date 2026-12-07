@@ -196,6 +196,8 @@ type
     name*: string
     typ*: TType
     init*: XLangNode        ## nil when the field has no initializer
+    isChar*: bool           ## declared a char (a one-char `str` here): Rust's
+                            ## Debug quotes it with `'`
 
   TypeKind* = enum
     tyObject, tyInterface, tyEnum, tySum
@@ -222,7 +224,11 @@ type
     ifaces*: seq[TypeInfo]        ## interfaces satisfied (declared, inherited or structural)
     enumMembers*: seq[tuple[src, name: string]]
     variants*: seq[VariantInfo]   ## tySum: in declaration order
-    genericParams*: seq[string]   ## tySum: type parameters, as written
+    genericParams*: seq[string]   ## tySum: type parameters, as written. Such a
+                                  ## sum is a template, never emitted itself:
+                                  ## each use with known arguments is an instance
+    generic*: TypeInfo            ## an instance: the template it was made from
+    typeArgs*: seq[TType]         ## an instance: its arguments
     staticVars*: seq[string]      ## mutable statics: unsupported, reported
     flattened: bool
 
@@ -238,6 +244,11 @@ type
     fileName*: string
     types*: OrderedTable[string, TypeInfo]        ## by source name
     aliases*: Table[string, XLangNode]            ## source alias name → target type
+    aliasParams*: Table[string, seq[string]]      ## a generic alias's parameters
+    instances*: OrderedTable[string, TypeInfo]    ## generic sums made concrete, by
+                                                  ## template and arguments
+    typeParams: Table[string, TType]   ## while instantiating: parameter → argument
+    named: bool                        ## assignNames has run
     fns*: OrderedTable[string, seq[FnInfo]]       ## free fns by source name, overloads in order
     consts*: OrderedTable[string, ConstInfo]      ## module consts by source name
     classConsts*: Table[string, ConstInfo]        ## "Type.field" → lifted const
@@ -284,15 +295,21 @@ const
   MapNames = ["Dictionary", "IDictionary", "IReadOnlyDictionary", "SortedDictionary",
               "Map", "HashMap", "TreeMap", "LinkedHashMap", "BTreeMap", "MutableMap"]
 
+proc isCharType*(t: XLangNode): bool =
+  ## A source `char` (mapped to `str`, but quoted as one by Rust's Debug).
+  t != nil and t.kind == xnkNamedType and t.typeName in ["char", "Char"]
+
 proc lastSegment(name: string): string =
   ## `System.Collections.Generic.List` → `List`.
   let i = name.rfind('.')
   if i >= 0: name[i + 1 .. ^1] else: name
 
 proc mapType*(m: Model, t: XLangNode): TType
+proc instantiate(m: Model, tmpl: TypeInfo, args: seq[TType]): TType
 
 proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   var name = rawName.strip
+  if name in m.typeParams and args.len == 0: return m.typeParams[name]
   # `T?`, `T[]`, `[]T`: some parsers keep these in the name
   if name.endsWith("?"):
     return m.mapNamed(name[0 .. ^2], args)
@@ -318,6 +335,9 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if name in StrNames or short in StrNames: return tStr
   if name in BoolNames or short in BoolNames: return tBool
   if name in VoidNames or short in VoidNames: return tVoid
+  if name in m.types and m.types[name].genericParams.len == 0:
+    # the file's own type, even one named like a library's (`enum List`)
+    return named(m.types[name].name)
   if short in SeqNames:
     return seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
   if short in MapNames and args.len == 2:
@@ -329,15 +349,42 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     if m.sourceLang == "rust" and short == "Option":
       return optOf(m.mapType(args[0]))
     return m.mapType(args[0])
-  if name in m.types: return named(m.types[name].name)
-  if short in m.types: return named(m.types[short].name)
-  if name in m.aliases and name notin m.resolvingAliases:
+  if name in m.aliases and name notin m.resolvingAliases and
+     m.aliasParams.getOrDefault(name).len > 0:
+    # a generic alias (`type Res<T> = Result<T, String>`): its target with
+    # the arguments in place of its parameters
+    let ps = m.aliasParams[name]
+    if args.len != ps.len: return tUnknown
+    var bound = m.typeParams
+    for i, p in ps: bound[p] = m.mapType(args[i])
+    let saved = m.typeParams
+    m.typeParams = bound
+    m.resolvingAliases.incl name
+    result = m.mapType(m.aliases[name])
+    m.resolvingAliases.excl name
+    m.typeParams = saved
+    return
+  if name in m.aliases and name notin m.resolvingAliases and
+     (name notin m.types or m.types[name].genericParams.len > 0):
     # an alias can name itself through a path (Rust's
-    # `type Result<T> = std::result::Result<T, E>`): unknown, not a loop
+    # `type Result = std::result::Result<i32, E>`): that is the other one
     m.resolvingAliases.incl name
     result = m.mapType(m.aliases[name])
     m.resolvingAliases.excl name
     return
+  for key in [name, short]:
+    if key in m.types and m.types[key].genericParams.len > 0:
+      # a generic sum: the instance for these arguments, once all are known
+      let tmpl = m.types[key]
+      if args.len != tmpl.genericParams.len: return tUnknown
+      var targs: seq[TType]
+      for a in args:
+        let t = m.mapType(a)
+        if not t.isKnown: return tUnknown
+        targs.add t
+      return m.instantiate(tmpl, targs)
+  if name in m.types: return named(m.types[name].name)
+  if short in m.types: return named(m.types[short].name)
   tUnknown
 
 proc recordType(m: Model, elems: seq[XLangNode]): TType =
@@ -423,6 +470,8 @@ proc typeOfDecl*(m: Model, srcName: string): TypeInfo =
 
 proc typeByTuckName*(m: Model, name: string): TypeInfo =
   for ti in m.types.values:
+    if ti.name == name: return ti
+  for ti in m.instances.values:
     if ti.name == name: return ti
 
 proc userType*(m: Model, t: TType): TypeInfo =
@@ -541,8 +590,16 @@ proc declareTypes(m: Model, decls: seq[XLangNode]) =
       m.declareType(d, tyEnum, d.enumName)
     of xnkSumTypeDecl:
       m.declareType(d, tySum, d.sumName)
+      # known before any type is mapped: a use of a generic sum instantiates it
+      let ti = m.types[d.sumName]
+      if ti.node == d:
+        for g in d.sumGenericParams:
+          if g.kind == xnkGenericParameter: ti.genericParams.add g.genericParamName
     of xnkTypeAlias:
       m.aliases[d.aliasName] = d.aliasTarget
+      for g in d.aliasGenericParams:
+        if g.kind == xnkGenericParameter:
+          m.aliasParams.mgetOrPut(d.aliasName, @[]).add g.genericParamName
     of xnkTypeDecl:
       if d.typeDefBody != nil:
         m.aliases[d.typeDefName] = d.typeDefBody
@@ -660,7 +717,8 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
         ti.staticVars.add mem.fieldName
       return
     ti.fields.add FieldInfo(src: mem.fieldName, typ: m.mapType(mem.fieldType),
-                            init: if mem.fieldInitializer.isSome: mem.fieldInitializer.get else: nil)
+                            init: if mem.fieldInitializer.isSome: mem.fieldInitializer.get else: nil,
+                            isChar: mem.fieldType.isCharType)
   of xnkConstDecl:
     if mem.initializer.isSome:
       m.addConst(mem.declName, mem.declType, mem.initializer.get, ti)
@@ -707,6 +765,61 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
 
 proc collectDecls(m: Model, decls: seq[XLangNode])
 
+proc collectVariants(m: Model, ti: TypeInfo, d: XLangNode) =
+  ## A sum's variants from its declaration, field types mapped as things stand
+  ## (an instance's parameters bound in `typeParams`). A `()` field (Rust's
+  ## `Ok(())`) holds nothing and is left out.
+  var names: NameSet
+  for v in d.sumVariants:
+    if v.kind != xnkSumVariant: continue
+    var vi = VariantInfo(src: v.variantName, isTuple: v.variantIsTuple,
+                         name: names.fresh(typeName(v.variantName)))
+    for f in v.variantFields:
+      if f.kind == xnkFieldDecl:
+        let t = m.mapType(f.fieldType)
+        if t.kind != tkVoid:
+          vi.fields.add FieldInfo(src: f.fieldName, typ: t, isChar: f.fieldType.isCharType)
+    ti.variants.add vi
+
+proc nameVariants(m: Model, ti: TypeInfo)
+
+proc instantiate(m: Model, tmpl: TypeInfo, args: seq[TType]): TType =
+  ## The sum `tmpl` with `args` for its parameters, declared on first use
+  ## (`Result<i32, String>` is `ResultIntStr`). Registered before its fields
+  ## are mapped, so a recursive one finds itself.
+  var parts: seq[string]
+  for a in args: parts.add $a
+  let key = tmpl.src & "<" & parts.join(", ") & ">"
+  if key in m.instances: return named(m.instances[key].name)
+  # from the source name: `Result` is Tuck's own, but `ResultIntStr` is not
+  var base = camel(tmpl.src, upperFirstWord = true)
+  for a in args:
+    base.add typeName(($a).replace("[", "").replace("]", "").replace(", ", "").replace("?", "Opt"))
+  if base in TuckReservedTypeNames: base = "X" & base
+  if not base.validIdentifier: base = tmpl.name & $m.instances.len
+  let ti = TypeInfo(src: tmpl.src, name: m.taken.fresh(base), kind: tySum,
+                    node: tmpl.node, generic: tmpl, typeArgs: args)
+  m.instances[key] = ti
+  let saved = m.typeParams
+  m.typeParams = initTable[string, TType]()
+  for i, p in tmpl.genericParams: m.typeParams[p] = args[i]
+  m.collectVariants(ti, tmpl.node)
+  m.typeParams = saved
+  if m.named: m.nameVariants(ti)
+  named(ti.name)
+
+proc rustResult(): XLangNode =
+  ## Rust's `enum Result<T, E> { Ok(T), Err(E) }`, which every file may name.
+  proc param(n: string): XLangNode =
+    XLangNode(kind: xnkGenericParameter, genericParamName: n)
+  proc variant(n, t: string): XLangNode =
+    XLangNode(kind: xnkSumVariant, variantName: n, variantIsTuple: true,
+              variantFields: @[XLangNode(kind: xnkFieldDecl, fieldName: "0",
+                                         fieldType: XLangNode(kind: xnkNamedType, typeName: t))])
+  XLangNode(kind: xnkSumTypeDecl, sumName: "Result",
+            sumGenericParams: @[param("T"), param("E")],
+            sumVariants: @[variant("Ok", "T"), variant("Err", "E")])
+
 proc collectType(m: Model, d: XLangNode, src: string) =
   let ti = m.types.getOrDefault(src, nil)
   if ti.isNil: return
@@ -744,17 +857,9 @@ proc collectType(m: Model, d: XLangNode, src: string) =
       if em.kind == xnkEnumMember:
         ti.enumMembers.add (em.enumMemberName, names.fresh(enumMemberName(em.enumMemberName)))
   of xnkSumTypeDecl:
-    for g in d.sumGenericParams:
-      if g.kind == xnkGenericParameter: ti.genericParams.add g.genericParamName
-    var names: NameSet
-    for v in d.sumVariants:
-      if v.kind != xnkSumVariant: continue
-      var vi = VariantInfo(src: v.variantName, isTuple: v.variantIsTuple,
-                           name: names.fresh(typeName(v.variantName)))
-      for f in v.variantFields:
-        if f.kind == xnkFieldDecl:
-          vi.fields.add FieldInfo(src: f.fieldName, typ: m.mapType(f.fieldType))
-      ti.variants.add vi
+    # a template's own fields are untyped (its parameters are unknown): only
+    # its variants' names are read off it. Each instance types its own.
+    m.collectVariants(ti, d)
   else: discard
 
 proc addFreeFn(m: Model, f: FnInfo) =
@@ -1126,6 +1231,23 @@ proc resolveConformance(m: Model) =
 # Naming
 # =============================================================================
 
+proc nameVariants(m: Model, ti: TypeInfo) =
+  ## A payload field is named per variant (a positional one `v0`, `v1`,
+  ## ...), but within one sum a name keeps one type: Tuck's recursive-sum
+  ## lowering takes a field name for a handle in every variant once one
+  ## variant's field of that name recurs, and its build then fails.
+  var typeOfName: Table[string, string]
+  for v in ti.variants.mitems:
+    var payload: NameSet
+    for fld in v.fields.mitems:
+      var base = if v.isTuple: "v" & fld.src else: valueName(fld.src)
+      if base in m.taken: base = base & "Value"
+      let ts = $fld.typ
+      if base in typeOfName and typeOfName[base] != ts:
+        base = base & typeName(ts.replace("[", "").replace("]", "").replace(", ", "").replace("?", "Opt"))
+      fld.name = payload.fresh(base)
+      if fld.name notin typeOfName: typeOfName[fld.name] = ts
+
 proc assignNames(m: Model) =
   ## Settle every Tuck name. Module level shares one namespace: free fns,
   ## statics, constructors and constants. Members are per object.
@@ -1165,21 +1287,7 @@ proc assignNames(m: Model) =
       var base = valueName(fld.src)
       if base in m.taken: base = base & "Value"
       fld.name = members.fresh(base)
-    # a payload field is named per variant (a positional one `v0`, `v1`,
-    # ...), but within one sum a name keeps one type: Tuck's recursive-sum
-    # lowering takes a field name for a handle in every variant once one
-    # variant's field of that name recurs, and its build then fails
-    var typeOfName: Table[string, string]
-    for v in ti.variants.mitems:
-      var payload: NameSet
-      for fld in v.fields.mitems:
-        var base = if v.isTuple: "v" & fld.src else: valueName(fld.src)
-        if base in m.taken: base = base & "Value"
-        let ts = $fld.typ
-        if base in typeOfName and typeOfName[base] != ts:
-          base = base & typeName(ts.replace("[", "").replace("]", "").replace(", ", ""))
-        fld.name = payload.fresh(base)
-        if fld.name notin typeOfName: typeOfName[fld.name] = ts
+    m.nameVariants(ti)
     var counts: CountTable[string]
     for f in ti.methods:
       counts.inc f.src
@@ -1216,12 +1324,16 @@ proc build*(file: XLangNode): Model =
   else:
     decls = @[file]
   m.gatherModuleValues(decls)
+  if m.sourceLang == "rust":
+    decls.add rustResult()   # a file's own `Result` comes first and wins
   m.declareTypes(decls)
   m.collectDecls(decls)
   m.foldGoConsts()
   for ti in m.types.values: m.flatten(ti)
   m.resolveConformance()
   m.assignNames()
+  for ti in m.instances.values: m.nameVariants(ti)
+  m.named = true
   # interface members are named by their implementers' contract names
   for ti in m.types.values:
     if ti.kind == tyObject:
