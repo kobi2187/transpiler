@@ -1,5 +1,9 @@
 ## Transpilation Report Tool
-## Tests transpilation of C# files and produces a detailed error report
+## Tests transpilation of .xljs files and produces a detailed error report.
+## `--target-lang tuck` transpiles to Tuck; `--out DIR` keeps the generated
+## files (for compile_reporter). For Tuck, the notes each generated file
+## lists at its top ("Not translated, or translated approximately") are
+## tallied too: what the corpus needs that the backend does not yet do.
 
 import std/[os, osproc, strutils, strformat, tables, sequtils, times, re, algorithm]
 
@@ -12,6 +16,7 @@ type
     transpileTime: float
     crashed: bool
     crashReason: string
+    notes: seq[string]   ## Tuck: the generated file's header notes
 
   ErrorCategory = enum
     ecAssertionFailure
@@ -98,8 +103,27 @@ proc extractErrorMessage(output: string): seq[string] =
     elif line.contains(re"^\s*\[\w+\]"):  # Stack trace lines like [Exception]
       result.add(trimmed)
 
+var targetLang = ""   ## `--target-lang`: passed on to the transpiler
+var outDir = ""       ## `--out`: where the transpiler writes
+
+proc headerNotes(code: string): seq[string] =
+  ## The `#   - note` lines a generated Tuck file starts with, normalized
+  ## (names in backticks become `_`) so that like notes group together.
+  for line in code.splitLines():
+    if not line.startsWith("#"): break
+    if line.startsWith("#   - "):
+      var n = line[6 .. ^1]
+      var o = ""
+      var inTick = false
+      for c in n:
+        if c == '`':
+          if not inTick: o.add "`_`"
+          inTick = not inTick
+        elif not inTick: o.add c
+      result.add o
+
 proc transpileFile(filePath: string, transpilerPath: string, verbose: bool = false, timeoutSecs: int = 30): TranspileResult =
-  ## Try to transpile a single C# file and capture errors
+  ## Try to transpile a single file and capture errors
   result.file = filePath
   result.success = false
   result.errors = @[]
@@ -108,14 +132,20 @@ proc transpileFile(filePath: string, transpilerPath: string, verbose: bool = fal
   let startTime = cpuTime()
 
   # Run the transpiler with timeout
-  let cmd = &"timeout {timeoutSecs} {quoteShell(transpilerPath)} {quoteShell(filePath)}"
-  echo "CMD: ", cmd
+  var cmd = &"timeout {timeoutSecs} {quoteShell(transpilerPath)} {quoteShell(filePath)}"
+  if targetLang.len > 0: cmd.add " --target-lang:" & targetLang
+  if outDir.len > 0: cmd.add " --out:" & quoteShell(outDir)
+  if verbose: echo "CMD: ", cmd
   let (output, exitCode) = execCmdEx(cmd)
 
   result.transpileTime = cpuTime() - startTime
   result.success = (exitCode == 0)
-  echo output
-  # echo stdout
+  if verbose: echo output
+  for line in output.splitLines():
+    let at = line.find("Generated Tuck: ")
+    if at >= 0:
+      let path = line[at + "Generated Tuck: ".len .. ^1].strip()
+      if fileExists(path): result.notes = headerNotes(readFile(path))
   if not result.success:
     # Check if it was a timeout
     if exitCode == 124:  # timeout command returns 124
@@ -207,6 +237,25 @@ proc generateReport(results: seq[TranspileResult], outputPath: string = "", filt
     for res in results:
       if res.success:
         report.add &"  ✓ {res.file} ({res.transpileTime:.3f}s)\n"
+    report.add "\n"
+
+  # what the generated files say they could not translate, most common first
+  var noteFiles = initTable[string, seq[string]]()
+  for res in results:
+    for n in res.notes:
+      let f = res.file.extractFilename
+      if f notin noteFiles.getOrDefault(n): noteFiles.mgetOrPut(n, @[]).add f
+  if noteFiles.len > 0:
+    report.add "╔═══════════════════════════════════════════════════════╗\n"
+    report.add "║         TRANSLATION GAPS (generated files' notes)     ║\n"
+    report.add "╚═══════════════════════════════════════════════════════╝\n\n"
+    var notes: seq[tuple[n: string, files: seq[string]]]
+    for n, fs in noteFiles: notes.add (n, fs)
+    notes.sort(proc (a, b: auto): int = cmp(b.files.len, a.files.len))
+    for (n, fs) in notes:
+      report.add &"  {fs.len:>4}  {n}\n"
+      report.add "        in " & fs[0 ..< min(fs.len, 4)].join(", ") &
+                 (if fs.len > 4: &" and {fs.len - 4} more" else: "") & "\n"
     report.add "\n"
 
   if crashCount > 0:
@@ -313,6 +362,12 @@ proc main() =
       i.inc
       if i <= paramCount():
         timeoutSecs = parseInt(paramStr(i))
+    of "--target-lang":
+      i.inc
+      if i <= paramCount(): targetLang = paramStr(i)
+    of "--out":
+      i.inc
+      if i <= paramCount(): outDir = paramStr(i)
     of "--transpiler":
       i.inc
       if i <= paramCount():
@@ -350,6 +405,8 @@ proc main() =
     echo "  --max-errors N            Stop after collecting N errors (0 = unlimited)"
     echo "  --timeout N               Timeout per file in seconds (default: 30)"
     echo "  --transpiler <path>       Path to transpiler executable (default: ./main)"
+    echo "  --target-lang <lang>      Target language, passed on (nim, tuck)"
+    echo "  --out <dir>               Where the transpiler writes its output"
     echo "  --filter CATEGORY         Show ONLY errors of this category"
     echo "                            (assert, exception, crash, defect)"
     quit(1)
@@ -370,6 +427,7 @@ proc main() =
   for file in walkDirRec(dirPath):
     if file.endsWith(".xljs"):
       xljsFiles.add(file)
+  xljsFiles.sort()
 
   if maxFiles > 0 and xljsFiles.len > maxFiles:
     xljsFiles = xljsFiles[0..<maxFiles]

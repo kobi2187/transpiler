@@ -164,12 +164,13 @@ proc ensureOutputDirExists(outputDir: string, verbose: bool) =
   elif verbose:
     echo "Using output directory: ", outputDir
 
-proc setupOutputDir(inputPath: string, useStdout, verbose: bool): string =
-  ## Setup and return the output directory path
+proc setupOutputDir(inputPath, given: string, useStdout, verbose: bool): string =
+  ## Setup and return the output directory path: `--out` when given, else
+  ## `transpiler_output/` beside the input
   if useStdout:
     return ""
-  let rootDir = determineOutputRoot(inputPath)
-  result = buildOutputDir(rootDir)
+  result = if given.len > 0: given.absolutePath
+           else: buildOutputDir(determineOutputRoot(inputPath))
   ensureOutputDirExists(result, verbose)
 
 # =============================================================================
@@ -262,7 +263,7 @@ proc runTranspiler() =
   
   # Setup paths
   opts.inputRoot = determineInputRoot(opts.inputPath)
-  opts.outputDir = setupOutputDir(opts.inputPath, opts.useStdout, opts.verbose)
+  opts.outputDir = setupOutputDir(opts.inputPath, opts.outputDir, opts.useStdout, opts.verbose)
   
   # Verbose output
   if opts.verbose:
@@ -279,6 +280,8 @@ proc runTranspiler() =
   pipeline.reportResults()
   for error in allErrors:
     echo "ERROR: ", error
+  # a file that failed fails the run, so scripts and reporters can tell
+  if allErrors.len > 0: quit(1)
 
 proc main() =
   ## Entry point

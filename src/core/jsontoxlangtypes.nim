@@ -71,6 +71,9 @@ proc parseXLangJson*(filePath: string): XLangNode =
   var fatal, extra: seq[string]
   for p in checkSchema(jsonNode):
     if " has no field `" in p: extra.add p else: fatal.add p
+  # a required child that is absent would be nil, which a later stage
+  # dereferences: the input is broken, so say so here
+  fatal.add requiredNodesMissing(jsonNode)
   if extra.len > 0:
     stderr.writeLine "warning: ", filePath, ": ", extra.len,
                      " field(s) not in the XLang schema, ignored:"

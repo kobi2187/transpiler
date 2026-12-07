@@ -163,6 +163,10 @@ proc checkSchema*(j: JsonNode): seq[string] =
   ## Every place `j` departs from the XLang schema, each with its JSON path.
   checkNode(j, "$", result)
 
+const DeclBodies* = ["body", "mbody", "constructorBody", "destructorBody"]
+  ## a declaration without its body (an interface or abstract method, an
+  ## extern) is still a declaration: these may be absent
+
 proc requiredNodesMissing*(j: JsonNode): seq[string] =
   ## Fields of shape `fsNode` (a node, not optional) that are absent or null:
   ## the loader fills them with nil, which a later stage dereferences.
@@ -175,7 +179,8 @@ proc requiredNodesMissing*(j: JsonNode): seq[string] =
         try:
           let kind = parseEnum[XLangNodeKind](j["kind"].getStr)
           for f, sh in xlangSchema.getOrDefault(kind).pairs:
-            if sh == fsNode and (not j.hasKey(f) or j[f].kind == JNull):
+            if sh == fsNode and f notin DeclBodies and
+               (not j.hasKey(f) or j[f].kind == JNull):
               acc.add path & ": " & $kind & "." & f & " is missing"
         except ValueError: discard
       for k, v in j.pairs: walk(v, path & "." & k, acc)

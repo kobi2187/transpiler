@@ -18,6 +18,17 @@
 ## any value it cannot produce.
 
 import types
+import ../core/xlangtypes
+
+# Source-specific kinds no pass lowers for Tuck: the emitter (or the model)
+# translates them itself, so reaching it is not a gap.
+# reporters/transform_reporter counts any other `xnkExternal_*` left.
+const tuckEmitterKinds* = {
+  xnkExternal_Destructure, xnkExternal_GoDefer, xnkExternal_GoTaglessSwitch,
+  xnkExternal_GoTypeSwitch, xnkExternal_GoTypeCase, xnkExternal_GoVariadic,
+  xnkExternal_NullCoalesce, xnkExternal_SafeNavigation, xnkExternal_Ternary,
+  xnkExternal_Pass, xnkExternal_Property, xnkExternal_Interface,
+  xnkExternal_Record}
 
 const tuckDefaultPassIDs* = @[
   tpNormalizeOperators,     # `??` → xnkExternal_NullCoalesce
