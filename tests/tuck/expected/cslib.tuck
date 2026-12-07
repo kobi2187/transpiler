@@ -14,87 +14,87 @@ import cscompat
 import xlcore
 
 fn shout({s: str}) -> str:
-  let tmp = {s: s} strTrimSpace
-  return {s: tmp} strToUpper + "!"
+  let tmp = {recv: s} string_Trim
+  return {recv: tmp} string_ToUpper + "!"
 
 fn longWords({text: str, min: int}) -> Seq[str]:
   var xResult: Seq[str] = []
-  for w in {s: text, sep: " "} strSplitAll:
+  for w in {recv: text, separator: " "} string_Split:
     var cond = (w.len >= min)
     if cond:
-      let tmp = {items: xResult, value: w} seqContains
+      let tmp = {recv: xResult, item: w} List_Contains
       cond = not tmp
     if cond:
       xResult = xResult.push {value: w}
   return xResult
 
-fn histogram({words: Seq[str]}) -> Map[str, int]:
+fn histogram({words: Seq[str]}) -> Map[str, int] [io]:
   var h: Map[str, int] = {keys: [], values: []} Map
   for w in words:
-    let tmp = {m: h, key: w} mapIndex
-    if tmp >= 0:
+    if {recv: h, key: w} Dictionary_ContainsKey:
       h = {m: h, key: w, value: {m: h, key: w, zero: 0} mapGet + 1} mapSet
     else:
-      h = {m: h, key: w, value: 1} mapSet
+      h = {recv: h, key: w, value: 1} Dictionary_Add
   return h
 
 fn main() [io]:
   let s = "  Hello, World  "
   let tmp = {s: s} shout
   {text: tmp} printLine
-  let t = {s: s} strTrimSpace
-  let tmp2 = {s: t, sub: "World"} strContains
-  let tmp3 = {s: t, prefix: "Hell"} strHasPrefix
-  let tmp4 = {s: t, suffix: "x"} strHasSuffix
+  let t = {recv: s} string_Trim
+  let tmp2 = {recv: t, value: "World"} string_Contains
+  let tmp3 = {recv: t, value: "Hell"} string_StartsWith
+  let tmp4 = {recv: t, value: "x"} string_EndsWith
   {text: {b: tmp2} csBoolStr + " " + {b: tmp3} csBoolStr + " " + {b: tmp4} csBoolStr} printLine
-  let tmp5 = {s: t, sub: "o"} strIndex
-  let tmp6 = {s: t, sub: "o"} strLastIndex
-  let tmp7 = {s: t, sub: "z"} strIndex
+  let tmp5 = {recv: t, value: "o"} string_IndexOf
+  let tmp6 = {recv: t, value: "o"} string_LastIndexOf
+  let tmp7 = {recv: t, value: "z"} string_IndexOf
   {text: tmp5.toStr + " " + tmp6.toStr + " " + tmp7.toStr} printLine
-  {text: {s: t, lo: 7, hi: t.len} strSlice + "|" + {s: t, lo: 0, hi: 0 + 5} strSlice + "|" + {s: t} strToLower} printLine
-  let tmp8 = {s: t, find: "l", repl: "L"} strReplaceAll
+  {text: {recv: t, startIndex: 7} string_Substring + "|" + {recv: t, startIndex: 0, length: 5} string_Substring_Len + "|" + {recv: t} string_ToLower} printLine
+  let tmp8 = {recv: t, oldValue: "l", newValue: "L"} string_Replace
   {text: tmp8} printLine
-  let tmp9 = {parts: ["a", "b", "c"], sep: "-"} joinStr
+  let tmp9 = {separator: "-", values: ["a", "b", "c"]} string_Join
   {text: tmp9} printLine
-  {text: {b: "" == ""} csBoolStr + " " + {b: t == ""} csBoolStr} printLine
+  let tmp10 = {value: ""} string_IsNullOrEmpty
+  let tmp11 = {value: t} string_IsNullOrEmpty
+  {text: {b: tmp10} csBoolStr + " " + {b: tmp11} csBoolStr} printLine
   var words = {text: "the quick brown fox jumps over the lazy brown dog", min: 4} longWords
-  {text: words.len.toStr + ": " + {parts: words, sep: ","} joinStr} printLine
-  words = {items: words, index: 1, value: "INSERTED"} seqInsert
-  words = {items: words, index: 0} seqRemoveAt
-  words = {items: words, value: "jumps"} seqRemove
-  let tmp10 = {items: words, value: "lazy"} seqIndexOf
-  {text: {parts: words, sep: ","} joinStr + " idx=" + tmp10.toStr} printLine
-  words = {items: words} seqReversed
-  let tmp11 = {parts: words, sep: ","} joinStr
-  {text: tmp11} printLine
+  {text: words.len.toStr + ": " + {separator: ",", values: words} string_Join} printLine
+  words = {recv: words, index: 1, item: "INSERTED"} List_Insert
+  words = {recv: words, index: 0} List_RemoveAt
+  words = {recv: words, item: "jumps"} List_Remove
+  let tmp12 = {recv: words, item: "lazy"} List_IndexOf
+  {text: {separator: ",", values: words} string_Join + " idx=" + tmp12.toStr} printLine
+  words = {recv: words} List_Reverse
+  let tmp13 = {separator: ",", values: words} string_Join
+  {text: tmp13} printLine
   var nums = [5, 3, 9, 1]
-  nums = {items: nums} seqSorted
-  nums = {a: nums, b: [7, 7]} seqConcat
-  let tmp12 = {items: nums} seqStrs
-  let tmp13 = {items: nums, value: 9} seqContains
-  {text: {parts: tmp12, sep: " "} joinStr + " has9=" + {b: tmp13} csBoolStr} printLine
-  nums = []
+  nums = {recv: nums} List_Sort
+  nums = {recv: nums, collection: [7, 7]} List_AddRange
+  let tmp14 = {recv: nums, item: 9} List_Contains
+  {text: {separator: " ", values: nums} string_Join_Values + " has9=" + {b: tmp14} csBoolStr} printLine
+  nums = {recv: nums} List_Clear
   {text: "cleared " + nums.len.toStr} printLine
   var h = {words: ["x", "y", "x", "z", "x", "y"]} histogram
-  let tmp14 = {m: h, key: "x", zero: 0} mapGet
-  let tmp15 = {m: h, key: "y", zero: 0} mapGet
-  let tmp16 = {m: h, key: "z", zero: 0} mapGet
-  {text: tmp14.toStr + " " + tmp15.toStr + " " + tmp16.toStr + " n=" + h.keys.len.toStr} printLine
-  h = {m: h, key: "y"} mapDelete
-  let tmp17 = {m: h, key: "y"} mapIndex
-  let tmp18 = {m: h, key: "z"} mapIndex
-  {text: {b: tmp17 >= 0} csBoolStr + " " + {b: tmp18 >= 0} csBoolStr + " n=" + h.keys.len.toStr} printLine
+  let tmp15 = {m: h, key: "x", zero: 0} mapGet
+  let tmp16 = {m: h, key: "y", zero: 0} mapGet
+  let tmp17 = {m: h, key: "z", zero: 0} mapGet
+  {text: tmp15.toStr + " " + tmp16.toStr + " " + tmp17.toStr + " n=" + h.keys.len.toStr} printLine
+  h = {recv: h, key: "y"} Dictionary_Remove
+  let tmp18 = {recv: h, key: "y"} Dictionary_ContainsKey
+  let tmp19 = {recv: h, key: "z"} Dictionary_ContainsKey
+  {text: {b: tmp18} csBoolStr + " " + {b: tmp19} csBoolStr + " n=" + h.keys.len.toStr} printLine
   for k in h.keys:
     {text: "key " + k} printLine
   var sb = ""
   for i in 0 .. (3 - 1):
-    sb = sb + i.toStr
-    sb = sb + ","
-  sb = sb + "end" + "\n"
-  sb = sb + "tail"
+    sb = {recv: sb, value: i} StringBuilder_Append_Int
+    sb = {recv: sb, value: ","} StringBuilder_Append_Str
+  sb = {recv: sb, value: "end"} StringBuilder_AppendLine_Str
+  sb = {recv: sb, value: "tail"} StringBuilder_Append_Str
   {text: sb} print
   {text: ""} printLine
   var sb2 = "start:"
-  sb2 = sb2 + {x: 2.5} csFloatStr
-  sb2 = sb2 + {b: true} csBoolStr
+  sb2 = {recv: sb2, value: 2.5} StringBuilder_Append_Float
+  sb2 = {recv: sb2, value: true} StringBuilder_Append_Bool
   {text: sb2 + " len=" + sb2.len.toStr} printLine

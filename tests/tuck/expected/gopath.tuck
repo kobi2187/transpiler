@@ -10,6 +10,7 @@ import str
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
+import gocompat
 import xlcore
 
 object Lazybuf:
@@ -83,7 +84,7 @@ fn clean({path: str}) -> str:
 fn split({path: str}) -> {dirValue: str, file: str}:
   let dirLocal = ""
   let file = ""
-  let i = {s: path, b: 47} strLastIndexByte
+  let i = {s: path, c: 47} strings_LastIndexByte
   let tmp = {s: path, lo: 0, hi: i + 1} strSlice
   let tmp2 = {s: path, lo: i + 1, hi: path.len} strSlice
   return {dirValue: tmp, file: tmp2}
@@ -118,7 +119,7 @@ fn base({path: str}) -> str:
     return "."
   for (pathVar.len > 0) and ({t: pathVar, index: pathVar.len - 1} byteAt ^int == 47):
     pathVar = {s: pathVar, lo: 0, hi: pathVar.len - 1} strSlice
-  let i = {s: pathVar, b: 47} strLastIndexByte
+  let i = {s: pathVar, c: 47} strings_LastIndexByte
   if i >= 0:
     pathVar = {s: pathVar, lo: i + 1, hi: pathVar.len} strSlice
   if pathVar == "":

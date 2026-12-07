@@ -7,6 +7,7 @@ import str
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
+import gocompat
 import xlcore
 
 fnsig FnStrToBool = {v0: str} -> bool
@@ -62,7 +63,7 @@ fn main() [io]:
   {text: tmp.toStr + " " + tmp2.toStr} printLine
   let tmp3 = {xs: xs, start: 0, op: :mainFn} fold
   {text: tmp3.toStr} printLine
-  let up = {xs: ["a", "bc"], f: :strToUpper} mapStrs
+  let up = {xs: ["a", "bc"], f: :strings_ToUpper} mapStrs
   let ex = {xs: ["a", "bc"], f: :mainFn2} mapStrs
   {text: {items: up} fmtSeq + " " + {items: ex} fmtSeq} printLine
   let rules = [{name: "short", check: :isShort} Rule, {name: "go", check: :mainFn3} Rule]
@@ -80,4 +81,4 @@ fn mainFn2({s: str}) -> str:
   return s + "!"
 
 fn mainFn3({s: str}) -> bool:
-  return {s: s, prefix: "go"} strHasPrefix
+  return {s: s, prefix: "go"} strings_HasPrefix

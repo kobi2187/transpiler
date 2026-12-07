@@ -36,9 +36,9 @@ fn parseDigits({s: str}) -> {v0: int, v1: str}:
 
 fn sum({fields: str}) -> {v0: int, v1: str}:
   var total = 0
-  for f in {s: fields, sep: ","} strSplitAll:
-    let tmp = {s: f} strTrimSpace
-    let results = {s: tmp} strAtoi
+  for f in {s: fields, sep: ","} strings_Split:
+    let tmp = {s: f} strings_TrimSpace
+    let results = {s: tmp} strconv_Atoi
     let v = results.v0
     let xErr = results.v1
     if xErr != "":
@@ -56,14 +56,14 @@ fn join({xs: Seq[str]}) -> str:
   return sb
 
 fn title({s: str}) -> str:
-  let words = {s: s} strFields
+  let words = {s: s} strings_Fields
   var xOut: Seq[str] = []
   for w in words:
     let tmp = {s: w, lo: 0, hi: 1} strSlice
     let tmp2 = {s: w, lo: 1, hi: w.len} strSlice
-    let tmp3 = {s: tmp} strToUpper + {s: tmp2} strToLower
+    let tmp3 = {s: tmp} strings_ToUpper + {s: tmp2} strings_ToLower
     xOut = xOut.push {value: tmp3}
-  return {parts: xOut, sep: " "} joinStr
+  return {elems: xOut, sep: " "} strings_Join
 
 fn runes({s: str}) -> str:
   var res = ""
@@ -85,7 +85,7 @@ fn main() [io]:
     {text: "error:" + " " + {err: xErr} errText} printLine
   let results3 = {s: ""} parseDigits
   xErr = results3.v1
-  let tmp2 = xErr == errEmpty
+  let tmp2 = {err: xErr, target: errEmpty} errors_Is
   {text: {err: xErr} errText + " " + tmp2.toStr} printLine
   let results4 = {fields: "1, 2,3"} sum
   let t = results4.v0
@@ -104,11 +104,11 @@ fn main() [io]:
   let xs = [1, 2, 3, 4, 5]
   let tmp7 = {items: xs, lo: 1, hi: 3} seqSlice
   let tmp8 = {items: xs, lo: 3, hi: xs.len} seqSlice
-  let tmp9 = {s: "seafood", sub: "foo"} strContains
-  {text: tmp7.len.toStr + " " + tmp8[0].toStr + " " + {s: "=", count: 3} strRepeat + " " + tmp9.toStr} printLine
+  let tmp9 = {s: "seafood", substr: "foo"} strings_Contains
+  {text: tmp7.len.toStr + " " + tmp8[0].toStr + " " + {s: "=", count: 3} strings_Repeat + " " + tmp9.toStr} printLine
   {text: "list" + " has " + xs.len.toStr + " items, hex " + {n: 255} fmtHex + ", " + {x: 1.5} goFloatStr + "%\n"} print
   let zeros = {value: 0, count: 3} seqFilled
-  let tmp10 = {s: "chicken", sub: "ken"} strIndex
-  let tmp11 = {s: "a.go", suffix: ".go"} strHasSuffix
+  let tmp10 = {s: "chicken", substr: "ken"} strings_Index
+  let tmp11 = {s: "a.go", suffix: ".go"} strings_HasSuffix
   {text: zeros.len.toStr + " " + zeros[2].toStr + " " + tmp10.toStr + " " + tmp11.toStr} printLine
-  {text: {s: "a-b-c", find: "-", repl: "+"} strReplaceAll + " " + {code: 65} strFromRune + " " + (42.toStr + "!")} printLine
+  {text: {s: "a-b-c", old: "-", repl: "+"} strings_ReplaceAll + " " + {code: 65} strFromRune + " " + ({i: 42} strconv_Itoa + "!")} printLine

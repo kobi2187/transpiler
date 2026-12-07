@@ -1,11 +1,33 @@
-# cscompat.tuck: C#'s base library, as far as a translated C# program needs it.
+# cscompat.tuck: C#'s base library, as far as a translated C# program needs
+# it.
 #
 # Imported by the Tuck the XLang transpiler writes; the transpiler copies
-# this file beside its output. Semantics are the source library's.
+# this file beside its output. Semantics are .NET's.
+#
+# The transpiler finds a library call here by name (tuck_emit, "The source
+# language's library, by convention"):
+#   `x.M(args)`        `<Kind>_M({recv: x, ...})`, Kind the receiver's C# type:
+#                      string (then StringBuilder: a StringBuilder is a str,
+#                      its text so far), char, List (a HashSet is a List
+#                      holding each value once), Dictionary, int, double
+#   `Owner.M(args)`    `<Owner>_M`
+# A name's variants are `<name>_<Tag>`; the first whose parameter types take
+# the arguments is called. `#: mutates` marks a method that changes its
+# receiver: the fn returns the receiver's new value, and the call is
+# translated as that assignment.
+#
+# What .NET throws and a translated program does not catch, ends it here:
+# the message on stderr, exit status 1.
 
+import console
 import seq
 import str
+import sys
 import xlcore
+
+fn throwCs({what: str}) -> void [io]:
+  {text: "Unhandled exception. " + what} printError
+  {code: 1} exit
 
 # C#'s `double.ToString()`
 fn csFloatStr({x: f64}) -> str:
@@ -15,3 +37,179 @@ fn csBoolStr({b: bool}) -> str:
   if b:
     return "True"
   return "False"
+
+# --- string ---------------------------------------------------------------------
+
+fn string_Contains({recv: str, value: str}) -> bool:
+  return {s: recv, sub: value} strContains
+
+fn string_StartsWith({recv: str, value: str}) -> bool:
+  return {s: recv, prefix: value} strHasPrefix
+
+fn string_EndsWith({recv: str, value: str}) -> bool:
+  return {s: recv, suffix: value} strHasSuffix
+
+# ordinal: byte offsets, as .NET's for ASCII text
+fn string_IndexOf({recv: str, value: str}) -> int:
+  return {s: recv, sub: value} strIndex
+
+fn string_LastIndexOf({recv: str, value: str}) -> int:
+  return {s: recv, sub: value} strLastIndex
+
+fn string_ToUpper({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+fn string_ToUpperInvariant({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+fn string_ToLower({recv: str}) -> str:
+  return {s: recv} strToLower
+
+fn string_ToLowerInvariant({recv: str}) -> str:
+  return {s: recv} strToLower
+
+fn string_Trim({recv: str}) -> str:
+  return {s: recv} strTrimSpace
+
+fn string_Replace({recv: str, oldValue: str, newValue: str}) -> str:
+  return {s: recv, find: oldValue, repl: newValue} strReplaceAll
+
+# empty entries kept, as `Split(sep)` keeps them
+fn string_Split({recv: str, separator: str}) -> Seq[str]:
+  return {s: recv, sep: separator} strSplitAll
+
+fn string_Substring({recv: str, startIndex: int}) -> str [io]:
+  if startIndex < 0 or startIndex > recv.len:
+    {what: "System.ArgumentOutOfRangeException: startIndex cannot be larger than length of string."} throwCs
+  return {s: recv, lo: startIndex, hi: recv.len} strSlice
+
+fn string_Substring_Len({recv: str, startIndex: int, length: int}) -> str [io]:
+  if startIndex < 0 or length < 0 or startIndex + length > recv.len:
+    {what: "System.ArgumentOutOfRangeException: Index and length must refer to a location within the string."} throwCs
+  return {s: recv, lo: startIndex, hi: startIndex + length} strSlice
+
+# --- StringBuilder: a str, its text so far --------------------------------------
+
+#: mutates
+fn StringBuilder_Append_Str({recv: str, value: str}) -> str:
+  return recv + value
+
+#: mutates
+fn StringBuilder_Append_Int({recv: str, value: int}) -> str:
+  let t = {value: value} toStr
+  return recv + t
+
+#: mutates
+fn StringBuilder_Append_Bool({recv: str, value: bool}) -> str:
+  let t = {b: value} csBoolStr
+  return recv + t
+
+#: mutates
+fn StringBuilder_Append_Float({recv: str, value: f64}) -> str:
+  let t = {x: value} csFloatStr
+  return recv + t
+
+#: mutates
+fn StringBuilder_AppendLine({recv: str}) -> str:
+  return recv + "\n"
+
+#: mutates
+fn StringBuilder_AppendLine_Str({recv: str, value: str}) -> str:
+  return recv + value + "\n"
+
+#: mutates
+fn StringBuilder_Clear({recv: str}) -> str:
+  return ""
+
+# --- List<T> --------------------------------------------------------------------
+
+fn List_Contains[T]({recv: Seq[T], item: T}) -> bool:
+  return {items: recv, value: item} seqContains
+
+fn List_IndexOf[T]({recv: Seq[T], item: T}) -> int:
+  return {items: recv, value: item} seqIndexOf
+
+#: mutates
+fn List_Insert[T]({recv: Seq[T], index: int, item: T}) -> Seq[T] [io]:
+  if index < 0 or index > recv.len:
+    {what: "System.ArgumentOutOfRangeException: Index must be within the bounds of the List."} throwCs
+  return {items: recv, index: index, value: item} seqInsert
+
+#: mutates
+fn List_RemoveAt[T]({recv: Seq[T], index: int}) -> Seq[T] [io]:
+  if index < 0 or index >= recv.len:
+    {what: "System.ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection."} throwCs
+  return {items: recv, index: index} seqRemoveAt
+
+# the first one equal to `item`, if any
+#: mutates
+fn List_Remove[T]({recv: Seq[T], item: T}) -> Seq[T]:
+  return {items: recv, value: item} seqRemove
+
+#: mutates
+fn List_AddRange[T]({recv: Seq[T], collection: Seq[T]}) -> Seq[T]:
+  return {a: recv, b: collection} seqConcat
+
+#: mutates
+fn List_Clear[T]({recv: Seq[T]}) -> Seq[T]:
+  let empty: Seq[T] = []
+  return empty
+
+#: mutates
+fn List_Sort[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqSorted
+
+#: mutates
+fn List_Reverse[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqReversed
+
+fn List_ToList[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+fn List_ToArray[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+# --- Dictionary<K, V> -----------------------------------------------------------
+
+fn Dictionary_ContainsKey[K, V]({recv: Map[K, V], key: K}) -> bool:
+  let i = {m: recv, key: key} mapIndex
+  return i >= 0
+
+# a key already there throws
+#: mutates
+fn Dictionary_Add[K, V]({recv: Map[K, V], key: K, value: V}) -> Map[K, V] [io]:
+  let i = {m: recv, key: key} mapIndex
+  if i >= 0:
+    let k = {value: key} toStr
+    {what: "System.ArgumentException: An item with the same key has already been added. Key: " + k} throwCs
+  return {m: recv, key: key, value: value} mapSet
+
+#: mutates
+fn Dictionary_Remove[K, V]({recv: Map[K, V], key: K}) -> Map[K, V]:
+  return {m: recv, key: key} mapDelete
+
+#: mutates
+fn Dictionary_Clear[K, V]({recv: Map[K, V]}) -> Map[K, V]:
+  let ks: Seq[K] = []
+  let vs: Seq[V] = []
+  return {keys: ks, values: vs} Map
+
+# --- string's statics -----------------------------------------------------------
+
+fn string_Join({separator: str, values: Seq[str]}) -> str:
+  return {parts: values, sep: separator} joinStr
+
+fn string_Join_Values[T]({separator: str, values: Seq[T]}) -> str:
+  var parts: Seq[str] = []
+  for x in values:
+    let part = {value: x} toStr
+    parts = parts.push {value: part}
+  return {parts: parts, sep: separator} joinStr
+
+# a null string is "" here
+fn string_IsNullOrEmpty({value: str}) -> bool:
+  return value == ""
+
+fn string_IsNullOrWhiteSpace({value: str}) -> bool:
+  let t = {s: value} strTrimSpace
+  return t == ""

@@ -7,6 +7,7 @@ import str
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
+import gocompat
 import xlcore
 
 fnsig FnIntAndIntToBool = {v0: int, v1: int} -> bool
@@ -47,7 +48,7 @@ fn describe({words: Seq[str], sep: str}) -> str:
   for i, w in words:
     let tmp = {w: w, n: i, sep: sep} describeWrap
     parts = parts.push {value: tmp}
-  return {parts: parts, sep: " "} joinStr
+  return {elems: parts, sep: " "} strings_Join
 
 fn main() [io]:
   let people = [{name: "ann", age: 31} Person, {name: "bob", age: 25} Person, {name: "cy", age: 40} Person, {name: "di", age: 25} Person]
@@ -59,7 +60,7 @@ fn main() [io]:
   {text: ""} printLine
   let tmp = {xs: [1, 2, 3], k: 7} scale
   {text: {items: tmp} fmtSeq + " " + {words: ["a", "b", "c"], sep: "*"} describe} printLine
-  var words = {s: "pear fig apple banana kiwi"} strFields
+  var words = {s: "pear fig apple banana kiwi"} strings_Fields
   var order = {count: words.len} seqIota
   var a = 1
   for a < order.len:
@@ -104,7 +105,7 @@ fn scaleMul({x: int, k: int}) -> int:
   return x * k
 
 fn describeWrap({w: str, n: int, sep: str}) -> str:
-  return {s: sep, count: n} strRepeat + w + {s: sep, count: n} strRepeat
+  return {s: sep, count: n} strings_Repeat + w + {s: sep, count: n} strings_Repeat
 
 fn mainLess({i: int, j: int, words: Seq[str]}) -> bool:
   return words[i].len < words[j].len

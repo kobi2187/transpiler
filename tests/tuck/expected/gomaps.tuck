@@ -7,12 +7,13 @@ import str
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
+import gocompat
 import xlcore
 
 fn wordCount({text: str}) -> Map[str, int]:
   var counts: Map[str, int] = {keys: [], values: []} Map
-  for w in {s: text} strFields:
-    let tmp = {s: w} strToLower
+  for w in {s: text} strings_Fields:
+    let tmp = {s: w} strings_ToLower
     counts = {m: counts, key: tmp, value: {m: counts, key: tmp, zero: 0} mapGet + 1} mapSet
   return counts
 

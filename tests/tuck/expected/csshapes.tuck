@@ -68,8 +68,8 @@ fn join({xs: Seq[int], sep: str}) -> str:
   var sb = ""
   for i in 0 .. (xs.len - 1):
     if i > 0:
-      sb = sb + sep
-    sb = sb + xs[i].toStr
+      sb = {recv: sb, value: sep} StringBuilder_Append_Str
+    sb = {recv: sb, value: xs[i]} StringBuilder_Append_Int
   return sb
 
 fn describe({c: Color}) -> str:
@@ -99,20 +99,19 @@ fn main() [io]:
   let tmp2 = {xs: fibs, sep: ","} join
   {text: tmp2} printLine
   var counts: Map[str, int] = {keys: [], values: []} Map
-  for w in {s: "a b a c b a", sep: " "} strSplitAll:
-    let tmp3 = {m: counts, key: w} mapIndex
-    if tmp3 >= 0:
+  for w in {recv: "a b a c b a", separator: " "} string_Split:
+    if {recv: counts, key: w} Dictionary_ContainsKey:
       counts = {m: counts, key: w, value: {m: counts, key: w, zero: 0} mapGet + 1} mapSet
     else:
       counts = {m: counts, key: w, value: 1} mapSet
-  let tmp4 = {m: counts, key: "a", zero: 0} mapGet
-  let tmp5 = {m: counts, key: "b", zero: 0} mapGet
-  {text: tmp4.toStr + " " + tmp5.toStr + " " + counts.keys.len.toStr} printLine
+  let tmp3 = {m: counts, key: "a", zero: 0} mapGet
+  let tmp4 = {m: counts, key: "b", zero: 0} mapGet
+  {text: tmp3.toStr + " " + tmp4.toStr + " " + counts.keys.len.toStr} printLine
   {text: {c: Color.Red} describe + {c: Color.Green} describe} printLine
-  let tmp6 = {n: 10} fib
-  let s2 = "fib10=" + tmp6.toStr + " ok=" + {b: total > 5.0} csBoolStr
+  let tmp5 = {n: 10} fib
+  let s2 = "fib10=" + tmp5.toStr + " ok=" + {b: total > 5.0} csBoolStr
   {text: s2} printLine
   var x = 7
   x = x % 4
-  let tmp7 = if x == 3: "three" else: "other"
-  {text: tmp7} printLine
+  let tmp6 = if x == 3: "three" else: "other"
+  {text: tmp6} printLine

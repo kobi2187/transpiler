@@ -511,6 +511,15 @@ proc kindNames(lang: string, t: TType): seq[string] =
     of tkFloat: @["float"]
     of tkBool: @["bool"]
     else: @[]
+  of "csharp":
+    case t.kind
+    of tkStr: (if t.name == "char": @["char"] else: @["string", "StringBuilder"])
+    of tkSeq: (if t.name in ["set", "sortedset"]: @["HashSet", "List"] else: @["List"])
+    of tkMap: @["Dictionary"]
+    of tkInt: @["int"]
+    of tkFloat: @["double"]
+    of tkBool: @["bool"]
+    else: @[]
   of "kotlin":
     case t.kind
     of tkStr: (if t.name == "char": @["Char"] else: @["String", "CharSequence"])
@@ -654,9 +663,14 @@ proc compatArgs(e: Emitter, nodes: seq[XLangNode]): seq[Ex] =
     else:
       result.add e.expr(a)
 
-proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex]): Option[Ex] =
+proc assignTarget(e: Emitter, lhs: XLangNode): Ex
+
+proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex],
+                recvNode: XLangNode = nil): Option[Ex] =
   ## A call to the first compat fn named for `bases` (`str_startswith`, then
-  ## its variants) that takes `args`; none when no module declares one.
+  ## its variants) that takes `args`; none when no module declares one. A fn
+  ## marked `#: mutates` returns its receiver's new value, which is assigned
+  ## to `recvNode`, the receiver's place (none without one).
   let mods = compatModulesOf(e.m.sourceLang)
   if mods.len == 0: return none(Ex)
   for base in bases:
@@ -675,6 +689,7 @@ proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex]): Option[Ex] =
     for (_, name) in cands:
       let f = LibFns[name]
       if f.params.len != args.len: continue
+      if "mutates" in f.tags and recvNode.isNil: continue
       var binds: Table[string, TType]
       var ok = true
       for i, p in f.params:
@@ -701,7 +716,14 @@ proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex]): Option[Ex] =
           if t in f.tags: ret.name = t
         if "chars" in f.tags: ret.elem = tChar
       if ret.kind == tkStr and "char" in f.tags: ret = tChar
-      return some(ex("{" & parts.join(", ") & "} " & name, ret, fCall))
+      let call = ex("{" & parts.join(", ") & "} " & name, ret, fCall)
+      if "mutates" in f.tags:
+        # the receiver is assigned what the call makes of it
+        let place = e.assignTarget(recvNode)
+        e.flush()
+        e.line place.code & " = " & call.code
+        return some(ex("", tVoid))
+      return some(call)
   none(Ex)
 
 # =============================================================================
@@ -780,7 +802,6 @@ proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex
 proc comprehension(e: Emitter, n: XLangNode): Ex
 proc closureCall(e: Emitter, name: string, args: seq[XLangNode]): Option[Ex]
 proc goSortSlice(e: Emitter, args: seq[XLangNode]): bool
-proc assignTarget(e: Emitter, lhs: XLangNode): Ex
 proc rootName(n: XLangNode): string
 
 proc isBlank(n: XLangNode): bool =
@@ -2009,38 +2030,23 @@ proc goSprint(e: Emitter, args: seq[XLangNode]): Ex =
     prevStr = isStr
   e.concat(ps)
 
-proc goStringsFn(name: string): (string, int, TType) =
-  ## Go `strings` fns over strs only: (helper, arity, result).
-  case name
-  of "Contains": ("strContains", 2, tBool)
-  of "Index": ("strIndex", 2, tInt)
-  of "LastIndex": ("strLastIndex", 2, tInt)
-  of "HasPrefix": ("strHasPrefix", 2, tBool)
-  of "HasSuffix": ("strHasSuffix", 2, tBool)
-  of "ToLower": ("strToLower", 1, tStr)
-  of "ToUpper": ("strToUpper", 1, tStr)
-  of "TrimSpace": ("strTrimSpace", 1, tStr)
-  of "Fields": ("strFields", 1, seqOf(tStr))
-  of "Split": ("strSplitAll", 2, seqOf(tStr))
-  of "ReplaceAll": ("strReplaceAll", 3, tStr)
-  else: ("", 0, tVoid)
-
 proc goFnValue(e: Emitter, pkg, name: string): Option[Ex] =
-  ## A Go library fn named as a value (`strings.ToUpper` passed along): the
-  ## helper that stands for it.
-  if pkg != "strings": return
-  let (helper, arity, ret) = goStringsFn(name)
-  if helper.len == 0: return
-  e.useLib helper
+  ## A Go library fn named as a value (`strings.ToUpper` passed along): its
+  ## gocompat fn, where that takes no generic parameter.
+  let fname = pkg & "_" & name
+  if fname notin LibFns: return
+  let f = LibFns[fname]
+  if f.isType or f.module != "gocompat" or f.generics.len > 0: return
+  e.useLib fname
   var ps: seq[TType]
-  for i in 0 ..< arity: ps.add tStr
-  some(ex(":" & helper, e.m.fnSig(ps, ret)))
+  for p in f.params: ps.add libType(p.typ)
+  let ret = if f.ret.len == 0: tVoid else: libType(f.ret)
+  some(ex(":" & fname, e.m.fnSig(ps, ret)))
 
 proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
                      expected: TType): Option[Ex] =
-  proc arg(i: int, t: TType = nil): Ex =
-    let x = e.expr(args[i].argOf, t)
-    if t.isNil: x else: e.coerce(x, t)
+  ## What of Go's library a gocompat fn cannot be: `fmt`'s formats, read off
+  ## the literal here, and the sorts, which change their argument in place.
   case pkg
   of "fmt":
     case name
@@ -2069,68 +2075,6 @@ proc goQualifiedCall(e: Emitter, pkg, name: string, args: seq[XLangNode],
         e.flush()
         e.line xs.code & " = " & c.code
         return some(ex("", tVoid))
-  of "bits":
-    # math/bits on 64-bit words, through std/bits (u64): `uint` is 64 bits
-    let one = case name
-      of "TrailingZeros", "TrailingZeros64": "trailingZeros"
-      of "LeadingZeros", "LeadingZeros64": "leadingZeros"
-      of "OnesCount", "OnesCount64": "popCount"
-      of "Len", "Len64": "leadingZeros"
-      of "ReverseBytes", "ReverseBytes64": "byteSwap"
-      else: ""
-    if one.len > 0 and args.len == 1:
-      e.useImport "bits"
-      let x = arg(0, tInt)
-      let w = if x.form in {fAtom, fChain}: x else: e.hoist(x)
-      let c = ex("{a: " & e.asReceiver(w).code & " ~u64} " & one, tInt, fCall)
-      if name.startsWith("Len"):
-        return some(ex("64 - " & e.hoist(c).code, tInt, fBin, 1))
-      if one == "byteSwap": return some(ex(e.hoist(c).code & " ~int", tInt, fUnary))
-      return some(c)
-    if name in ["RotateLeft", "RotateLeft64"] and args.len == 2:
-      # a negative count rotates right; rotateLeft takes it modulo 64
-      e.useImport "bits"
-      let x = arg(0, tInt)
-      let w = if x.form in {fAtom, fChain}: x else: e.hoist(x)
-      let k = e.asPayload(arg(1, tInt))
-      let c = e.hoist(ex("{a: " & e.asReceiver(w).code & " ~u64, by: " & k.code &
-                         "} rotateLeft", tInt, fCall))
-      return some(ex(c.code & " ~int", tInt, fUnary))
-  of "bytealg":
-    # the runtime's internal byte search, as `strings` exposes it
-    if name in ["IndexByteString", "LastIndexByteString"] and args.len == 2:
-      let helper = if name.startsWith("Last"): "strLastIndexByte" else: "strIndexByte"
-      return some(e.libCall(helper, @[arg(0, tStr), arg(1, tInt)], tInt))
-  of "errors":
-    if name == "New" and args.len == 1: return some(arg(0, tStr))
-    if name == "Is" and args.len == 2:
-      let a = e.asOperand(arg(0, tStr), 0, false)
-      let b = e.asOperand(arg(1, tStr), 0, true)
-      return some(ex(a.code & " == " & b.code, tBool, fBin, 0))
-  of "strconv":
-    if name == "Atoi" and args.len == 1:
-      return some(e.libCall("strAtoi", @[arg(0, tStr)],
-                            recordOf(@[(name: "v0", typ: tInt), (name: "v1", typ: tStr)])))
-    if name == "Itoa" and args.len == 1: return some(e.toStr(arg(0, tInt)))
-  of "strings":
-    let sig = goStringsFn(name)
-    if sig[0].len > 0 and args.len == sig[1]:
-      var xs: seq[Ex]
-      for i in 0 ..< args.len: xs.add arg(i, tStr)
-      return some(e.libCall(sig[0], xs, sig[2]))
-    if name in ["IndexByte", "LastIndexByte"] and args.len == 2:
-      return some(e.libCall("str" & name, @[arg(0, tStr), arg(1, tInt)], tInt))
-    if name in ["IndexRune", "ContainsRune"] and args.len == 2:
-      let sub = e.runeText(arg(1, tInt))
-      return some(e.libCall(if name == "IndexRune": "strIndex" else: "strContains",
-                            @[arg(0, tStr), sub], if name == "IndexRune": tInt else: tBool))
-    if name == "Repeat" and args.len == 2:
-      return some(e.libCall("strRepeat", @[arg(0, tStr), arg(1, tInt)], tStr))
-    if name == "Join" and args.len == 2:
-      e.useImport "str"
-      let parts = e.asPayload(arg(0, seqOf(tStr)))
-      let sep = e.asPayload(arg(1, tStr))
-      return some(ex("{parts: " & parts.code & ", sep: " & sep.code & "} joinStr", tStr, fCall))
   else: discard
   none(Ex)
 
@@ -2246,108 +2190,10 @@ proc goBuilderCall(e: Emitter, base: XLangNode, recv: Ex, name: string,
                            binaryRight: piece))
   some(ex("", tVoid))
 
-# --- C#'s base library ------------------------------------------------------------
-# string, StringBuilder (a str: its text so far), List<T> (a Seq) and
-# Dictionary<K, V> (a Map), onto Tuck's std and the helpers in tuck_lib.
-# A method that changes its receiver assigns it its new value.
-
-const CsMutators = ["Append", "AppendLine", "Clear", "Insert", "RemoveAt", "Remove",
-                    "AddRange", "Sort", "Reverse", "Add"]
-
-proc csMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
-              args: seq[XLangNode]): Option[Ex] =
-  proc arg(i: int, t: TType = nil): Ex =
-    let x = e.expr(args[i].argOf, t)
-    if t.isNil: x else: e.coerce(x, t)
-  proc store(value: Ex): Option[Ex] =
-    ## the receiver assigned `value`; the call's own value is unused
-    let place = e.assignTarget(base)
-    e.flush()
-    e.line place.code & " = " & value.code
-    some(ex("", tVoid))
-  case recv.typ.kind
-  of tkStr:
-    # StringBuilder: a str that its calls append to
-    case name
-    of "Append":
-      if args.len == 1:
-        let piece = e.toStr(arg(0))
-        return store(e.concat(@[recv, piece]))
-    of "AppendLine":
-      if args.len <= 1:
-        var parts = @[recv]
-        if args.len == 1: parts.add e.toStr(arg(0))
-        parts.add ex("\"\\n\"", tStr)
-        return store(e.concat(parts))
-    of "Clear":
-      if args.len == 0: return store(ex("\"\"", tStr))
-    else: discard
-    let sig: (string, int, TType) = case name
-      of "Contains": ("strContains", 1, tBool)
-      of "StartsWith": ("strHasPrefix", 1, tBool)
-      of "EndsWith": ("strHasSuffix", 1, tBool)
-      of "IndexOf": ("strIndex", 1, tInt)
-      of "LastIndexOf": ("strLastIndex", 1, tInt)
-      of "ToUpper", "ToUpperInvariant": ("strToUpper", 0, tStr)
-      of "ToLower", "ToLowerInvariant": ("strToLower", 0, tStr)
-      of "Trim": ("strTrimSpace", 0, tStr)
-      of "Replace": ("strReplaceAll", 2, tStr)
-      of "Split": ("strSplitAll", 1, seqOf(tStr))
-      else: ("", 0, tVoid)
-    if sig[0].len > 0 and args.len == sig[1]:
-      var xs = @[recv]
-      for i in 0 ..< args.len: xs.add arg(i, tStr)
-      return some(e.libCall(sig[0], xs, sig[2]))
-    if name == "Substring" and args.len in 1..2:
-      let start = arg(0, tInt)
-      let st = if start.form in {fAtom, fChain}: start else: e.hoist(start)
-      let hi = if args.len == 1: ex(e.asReceiver(recv).code & ".len", tInt, fChain)
-               else: ex(e.asOperand(st, 1, false).code & " + " &
-                        e.asOperand(arg(1, tInt), 1, true).code, tInt, fBin, 1)
-      return some(e.libCall("strSlice", @[recv, st, hi], tStr))
-  of tkSeq:
-    let el = recv.typ.elem
-    case name
-    of "Contains":
-      if args.len == 1: return some(e.libCall("seqContains", @[recv, arg(0, el)], tBool))
-    of "IndexOf":
-      if args.len == 1: return some(e.libCall("seqIndexOf", @[recv, arg(0, el)], tInt))
-    of "Insert":
-      if args.len == 2:
-        return store(e.libCall("seqInsert", @[recv, arg(0, tInt), arg(1, el)], recv.typ))
-    of "RemoveAt":
-      if args.len == 1: return store(e.libCall("seqRemoveAt", @[recv, arg(0, tInt)], recv.typ))
-    of "Remove":
-      if args.len == 1: return store(e.libCall("seqRemove", @[recv, arg(0, el)], recv.typ))
-    of "AddRange":
-      if args.len == 1: return store(e.libCall("seqConcat", @[recv, arg(0, recv.typ)], recv.typ))
-    of "Clear":
-      if args.len == 0: return store(Ex(code: "[]", typ: recv.typ, form: fAtom))
-    of "Sort":
-      if args.len == 0: return store(e.libCall("seqSorted", @[recv], recv.typ))
-    of "Reverse":
-      if args.len == 0: return store(e.libCall("seqReversed", @[recv], recv.typ))
-    of "ToList", "ToArray":
-      if args.len == 0: return some(recv)
-    else: discard
-  of tkMap:
-    case name
-    of "ContainsKey":
-      if args.len == 1:
-        let i = e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt)
-        return some(ex(e.hoist(i).code & " >= 0", tBool, fBin, 0))
-    of "Add":
-      if args.len == 2:
-        return store(e.libCall("mapSet", @[recv, arg(0, recv.typ.key), arg(1, recv.typ.elem)],
-                               recv.typ))
-    of "Remove":
-      if args.len == 1:
-        return store(e.libCall("mapDelete", @[recv, arg(0, recv.typ.key)], recv.typ))
-    of "Clear":
-      if args.len == 0: return store(e.defaultValue(recv.typ))
-    else: discard
-  else: discard
-  none(Ex)
+# --- C# -----------------------------------------------------------------------
+# C#'s base library is cscompat.tuck: string, StringBuilder (a str, its text
+# so far), List<T> and Dictionary<K, V>, the methods that change their
+# receiver marked `#: mutates`.
 
 # --- Java's std (also what Kotlin and Scala reach through the JVM) -------------
 # String and StringBuilder (a str), List (a Seq), Set (a Seq marked "set" or
@@ -3356,10 +3202,20 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
                    expected: TType): Option[Ex] =
   ## `Console.WriteLine`, `fmt.Println`, `System.out.println`, `Math.Sqrt`,
   ## `console.log`: library calls reached through a class or package name.
-  if e.hasCompat(@[owner.split('.')[^1] & "_" & name]):
+  var home = owner.split('.')[^1]
+  if e.m.sourceLang == "csharp":
+    # `String` is `string`, `Int32` is `int`: one type, two spellings
+    case home
+    of "String": home = "string"
+    of "Char": home = "char"
+    of "Int32", "Int64": home = "int"
+    of "Double": home = "double"
+    of "Boolean": home = "bool"
+    else: discard
+  if e.hasCompat(@[home & "_" & name]):
     # `Owner.f(...)` is `Owner_f` in the language's compat module
     let saved = e.mark
-    let c = e.compatCall(@[owner.split('.')[^1] & "_" & name], e.compatArgs(args))
+    let c = e.compatCall(@[home & "_" & name], e.compatArgs(args))
     if c.isSome: return c
     e.rewind saved
   if e.m.sourceLang == "go":
@@ -3372,19 +3228,6 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
     let j = e.jvQualifiedCall(owner, name, args, expected)
     if j.isSome: return j
   let o = owner.toLowerAscii
-  if e.m.sourceLang == "csharp" and o in ["string", "system.string"]:
-    if name == "Join" and args.len == 2:
-      e.useImport "str"
-      let sep = e.asPayload(e.toStr(e.expr(args[0].argOf, tStr)))
-      var parts = e.expr(args[1].argOf)
-      if parts.typ.kind == tkSeq and parts.typ.elem.kind != tkStr:
-        parts = e.libCall("seqStrs", @[parts], seqOf(tStr))
-      return some(ex("{parts: " & e.asPayload(parts).code & ", sep: " & sep.code & "} joinStr",
-                     tStr, fCall))
-    if name in ["IsNullOrEmpty", "IsNullOrWhiteSpace"] and args.len == 1:
-      var s = e.expr(args[0].argOf, tStr)
-      if name == "IsNullOrWhiteSpace": s = e.libCall("strTrimSpace", @[s], tStr)
-      return some(ex(e.asOperand(s, 0, false).code & " == \"\"", tBool, fBin, 0))
   if o in ["console", "fmt", "system.out", "out"]:
     if name in PrintLineNames: return some(e.printCall("printLine", args))
     if name in PrintNames: return some(e.printCall("print", args))
@@ -3613,16 +3456,13 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     for k in kindNames(e.m.sourceLang, recv.typ): bases.add k & "_" & name
     if e.hasCompat(bases):
       let saved = e.mark
-      let c = e.compatCall(bases, @[recv] & e.compatArgs(args))
+      let c = e.compatCall(bases, @[recv] & e.compatArgs(args), base)
       if c.isSome: return c.get
       e.rewind saved
     if e.m.sourceLang == "go":
       if name == "Error" and args.len == 0 and recv.typ.kind == tkStr: return recv
       let b = e.goBuilderCall(base, recv, name, args)
       if b.isSome: return b.get
-    if e.m.sourceLang == "csharp":
-      let c = e.csMethod(base, recv, name, args)
-      if c.isSome: return c.get
     if e.m.sourceLang in JvmLangs:
       let j = e.jvMethod(base, recv, name, args, isStmt)
       if j.isSome: return j.get
@@ -6487,14 +6327,28 @@ proc settleEffects(e: Emitter) =
                 f.io = true   # an implementation must match its contract
                 changed = true
 
+proc compatMutators(lang: string): seq[string] =
+  ## The methods the language's compat modules mark `#: mutates`:
+  ## `List_RemoveAt` → `RemoveAt`.
+  let mods = compatModulesOf(lang)
+  for name, f in LibFns:
+    if f.isType or f.module notin mods or "mutates" notin f.tags: continue
+    let i = name.find('_')
+    if i < 0: continue
+    var m = name[i + 1 .. ^1]
+    for j in 0 ..< m.len - 1:
+      if m[j] == '_' and m[j + 1] in {'A'..'Z'}:
+        m = m[0 ..< j]   # a variant: `_Tag`
+        break
+    if m notin result: result.add m
+
 proc newEmitter*(m: Model): Emitter =
   result = Emitter(m: m)
   result.mutators = computeMutators(m)
+  for n in compatMutators(m.sourceLang): result.mutators.incl n
   if m.sourceLang == "go":
     # a strings.Builder is a str the call appends to (goBuilderCall)
     for n in ["WriteString", "WriteByte", "WriteRune", "Reset"]: result.mutators.incl n
-  if m.sourceLang == "csharp":
-    for n in CsMutators: result.mutators.incl n   # csMethod
   if m.sourceLang == "rust":
     for n in RsMutators: result.mutators.incl n   # rsMethod
   if m.sourceLang in JvmLangs:

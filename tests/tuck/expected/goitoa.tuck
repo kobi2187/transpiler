@@ -12,6 +12,7 @@ import sys
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
+import gocompat
 import xlcore
 
 const fastSmalls = true
@@ -120,7 +121,7 @@ fn formatBits({dst: Seq[int], u: int, base: int, neg: bool, append: bool}) -> {d
       i -= 1
       a[i] = {t: smallsString, index: xIs3} byteAt ^int
   elif {x: base} isPowerOfTwo:
-    let shift = {a: base ~u64} trailingZeros
+    let shift = {x: base} bits_TrailingZeros
     let b = base
     let m = {a: base, b: 1} wrapSub
     loop:
