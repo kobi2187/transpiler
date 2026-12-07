@@ -4,11 +4,10 @@
 import console
 import seq
 import str
-import sys
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
-import rscompat
+import pycompat
 import xlcore
 
 object Counter:
@@ -68,22 +67,17 @@ fn indexOf({words: Seq[str]}) -> Map[str, int]:
 fn describe({s: str}) -> str:
   if not (s != ""):
     return "empty"
-  let tmp = {s: s} strToLower
-  let tmp2 = {s: tmp, prefix: "a"} strHasPrefix
-  let tmp3 = {s: tmp, prefix: "e"} strHasPrefix
-  let tmp4 = {s: tmp, prefix: "i"} strHasPrefix
-  let tmp5 = {s: tmp, prefix: "o"} strHasPrefix
-  let tmp6 = {s: tmp, prefix: "u"} strHasPrefix
-  if tmp2 or tmp3 or tmp4 or tmp5 or tmp6:
-    return "vowel:" + {s: s} strToUpper
-  return {s: s, find: "o", repl: "0"} strReplaceAll + {s: "!", count: 2} strRepeat
+  let tmp = {self: s} str_lower
+  if {self: tmp, prefixes: ["a", "e", "i", "o", "u"]} str_startswith_Any:
+    return "vowel:" + {self: s} str_upper
+  return {self: s, old: "o", repl: "0"} str_replace + {s: "!", count: 2} strRepeat
 
 fn main() [io]:
   let tmp = {n: 255, base: 16} digits
-  let tmp2 = {items: tmp} rsDebugInts
+  let tmp2 = {xs: tmp} builtins_str_Ints
   {text: tmp2} printLine
   let tmp3 = {xs: [1, 2, 3, 4, 5]} squares
-  let tmp4 = {items: tmp3} rsDebugInts
+  let tmp4 = {xs: tmp3} builtins_str_Ints
   {text: tmp4} printLine
   let idx = {words: ["x", "y", "z"]} indexOf
   for pos, k in idx.keys:
@@ -92,41 +86,29 @@ fn main() [io]:
   {text: {s: ""} describe + " " + {s: "apple"} describe + " " + {s: "door"} describe} printLine
   let tmp5 = {s: "mississippi"} strChars
   let tmp6 = {items: tmp5} seqUnique
-  let letters = {items: tmp6} seqSorted
-  {text: {parts: letters, sep: ""} joinStr + " " + letters.len.toStr} printLine
-  let tmp7 = [3, 9, 2]
-  var max = tmp7[0]
-  for item in tmp7:
-    if item > max:
-      max = item
-  let tmp8 = [3, 9, 2]
-  var min = tmp8[0]
-  for item2 in tmp8:
-    if item2 < min:
-      min = item2
-  {text: max.toStr + " " + min.toStr} printLine
+  let letters = {xs: tmp6} builtins_sorted
+  {text: {self: "", items: letters} str_join + " " + letters.len.toStr} printLine
+  let tmp7 = {xs: [3, 9, 2]} builtins_max_Ints
+  let tmp8 = {xs: [3, 9, 2]} builtins_min_Ints
+  {text: tmp7.toStr + " " + tmp8.toStr} printLine
   var items: Seq[int] = []
   for n in 0 .. (4 - 1):
     let tmp9 = n * 2
     items = items.push {value: tmp9}
-  let total = {items: items} seqSumInt
+  let total = {xs: items} builtins_sum_Ints
   {text: total.toStr} printLine
   var c = {name: "words"} newCounter
-  for w in {s: "the cat and the hat and the bat", sep: " "} strSplit:
+  for w in {self: "the cat and the hat and the bat", sep: " "} str_split_Sep:
     c.add {word: w}
   let tmp10 = {m: c.counts, key: "the", zero: 0} mapGet
-  let tmp11 = {m: c.counts, key: "dog", zero: -1} mapGet
+  let tmp11 = {self: c.counts, key: "dog", fallback: -1} dict_get_Or
   {text: c.name + " " + c.top + " " + tmp10.toStr + " " + tmp11.toStr} printLine
   for i, ch in {s: "abc"} strChars:
     {text: i.toStr + " " + ch} printLine
   var items2: Seq[str] = []
   for d in {n: 1234, base: 10} digits:
     items2 = items2.push {value: d.toStr}
-  let tmp12 = {parts: items2, sep: "-"} joinStr
+  let tmp12 = {self: "-", items: items2} str_join
   {text: tmp12} printLine
-  let tmp13 = {s: "42"} strAtoi
-  if tmp13.v1 != "":
-    {text: "ValueError: " + tmp13.v1} printError
-    {code: 1} exit
-  let tmp14 = tmp13.v0 + 1
-  {text: tmp14.toStr + " " + {s: "ab", count: 3} strRepeat + " " + {s: "racecar"} strReverse} printLine
+  let tmp13 = {s: "42"} builtins_int_Str + 1
+  {text: tmp13.toStr + " " + {s: "ab", count: 3} strRepeat + " " + {s: "racecar"} strReverse} printLine

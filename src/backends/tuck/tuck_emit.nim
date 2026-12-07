@@ -459,6 +459,248 @@ proc coerce(e: Emitter, x: Ex, target: TType): Ex =
   x
 
 # =============================================================================
+# The source language's library, by convention
+# =============================================================================
+# A call into the source language's library is a call into its compat module
+# (compat_libs/tuck/<lang>compat.tuck), found there by name:
+#
+#   a method `recv.m(args)`          `<Kind>_m`, the receiver first (`self`);
+#                                    Kind is the receiver's type as the source
+#                                    language spells it (`str`, `list`, `dict`
+#                                    in Python; `String`, `List`, `Map` in
+#                                    Kotlin)
+#   a qualified call `Owner.f(args)` `<Owner>_f` (`dict_fromkeys`)
+#   a free call `f(args)`            `<home>_f`, home being where the language
+#                                    keeps its free fns (Python's `builtins`,
+#                                    Kotlin's `kotlin` package)
+#
+# Tuck has no overloading, so a name has variants, `<name>_<Tag>`: the first
+# in the module's order whose parameters take the arguments' types is called
+# (`builtins_max_Ints({xs: Seq[int]})` before `builtins_max_Floats`). No
+# source library spells a method with `_` and a capital, so a variant cannot
+# be taken for another method. What the module declares is what is covered;
+# nothing here lists it.
+
+proc argOf(n: XLangNode): XLangNode =
+  ## The value of a call argument, named (`xnkArgument`) or not.
+  if n.kind == xnkArgument: n.argValue else: n
+
+proc compatModulesOf(lang: string): seq[string] =
+  ## The compat modules a source language's library calls may resolve to.
+  case lang
+  of "python": @["pycompat"]
+  of "kotlin": @["ktcompat", "javacompat"]
+  of "java": @["javacompat"]
+  of "go": @["gocompat"]
+  of "csharp": @["cscompat"]
+  of "rust": @["rscompat"]
+  else: @[]
+
+proc kindNames(lang: string, t: TType): seq[string] =
+  ## A receiver's type as the source language names it, most specific first.
+  if t.isNil: return
+  case lang
+  of "python":
+    case t.kind
+    of tkStr: @["str"]
+    of tkSeq: (if t.name == "set": @["set", "list"] else: @["list"])
+    of tkMap: @["dict"]
+    of tkInt: @["int"]
+    of tkFloat: @["float"]
+    of tkBool: @["bool"]
+    else: @[]
+  of "kotlin":
+    case t.kind
+    of tkStr: (if t.name == "char": @["Char"] else: @["String", "CharSequence"])
+    of tkSeq: (if t.name == "set": @["Set", "Iterable"] else: @["List", "Iterable"])
+    of tkMap: @["Map"]
+    of tkInt: @["Int"]
+    of tkFloat: @["Double"]
+    of tkBool: @["Boolean"]
+    else: @[]
+  else: @[]
+
+proc freeHome(lang: string): string =
+  ## Where a language keeps the fns it calls without a qualifier.
+  case lang
+  of "python": "builtins"
+  of "kotlin": "kotlin"
+  else: ""
+
+proc libType(s0: string): TType =
+  ## A compat signature's type text as a TType; a generic parameter is a
+  ## tkNamed of its own name (`unify` binds it).
+  let s = s0.strip
+  if s.endsWith("?"): return optOf(libType(s[0 .. ^2]))
+  if s.startsWith("Seq[") and s.endsWith("]"): return seqOf(libType(s[4 .. ^2]))
+  if s.startsWith("Map[") and s.endsWith("]"):
+    var depth = 0
+    for i in 4 ..< s.len - 1:
+      case s[i]
+      of '[', '{': inc depth
+      of ']', '}': dec depth
+      of ',':
+        if depth == 0: return mapOf(libType(s[4 ..< i]), libType(s[i + 1 .. ^2]))
+      else: discard
+  if s.startsWith("{") and s.endsWith("}"):
+    var fields: seq[tuple[name: string, typ: TType]]
+    var depth = 0
+    var cur = ""
+    for c in s[1 .. ^2] & ",":
+      if c in {'[', '{'}: inc depth
+      elif c in {']', '}'}: dec depth
+      if c == ',' and depth == 0:
+        let k = cur.find(':')
+        if k > 0: fields.add (name: cur[0 ..< k].strip, typ: libType(cur[k + 1 .. ^1]))
+        cur = ""
+      else: cur.add c
+    return recordOf(fields)
+  case s
+  of "int", "i64", "i32", "i16", "i8", "u32", "u16": tInt
+  of "u8": tByte
+  of "u64": TType(kind: tkInt, name: "uint64")
+  of "f64", "f32": tFloat
+  of "str": tStr
+  of "bool": tBool
+  else: named(s)
+
+proc unify(p, a: TType, gens: seq[string], binds: var Table[string, TType]): bool =
+  ## Whether a value of type `a` can be passed where a compat fn takes `p`,
+  ## binding `p`'s generic parameters on the way. An unknown `a` fits.
+  if p.isNil: return false
+  if a.isNil or a.kind == tkUnknown: return true
+  if p.kind == tkNamed and p.name in gens:
+    if p.name in binds:
+      let b = binds[p.name]
+      if b.kind == tkUnknown:
+        binds[p.name] = a
+        return true
+      return b.kind == a.kind and unify(b, a, @[], binds)
+    binds[p.name] = a
+    return true
+  case p.kind
+  of tkInt: a.kind == tkInt
+  of tkFloat: a.kind in {tkFloat, tkInt}
+  of tkStr: a.kind == tkStr
+  of tkBool: a.kind == tkBool
+  of tkSeq: a.kind == tkSeq and unify(p.elem, a.elem, gens, binds)
+  of tkOpt: a.kind == tkOpt and unify(p.elem, a.elem, gens, binds)
+  of tkMap:
+    a.kind == tkMap and unify(p.key, a.key, gens, binds) and
+      unify(p.elem, a.elem, gens, binds)
+  of tkNamed: a.kind == tkNamed and a.name == p.name
+  of tkRecord:
+    if a.kind != tkRecord or a.fields.len != p.fields.len: return false
+    for i in 0 ..< p.fields.len:
+      if not unify(p.fields[i].typ, a.fields[i].typ, gens, binds): return false
+    true
+  else: false
+
+proc subst(p: TType, gens: seq[string], binds: Table[string, TType]): TType =
+  ## `p` with its generic parameters replaced by what they were bound to.
+  if p.isNil: return p
+  case p.kind
+  of tkNamed:
+    if p.name in gens: binds.getOrDefault(p.name, tUnknown) else: p
+  of tkSeq: seqOf(subst(p.elem, gens, binds))
+  of tkOpt: optOf(subst(p.elem, gens, binds))
+  of tkMap: mapOf(subst(p.key, gens, binds), subst(p.elem, gens, binds))
+  of tkRecord:
+    var fs: seq[tuple[name: string, typ: TType]]
+    for f in p.fields: fs.add (name: f.name, typ: subst(f.typ, gens, binds))
+    recordOf(fs)
+  else: p
+
+proc iterates(e: Emitter, a, p: TType): TType =
+  ## The type an argument of type `a` passes as, where a compat fn takes `p`:
+  ## Python iterates a str by its characters and a dict by its keys, so
+  ## either goes where a list is wanted.
+  if p.kind == tkSeq and e.m.sourceLang in ["python", "kotlin"]:
+    if a.kind == tkStr and e.m.sourceLang == "python": return seqOf(tStr)
+    if a.kind == tkMap: return seqOf(a.key)
+  a
+
+proc isVariantOf(name, base: string): bool =
+  ## `name` is `base` or one of its variants, `base_Tag`.
+  name == base or (name.len > base.len + 1 and name.startsWith(base & "_") and
+                   name[base.len + 1] in {'A'..'Z'})
+
+proc hasCompat(e: Emitter, bases: seq[string]): bool =
+  ## Whether the source language's compat modules declare a fn for any of
+  ## `bases`. Asked before the arguments are read: reading them can leave a
+  ## stub or a note behind that a rewind does not take back.
+  let mods = compatModulesOf(e.m.sourceLang)
+  for name, f in LibFns:
+    if f.isType or f.module notin mods: continue
+    for base in bases:
+      if name.isVariantOf(base): return true
+  false
+
+proc compatArgs(e: Emitter, nodes: seq[XLangNode]): seq[Ex] =
+  ## The arguments of a library call, read once. A tuple literal is a list
+  ## here: a library fn takes a sequence (Python's `s.startswith(("a", "b"))`).
+  for n in nodes:
+    let a = n.argOf
+    if a.kind == xnkTupleExpr and a.elements.len > 0:
+      var parts: seq[string]
+      var t: TType = nil
+      for x in a.elements:
+        let v = e.expr(x)
+        if t.isNil: t = v.typ
+        parts.add e.asPayload(v).code
+      result.add ex("[" & parts.join(", ") & "]", seqOf(t), fAtom)
+    else:
+      result.add e.expr(a)
+
+proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex]): Option[Ex] =
+  ## A call to the first compat fn named for `bases` (`str_startswith`, then
+  ## its variants) that takes `args`; none when no module declares one.
+  let mods = compatModulesOf(e.m.sourceLang)
+  if mods.len == 0: return none(Ex)
+  for base in bases:
+    var cands: seq[(int, string)]
+    for name, f in LibFns:
+      if f.isType or f.module notin mods: continue
+      if name.isVariantOf(base): cands.add (f.order, name)
+    cands.sort()
+    var sameArity = 0
+    for (_, name) in cands:
+      if LibFns[name].params.len == args.len: inc sameArity
+    var unknown = false
+    for a in args:
+      if a.typ.isNil or a.typ.kind == tkUnknown: unknown = true
+    if unknown and sameArity > 1: continue   # which variant is not known
+    for (_, name) in cands:
+      let f = LibFns[name]
+      if f.params.len != args.len: continue
+      var binds: Table[string, TType]
+      var ok = true
+      for i, p in f.params:
+        let pt = libType(p.typ)
+        if not unify(pt, e.iterates(args[i].typ, pt), f.generics, binds):
+          ok = false
+          break
+      if not ok: continue
+      var parts: seq[string]
+      for i, p in f.params:
+        let pt = subst(libType(p.typ), f.generics, binds)
+        var x = args[i]
+        if pt.kind == tkSeq and x.typ.kind != tkSeq:
+          if x.typ.kind == tkStr: x = e.libCall("strChars", @[x], seqOf(tStr))
+          elif x.typ.kind == tkMap:
+            e.useImport "seq"
+            x = ex(e.asReceiver(x).code & ".keys", seqOf(x.typ.key), fChain)
+        x = e.coerce(x, pt)
+        parts.add p.name & ": " & e.asPayload(x).code
+      e.useLib name
+      var ret = if f.ret.len == 0: tVoid else: subst(libType(f.ret), f.generics, binds)
+      if ret.kind == tkSeq:
+        for t in ["set", "sortedset"]:
+          if t in f.tags: ret.name = t
+      return some(ex("{" & parts.join(", ") & "} " & name, ret, fCall))
+  none(Ex)
+
+# =============================================================================
 # Literals
 # =============================================================================
 
@@ -490,7 +732,7 @@ proc charLiteral(e: Emitter, value: string): Ex =
     let code = if value.len == 0: 0 else: int(value.runeAt(0))
     ex($code, tInt)
   else:
-    ex(tuckString(value), tStr)
+    ex(tuckString(value), tChar)
 
 proc intLiteralText(raw: string): string
 
@@ -647,9 +889,6 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
 # Calls
 # =============================================================================
 
-proc argOf(n: XLangNode): XLangNode =
-  ## The value of a call argument, named (`xnkArgument`) or not.
-  if n.kind == xnkArgument: n.argValue else: n
 
 proc isSpread(n: XLangNode): bool =
   n.kind == xnkUnaryExpr and n.unaryOp == opSpread
@@ -877,16 +1116,10 @@ proc toStr(e: Emitter, x: Ex): Ex =
     if x.typ.kind == tkSeq: return e.jvSeqText(x)
     let ti = e.m.userType(x.typ)
     if ti != nil and ti.kind == tyEnum: return e.enumCall(ti, "name", x)   # `RIGHT`
-  if e.m.sourceLang == "python":
-    # `print` writes `str(x)`: `True`; a list as its elements' reprs
-    if x.typ.kind == tkBool: return e.libCall("csBoolStr", @[x], tStr)
-    if x.typ.kind == tkSeq:
-      case x.typ.elem.kind
-      of tkStr: return e.libCall("pyReprStrs", @[x], tStr)
-      of tkInt: return e.libCall("rsDebugInts", @[x], tStr)
-      of tkBool:
-        e.note "a list of bools printed as Tuck writes it"
-      else: discard
+  if e.m.sourceLang == "python" and x.typ.isKnown:
+    # `print` writes `str(x)`: pycompat's `builtins_str`, where it has one
+    let c = e.compatCall(@["builtins_str"], @[x])
+    if c.isSome: return c.get
   if e.m.sourceLang == "csharp":
     # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
     if x.typ.kind == tkFloat: return e.libCall("csFloatStr", @[x], tStr)
@@ -1137,12 +1370,6 @@ proc pyBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType):
       if x.typ.kind == tkSeq:
         x.typ = seqOf(x.typ.elem)   # a list, no longer a set
         return some(x)
-  of "sorted", "reversed":
-    if args.len == 1:
-      let x = e.asSeq(e.expr(args[0].argOf))
-      if x.typ.kind == tkSeq:
-        return some(e.libCall(if name == "sorted": "seqSorted" else: "seqReversed",
-                              @[x], seqOf(x.typ.elem)))
   of "set", "frozenset":
     if args.len == 0:
       var t = seqOf(if expected != nil and expected.kind == tkSeq: expected.elem else: tUnknown)
@@ -1159,132 +1386,8 @@ proc pyBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType):
       # every value here has the one static type its declaration gives it
       e.note "`isinstance(...)` decided by static types: true"
       return some(ex("true", tBool))
-  of "sum":
-    if args.len == 1:
-      let x = e.asSeq(e.expr(args[0].argOf))
-      if x.typ.kind == tkSeq and x.typ.elem.kind in {tkInt, tkFloat}:
-        return some(e.libCall(if x.typ.elem.kind == tkInt: "seqSumInt" else: "seqSumF64",
-                              @[x], x.typ.elem))
-  of "ord":
-    if args.len == 1:
-      e.useImport "str"
-      let x = e.asPayload(e.expr(args[0].argOf, tStr))
-      return some(ex("{ch: " & x.code & "} ord", tInt, fCall))
-  of "chr":
-    if args.len == 1:
-      return some(e.libCall("strFromRune", @[e.expr(args[0].argOf, tInt)], tStr))
-  of "range":
-    if args.len == 1:
-      return some(e.libCall("seqIota", @[e.expr(args[0].argOf, tInt)], seqOf(tInt)))
   of "bool":
     if args.len == 1: return some(e.truthy(e.expr(args[0].argOf)))
-  of "int":
-    if args.len == 1:
-      let x = e.expr(args[0].argOf)
-      if x.typ.kind == tkStr:
-        # `int(s)`: a str that is not a number raises ValueError
-        let r = e.hoist(e.libCall("strAtoi", @[x],
-                                  recordOf(@[(name: "v0", typ: tInt), (name: "v1", typ: tStr)])))
-        e.useImport "console"
-        e.useImport "sys"
-        e.markIo()
-        e.pre.add "if " & r.code & ".v1 != \"\":"
-        e.pre.add "  {text: \"ValueError: \" + " & r.code & ".v1} printError"
-        e.pre.add "  {code: 1} exit"
-        return some(ex(r.code & ".v0", tInt, fChain))
-      if x.typ.kind == tkBool:
-        return some(e.hoist(ex("if " & x.code & ": 1 else: 0", tInt, fIf)))
-  of "max", "min":
-    if args.len == 1:
-      let x = e.asSeq(e.expr(args[0].argOf))
-      if x.typ.kind == tkSeq and x.typ.elem.kind in {tkInt, tkFloat, tkStr}:
-        # an empty list raises ValueError in the source; here it is a bounds error
-        let r = e.temp(name)
-        let it = e.temp("item")
-        let xs = e.asReceiver(e.hoist(x)).code
-        e.flush()
-        e.useImport "seq"
-        e.line "var " & r & " = " & xs & "[0]"
-        e.line "for " & it & " in " & xs & ":"
-        e.line "  if " & it & (if name == "max": " > " else: " < ") & r & ":"
-        e.line "    " & r & " = " & it
-        return some(ex(r, x.typ.elem))
-  else: discard
-  none(Ex)
-
-proc strTest(e: Emitter, recv: Ex, fn: string, arg: XLangNode): Ex =
-  ## `s.startswith(p)`; a tuple of prefixes is a test of each, or'ed.
-  if arg.kind == xnkTupleExpr:
-    let r = e.pushValue(recv)
-    var parts: seq[string]
-    for p in arg.elements:
-      parts.add e.hoist(e.libCall(fn, @[r, e.expr(p, tStr)], tBool)).code
-    return ex(parts.join(" or "), tBool, fBin, -1)
-  e.libCall(fn, @[recv, e.expr(arg, tStr)], tBool)
-
-proc pyMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option[Ex] =
-  ## Python's methods of str, list and dict.
-  let n = args.len
-  case recv.typ.kind
-  of tkStr:
-    case name
-    of "lower", "casefold":
-      if n == 0: return some(e.libCall("strToLower", @[recv], tStr))
-    of "upper":
-      if n == 0: return some(e.libCall("strToUpper", @[recv], tStr))
-    of "strip":
-      if n == 0: return some(e.libCall("strTrimSpace", @[recv], tStr))
-    of "startswith":
-      if n == 1: return some(e.strTest(recv, "strHasPrefix", args[0].argOf))
-    of "endswith":
-      if n == 1: return some(e.strTest(recv, "strHasSuffix", args[0].argOf))
-    of "split":
-      if n == 0: return some(e.libCall("strFields", @[recv], seqOf(tStr)))
-      if n == 1:
-        return some(e.libCall("strSplit", @[recv, e.expr(args[0].argOf, tStr)], seqOf(tStr)))
-    of "replace":
-      if n == 2:
-        return some(e.libCall("strReplaceAll", @[recv, e.expr(args[0].argOf, tStr),
-                                                 e.expr(args[1].argOf, tStr)], tStr))
-    of "find":
-      if n == 1:
-        return some(e.libCall("strIndex", @[recv, e.expr(args[0].argOf, tStr)], tInt))
-    of "join":
-      if n == 1:
-        var xs = e.asSeq(e.expr(args[0].argOf))
-        if xs.typ.kind == tkSeq:
-          if xs.typ.elem.kind != tkStr: xs = e.libCall("seqStrs", @[xs], seqOf(tStr))
-          e.useImport "str"
-          let sep = e.asPayload(recv)
-          return some(ex("{parts: " & e.asPayload(xs).code & ", sep: " & sep.code &
-                         "} joinStr", tStr, fCall))
-    else: discard
-  of tkSeq:
-    case name
-    of "index":
-      if n == 1:
-        let v = e.coerce(e.expr(args[0].argOf, recv.typ.elem), recv.typ.elem)
-        return some(e.libCall("seqIndexOf", @[recv, v], tInt))
-    of "copy":
-      if n == 0: return some(recv)
-    else: discard
-  of tkMap:
-    case name
-    of "keys":
-      if n == 0: return some(e.asSeq(recv))
-    of "values":
-      if n == 0:
-        e.useImport "seq"
-        return some(ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain))
-    of "get":
-      if n in 1..2:
-        let zero = if n == 2: e.coerce(e.expr(args[1].argOf, recv.typ.elem), recv.typ.elem)
-                   else: e.defaultValue(recv.typ.elem)
-        let k = e.coerce(e.expr(args[0].argOf, recv.typ.key), recv.typ.key)
-        return some(e.libCall("mapGet", @[recv, k, zero], recv.typ.elem))
-    of "copy":
-      if n == 0: return some(recv)
-    else: discard
   else: discard
   none(Ex)
 
@@ -1900,7 +2003,7 @@ proc goStringsFn(name: string): (string, int, TType) =
   of "ToUpper": ("strToUpper", 1, tStr)
   of "TrimSpace": ("strTrimSpace", 1, tStr)
   of "Fields": ("strFields", 1, seqOf(tStr))
-  of "Split": ("strSplit", 2, seqOf(tStr))
+  of "Split": ("strSplitAll", 2, seqOf(tStr))
   of "ReplaceAll": ("strReplaceAll", 3, tStr)
   else: ("", 0, tVoid)
 
@@ -2171,7 +2274,7 @@ proc csMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
       of "ToLower", "ToLowerInvariant": ("strToLower", 0, tStr)
       of "Trim": ("strTrimSpace", 0, tStr)
       of "Replace": ("strReplaceAll", 2, tStr)
-      of "Split": ("strSplit", 1, seqOf(tStr))
+      of "Split": ("strSplitAll", 1, seqOf(tStr))
       else: ("", 0, tVoid)
     if sig[0].len > 0 and args.len == sig[1]:
       var xs = @[recv]
@@ -2773,11 +2876,13 @@ proc optPanic(e: Emitter, msg: Ex): seq[string] =
   e.markIo()
   @["{text: " & e.asPayload(msg).code & "} printError", "{code: 101} exit"]
 
-# --- Kotlin's standard library ----------------------------------------------------
-# What jvMethod (Java's) does not cover: the collection operations that take
-# a lambda (`map`, `any`, `filter`, ...), written as comprehensions, the
-# conversions (`toInt`, `toSet`, `joinToString`), an iterator as the list
-# it has left, `also`, and a regex that is one character class.
+# --- Kotlin ----------------------------------------------------------------------
+# Kotlin's library is ktcompat.tuck. What stays here is what a library fn
+# cannot do in Tuck: the collection operations that take a lambda (`map`,
+# `any`, `filter`, ...; Tuck has no closures), written as comprehensions in
+# place; `also`/`apply`, whose block runs in place; an iterator's `next`,
+# which consumes its receiver; and a regex that is one character class,
+# read off the pattern's text.
 
 proc blockValue(n: XLangNode): XLangNode
 
@@ -2848,69 +2953,10 @@ proc ktMethod(e: Emitter, base: XLangNode, name: string, args: seq[XLangNode],
     e.popScope()
     return some(x)
   else: discard
+  if name notin ["next", "toRegex", "Regex", "replace"]: return none(Ex)
   let recv = e.expr(base)
   let t = recv.typ
   case name
-  of "toSet", "toHashSet", "toMutableSet", "distinct", "toSortedSet":
-    if n == 0 and t.kind in {tkStr, tkSeq}:
-      let xs = e.asSeq(recv)
-      var st = seqOf(xs.typ.elem)
-      st.name = if name == "toSortedSet": "sortedset" elif name == "distinct": "" else: "set"
-      var u = e.libCall("seqUnique", @[xs], st)
-      if name == "toSortedSet": u = e.libCall("seqSorted", @[u], st)
-      return some(u)
-  of "toList", "toMutableList", "asList", "toLongArray", "toIntArray", "toCharArray",
-     "toTypedArray", "iterator", "asSequence", "toCollection":
-    if n == 0 and t.kind in {tkStr, tkSeq}:
-      # an iterator is the list of what it has yet to give
-      var xs = e.asSeq(recv)
-      xs.typ = seqOf(xs.typ.elem)
-      return some(xs)
-  of "intersect", "subtract", "minus", "union", "plus":
-    if n == 1 and t.kind == tkSeq and args[0].argOf.kind != xnkLambdaExpr:
-      let other = e.asSeq(e.expr(args[0].argOf))
-      if other.typ.kind == tkSeq:
-        if name in ["union", "plus"]:
-          let c = e.libCall("seqConcat", @[recv, other], t)
-          return some(if name == "union": e.libCall("seqUnique", @[c], t) else: c)
-        # every element of the receiver the other has (has not), as a set
-        let a = e.hoist(recv)
-        let b = e.hoist(other)
-        e.scopes[^1][" " & a.code] = Local(name: a.code, typ: a.typ)
-        e.scopes[^1][" " & b.code] = Local(name: b.code, typ: b.typ)
-        let v = ident(" ktElem")
-        let test = XLangNode(kind: xnkBinaryExpr, binaryLeft: v, binaryRight: ident(" " & b.code),
-                             binaryOp: if name == "intersect": opIn else: opNotIn)
-        var c = e.comprehension(ktComp(ident(" " & a.code), v, v, test))
-        c.typ = t
-        return some(c)
-  of "joinToString":
-    if n <= 1 and t.kind == tkSeq:
-      var xs = recv
-      if xs.typ.elem.kind != tkStr: xs = e.libCall("seqStrs", @[xs], seqOf(tStr))
-      let sep = if n == 1: e.asPayload(e.expr(args[0].argOf, tStr)) else: ex("\", \"", tStr)
-      e.useImport "str"
-      return some(ex("{parts: " & e.asPayload(xs).code & ", sep: " & sep.code & "} joinStr",
-                     tStr, fCall))
-  of "sum":
-    if n == 0 and t.kind == tkSeq and t.elem.kind in {tkInt, tkFloat}:
-      return some(e.libCall(if t.elem.kind == tkInt: "seqSumInt" else: "seqSumF64", @[recv], t.elem))
-  of "first", "last":
-    if n == 0 and t.kind in {tkStr, tkSeq}:
-      let xs = e.asReceiver(e.hoist(e.asSeq(recv)))
-      e.useImport "seq"
-      let i = if name == "first": "0" else: xs.code & ".len - 1"
-      return some(ex(xs.code & "[" & i & "]", if t.kind == tkStr: tStr else: t.elem, fChain))
-  of "isNotEmpty", "isEmpty":
-    if n == 0 and t.kind in {tkStr, tkSeq, tkMap}:
-      let l = if t.kind == tkStr: ex(e.asReceiver(recv).code & ".len", tInt, fChain)
-              else: ex(e.asReceiver(e.asSeq(recv)).code & ".len", tInt, fChain)
-      if t.kind != tkStr: e.useImport "seq"
-      return some(ex(l.code & (if name == "isEmpty": " == 0" else: " > 0"), tBool, fBin, 0))
-  of "hasNext":
-    if n == 0 and t.kind == tkSeq:
-      e.useImport "seq"
-      return some(ex(e.asReceiver(recv).code & ".len > 0", tBool, fBin, 0))
   of "next":
     if n == 0 and t.kind == tkSeq:
       # the iterator's first element; the iterator is what is left after it
@@ -2921,23 +2967,6 @@ proc ktMethod(e: Emitter, base: XLangNode, name: string, args: seq[XLangNode],
       e.flush()
       e.line place.code & " = " & rest.code
       return some(v)
-  of "toInt", "toLong", "toShort", "toByte", "code":
-    if n == 0:
-      case t.kind
-      of tkStr:   # a Char: its code
-        e.useImport "str"
-        return some(ex("{ch: " & e.asPayload(recv).code & "} ord", tInt, fCall))
-      of tkFloat: return some(ex(e.asReceiver(recv).code & " ~int", tInt, fUnary))
-      of tkInt: return some(recv)
-      else: discard
-  of "toDouble", "toFloat":
-    if n == 0 and t.kind in {tkInt, tkFloat}: return some(e.coerce(recv, tFloat))
-  of "pow":
-    if n == 1 and t.kind in {tkInt, tkFloat}:
-      e.useImport "math"
-      let a = e.asPayload(e.coerce(recv, tFloat))
-      let b = e.asPayload(e.coerce(e.expr(args[0].argOf, tFloat), tFloat))
-      return some(ex("{base: " & a.code & ", exp: " & b.code & "} pow", tFloat, fCall))
   of "toRegex", "Regex":
     if n == 0 and t.kind == tkStr:
       # a pattern that is one character class, `"[$chars]"`: those characters
@@ -3111,7 +3140,7 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
       of "to_lowercase", "to_ascii_lowercase": ("strToLower", 0, tStr)
       of "trim": ("strTrimSpace", 0, tStr)
       of "replace": ("strReplaceAll", 2, tStr)
-      of "split": ("strSplit", 1, seqOf(tStr))
+      of "split": ("strSplitAll", 1, seqOf(tStr))
       of "split_whitespace": ("strFields", 0, seqOf(tStr))
       of "chars": ("strChars", 0, seqOf(tStr))
       of "bytes": ("strBytes", 0, seqOf(tByte))
@@ -3309,6 +3338,12 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
                    expected: TType): Option[Ex] =
   ## `Console.WriteLine`, `fmt.Println`, `System.out.println`, `Math.Sqrt`,
   ## `console.log`: library calls reached through a class or package name.
+  if e.hasCompat(@[owner.split('.')[^1] & "_" & name]):
+    # `Owner.f(...)` is `Owner_f` in the language's compat module
+    let saved = e.mark
+    let c = e.compatCall(@[owner.split('.')[^1] & "_" & name], e.compatArgs(args))
+    if c.isSome: return c
+    e.rewind saved
   if e.m.sourceLang == "go":
     let g = e.goQualifiedCall(owner, name, args, expected)
     if g.isSome: return g
@@ -3319,16 +3354,6 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
     let j = e.jvQualifiedCall(owner, name, args, expected)
     if j.isSome: return j
   let o = owner.toLowerAscii
-  if e.m.sourceLang == "python" and owner == "dict" and name == "fromkeys" and args.len in 1..2:
-    # each distinct key once, in first-seen order, every value the same
-    let xs = e.asSeq(e.expr(args[0].argOf))
-    if xs.typ.kind != tkSeq: return none(Ex)
-    let ks = e.hoist(e.libCall("seqUnique", @[xs], seqOf(xs.typ.elem)))
-    let v = if args.len == 2: e.expr(args[1].argOf) else: ex("0", tInt)
-    e.useLib "Map"
-    let vs = e.libCall("seqFilled", @[v, ex(ks.code & ".len", tInt, fChain)], seqOf(v.typ))
-    return some(ex("{keys: " & ks.code & ", values: " & e.asPayload(vs).code & "} Map",
-                   mapOf(ks.typ.elem, v.typ), fCall))
   if e.m.sourceLang == "csharp" and o in ["string", "system.string"]:
     if name == "Join" and args.len == 2:
       e.useImport "str"
@@ -3497,6 +3522,11 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       # a probe that turns the call down leaves nothing behind: its
       # arguments are read again below
       let saved = e.mark
+      let home = freeHome(e.m.sourceLang)
+      if home.len > 0 and e.hasCompat(@[home & "_" & name]):
+        let c = e.compatCall(@[home & "_" & name], e.compatArgs(args))
+        if c.isSome: return c.get
+        e.rewind saved
       if e.m.sourceLang == "python":
         let p = e.pyBuiltin(name, args, expected)
         if p.isSome: return p.get
@@ -3557,6 +3587,14 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
         let r = e.asReceiver(recv)
         return e.callThrough(ex(r.code & "." & rti.fields[fi].name, rti.fields[fi].typ, fChain),
                              args)
+    # the source library's method of a str, list, map...: its compat module's
+    var bases: seq[string]
+    for k in kindNames(e.m.sourceLang, recv.typ): bases.add k & "_" & name
+    if e.hasCompat(bases):
+      let saved = e.mark
+      let c = e.compatCall(bases, @[recv] & e.compatArgs(args))
+      if c.isSome: return c.get
+      e.rewind saved
     if e.m.sourceLang == "go":
       if name == "Error" and args.len == 0 and recv.typ.kind == tkStr: return recv
       let b = e.goBuilderCall(base, recv, name, args)
@@ -3567,11 +3605,6 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if e.m.sourceLang in JvmLangs:
       let j = e.jvMethod(base, recv, name, args, isStmt)
       if j.isSome: return j.get
-    if e.m.sourceLang == "python":
-      let saved = e.mark
-      let p = e.pyMethod(recv, name, args)
-      if p.isSome: return p.get
-      e.rewind saved
     let s = e.strMethod(recv, name, args)
     if s.isSome: return s.get
     let q = e.seqMethod(base, recv, name, args)
@@ -4546,7 +4579,7 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
         return ex("{t: " & e.asPayload(b).code & ", index: " & e.asPayload(i).code &
                   "} byteAt ^int", tByte, fUnary)
       return ex("{s: " & e.asPayload(b).code & ", index: " & e.asPayload(i).code &
-                "} charAt", tStr, fCall)
+                "} charAt", tChar, fCall)
     let elemT = if b.typ.kind == tkSeq: b.typ.elem else: tUnknown
     let idx = if i.form in {fCall, fIf}: e.hoist(i) else: i
     ex(e.asReceiver(b).code & "[" & idx.code & "]", elemT, fChain)

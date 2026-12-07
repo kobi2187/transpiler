@@ -96,7 +96,7 @@ fn main() [io]:
   {text: "starts=" + tmp7.toStr + " ends=" + tmp8.toStr + " contains=" + tmp9.toStr} printLine
   let tmp10 = {s: t, find: "World", repl: "Tuck"} strReplaceAll
   {text: tmp10} printLine
-  let parts = {s: "a,b,,c", sep: ","} strSplit
+  let parts = {s: "a,b,,c", sep: ","} strSplitAll
   {text: parts.len.toStr + " parts, joined=" + {parts: parts, sep: "+"} joinStr} printLine
   let tmp11 = {s: "ab", count: 3} strRepeat
   {text: tmp11} printLine

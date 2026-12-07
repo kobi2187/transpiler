@@ -31,6 +31,7 @@ import sys
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
+import pycompat
 import xlcore
 
 object ShortUuid:
@@ -74,15 +75,13 @@ object ShortUuid:
     if name == "":
       u = {} uuUuid4
     else:
-      let tmp = {s: name} strToLower
-      let tmp2 = {s: tmp, prefix: "http://"} strHasPrefix
-      let tmp3 = {s: tmp, prefix: "https://"} strHasPrefix
-      if tmp2 or tmp3:
-        let tmp4 = {} untranslatedMemberNamespaceUrlOfInt
-        u = {arg0: tmp4, arg1: name} uuUuid5
+      let tmp = {self: name} str_lower
+      if {self: tmp, prefixes: ["http://", "https://"]} str_startswith_Any:
+        let tmp2 = {} untranslatedMemberNamespaceUrlOfInt
+        u = {arg0: tmp2, arg1: name} uuUuid5
       else:
-        let tmp5 = {} untranslatedMemberNamespaceDnsOfInt
-        u = {arg0: tmp5, arg1: name} uuUuid5
+        let tmp3 = {} untranslatedMemberNamespaceDnsOfInt
+        u = {arg0: tmp3, arg1: name} uuUuid5
     return self.encode {uuid: u, padLength: padLengthVar}
 
   fn random({self: ShortUuid, length: int}) -> str [io]:
@@ -93,8 +92,7 @@ object ShortUuid:
     for x in 0 .. (lengthVar - 1):
       let tmp = {arg0: self.alphabet} secretsChoice
       items = items.push {value: tmp}
-    let tmp2 = {items: items} seqStrs
-    return {parts: tmp2, sep: ""} joinStr
+    return {self: "", items: items} str_join_Values
 
   fn getAlphabet({self: ShortUuid}) -> str:
     return self.alphabetStr
@@ -103,18 +101,16 @@ object ShortUuid:
     var choice: Seq[str] = []
     if dontSortAlphabet:
       let tmp = {s: alphabet} strChars
-      let tmp2 = {items: tmp} seqUnique
-      let tmp3 = {value: 0, count: tmp2.len} seqFilled
-      let tmp4 = {keys: tmp2, values: tmp3} Map
-      choice = tmp4.keys
+      let tmp2 = {keys: tmp} dict_fromkeys_Keys
+      choice = tmp2.keys
     else:
-      let tmp5 = {s: alphabet} strChars
-      let tmp6 = {items: tmp5} seqUnique
-      choice = {items: tmp6} seqSorted
+      let tmp3 = {s: alphabet} strChars
+      let tmp4 = {items: tmp3} seqUnique
+      choice = {xs: tmp4} builtins_sorted
     let newAlphabet = choice
     if newAlphabet.len > 1:
       self.alphabet = newAlphabet
-      self.alphabetStr = {parts: newAlphabet, sep: ""} joinStr
+      self.alphabetStr = {self: "", items: newAlphabet} str_join
       self.alphaLen = self.alphabet.len
       var dict: Map[str, int] = {keys: [], values: []} Map
       for idx, xChar in self.alphabet:

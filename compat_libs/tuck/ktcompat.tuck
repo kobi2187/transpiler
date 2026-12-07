@@ -3,8 +3,339 @@
 # javacompat.
 #
 # Imported by the Tuck the XLang transpiler writes; the transpiler copies
-# this file beside its output. Semantics are the source library's.
+# this file beside its output. Semantics are Kotlin's.
+#
+# The transpiler finds a library call here by name (tuck_emit, "The source
+# language's library, by convention"):
+#   `x.m(args)`        `<Kind>_m({self: x, ...})`, Kind the receiver's Kotlin
+#                      type: String (then CharSequence), Char, List (then
+#                      Iterable), Set (then Iterable), Map, Int, Double
+#   `Owner.f(args)`    `<Owner>_f`
+#   `f(args)`          `kotlin_f`
+# A name's variants are `<name>_<Tag>`; the first whose parameter types take
+# the arguments is called. `#:` above a fn says what its result is beyond
+# its Tuck type: `set` (each value once), `sortedset`.
+#
+# A set is a list holding each value once; an iterator is the list of what
+# it has yet to give. The collection operations that take a lambda (`map`,
+# `filter`, `any`, ...) are not here: Tuck has no closures, so the
+# transpiler writes each as a loop in place.
+#
+# What Kotlin throws and a translated program does not catch, ends it here:
+# the message on stderr, exit status 1.
 
+import console
 import str
 import seq
+import sys
 import xlcore
+import javacompat
+import math
+
+fn throwKt({what: str}) -> void [io]:
+  {text: "Exception in thread \"main\" " + what} printError
+  {code: 1} exit
+
+# --- collections ----------------------------------------------------------------
+
+#: set
+fn Iterable_toSet[T]({self: Seq[T]}) -> Seq[T]:
+  return {items: self} seqUnique
+
+#: set
+fn Iterable_toHashSet[T]({self: Seq[T]}) -> Seq[T]:
+  return {items: self} seqUnique
+
+#: set
+fn Iterable_toMutableSet[T]({self: Seq[T]}) -> Seq[T]:
+  return {items: self} seqUnique
+
+#: sortedset
+fn Iterable_toSortedSet[T]({self: Seq[T]}) -> Seq[T]:
+  let u = {items: self} seqUnique
+  return {items: u} seqSorted
+
+fn Iterable_distinct[T]({self: Seq[T]}) -> Seq[T]:
+  return {items: self} seqUnique
+
+fn Iterable_toList[T]({self: Seq[T]}) -> Seq[T]:
+  return self
+
+fn Iterable_toMutableList[T]({self: Seq[T]}) -> Seq[T]:
+  return self
+
+fn Iterable_asList[T]({self: Seq[T]}) -> Seq[T]:
+  return self
+
+fn Iterable_asSequence[T]({self: Seq[T]}) -> Seq[T]:
+  return self
+
+fn Iterable_toTypedArray[T]({self: Seq[T]}) -> Seq[T]:
+  return self
+
+fn Iterable_toIntArray({self: Seq[int]}) -> Seq[int]:
+  return self
+
+fn Iterable_toLongArray({self: Seq[int]}) -> Seq[int]:
+  return self
+
+fn Iterable_toCharArray({self: Seq[str]}) -> Seq[str]:
+  return self
+
+# an iterator is the list of what it has yet to give
+fn Iterable_iterator[T]({self: Seq[T]}) -> Seq[T]:
+  return self
+
+fn Iterable_hasNext[T]({self: Seq[T]}) -> bool:
+  return self.len > 0
+
+#: set
+fn Iterable_intersect[T]({self: Seq[T], other: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in self:
+    if {items: other, value: x} seqContains:
+      out = out.push {value: x}
+  return {items: out} seqUnique
+
+#: set
+fn Iterable_subtract[T]({self: Seq[T], other: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in self:
+    if not ({items: other, value: x} seqContains):
+      out = out.push {value: x}
+  return {items: out} seqUnique
+
+#: set
+fn Iterable_union[T]({self: Seq[T], other: Seq[T]}) -> Seq[T]:
+  let both = {a: self, b: other} seqConcat
+  return {items: both} seqUnique
+
+# `xs - ys`: every element of xs that ys does not hold, as a list
+fn Iterable_minus[T]({self: Seq[T], other: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in self:
+    if not ({items: other, value: x} seqContains):
+      out = out.push {value: x}
+  return out
+
+fn Iterable_minus_Element[T]({self: Seq[T], x: T}) -> Seq[T]:
+  var out: Seq[T] = []
+  var gone = false
+  for y in self:
+    if y == x and not gone:
+      gone = true
+    else:
+      out = out.push {value: y}
+  return out
+
+fn Iterable_plus[T]({self: Seq[T], other: Seq[T]}) -> Seq[T]:
+  return {a: self, b: other} seqConcat
+
+fn Iterable_plus_Element[T]({self: Seq[T], x: T}) -> Seq[T]:
+  var out = self
+  out = out.push {value: x}
+  return out
+
+fn Iterable_joinToString_Floats({self: Seq[f64]}) -> str:
+  return {self: self, separator: ", "} Iterable_joinToString_FloatsSep
+
+fn Iterable_joinToString_FloatsSep({self: Seq[f64], separator: str}) -> str:
+  var parts: Seq[str] = []
+  for x in self:
+    let part = {x: x} jvFloatStr
+    parts = parts.push {value: part}
+  return {parts: parts, sep: separator} joinStr
+
+fn Iterable_joinToString[T]({self: Seq[T]}) -> str:
+  return {self: self, separator: ", "} Iterable_joinToString_Sep
+
+fn Iterable_joinToString_Sep[T]({self: Seq[T], separator: str}) -> str:
+  var parts: Seq[str] = []
+  for x in self:
+    let part = {value: x} toStr
+    parts = parts.push {value: part}
+  return {parts: parts, sep: separator} joinStr
+
+fn Iterable_sum_Ints({self: Seq[int]}) -> int:
+  return {items: self} seqSumInt
+
+fn Iterable_sum_Floats({self: Seq[f64]}) -> f64:
+  return {items: self} seqSumF64
+
+fn Iterable_reversed[T]({self: Seq[T]}) -> Seq[T]:
+  return {items: self} seqReversed
+
+fn Iterable_sorted[T]({self: Seq[T]}) -> Seq[T]:
+  return {items: self} seqSorted
+
+fn List_first[T]({self: Seq[T]}) -> T [io]:
+  if self.len == 0:
+    {what: "java.util.NoSuchElementException: List is empty."} throwKt
+  return self[0]
+
+fn List_last[T]({self: Seq[T]}) -> T [io]:
+  if self.len == 0:
+    {what: "java.util.NoSuchElementException: List is empty."} throwKt
+  return self[self.len - 1]
+
+fn Iterable_isEmpty[T]({self: Seq[T]}) -> bool:
+  return self.len == 0
+
+fn Iterable_isNotEmpty[T]({self: Seq[T]}) -> bool:
+  return self.len > 0
+
+fn Map_isEmpty[K, V]({self: Map[K, V]}) -> bool:
+  return self.keys.len == 0
+
+fn Map_isNotEmpty[K, V]({self: Map[K, V]}) -> bool:
+  return self.keys.len > 0
+
+# --- String and Char ------------------------------------------------------------
+
+fn CharSequence_isEmpty({self: str}) -> bool:
+  return self.len == 0
+
+fn CharSequence_isNotEmpty({self: str}) -> bool:
+  return self.len > 0
+
+fn CharSequence_first({self: str}) -> str [io]:
+  if self.len == 0:
+    {what: "java.util.NoSuchElementException: Char sequence is empty."} throwKt
+  let cs = {s: self} strChars
+  return cs[0]
+
+fn CharSequence_last({self: str}) -> str [io]:
+  if self.len == 0:
+    {what: "java.util.NoSuchElementException: Char sequence is empty."} throwKt
+  let cs = {s: self} strChars
+  return cs[cs.len - 1]
+
+fn CharSequence_toList({self: str}) -> Seq[str]:
+  return {s: self} strChars
+
+fn CharSequence_toCharArray({self: str}) -> Seq[str]:
+  return {s: self} strChars
+
+fn CharSequence_iterator({self: str}) -> Seq[str]:
+  return {s: self} strChars
+
+#: set
+fn CharSequence_toSet({self: str}) -> Seq[str]:
+  let cs = {s: self} strChars
+  return {items: cs} seqUnique
+
+#: set
+fn CharSequence_toHashSet({self: str}) -> Seq[str]:
+  let cs = {s: self} strChars
+  return {items: cs} seqUnique
+
+#: set
+fn CharSequence_toMutableSet({self: str}) -> Seq[str]:
+  let cs = {s: self} strChars
+  return {items: cs} seqUnique
+
+#: sortedset
+fn CharSequence_toSortedSet({self: str}) -> Seq[str]:
+  let cs = {s: self} strChars
+  let u = {items: cs} seqUnique
+  return {items: u} seqSorted
+
+fn CharSequence_reversed({self: str}) -> str:
+  return {s: self} strReverse
+
+# `"42".toInt()`: a sign and digits, else NumberFormatException
+fn String_toInt({self: str}) -> int [io]:
+  let r = {s: self} strAtoi
+  if r.v1 != "":
+    {what: "java.lang.NumberFormatException: For input string: \"" + self + "\""} throwKt
+  return r.v0
+
+fn String_toLong({self: str}) -> int [io]:
+  return {self: self} String_toInt
+
+fn String_toIntOrNull({self: str}) -> int?:
+  let r = {s: self} strAtoi
+  if r.v1 != "":
+    return none
+  return r.v0
+
+fn String_toDouble({self: str}) -> f64 [io]:
+  let r = {t: self} parseFloat
+  if r.ok:
+    return r.value
+  {what: "java.lang.NumberFormatException: For input string: \"" + self + "\""} throwKt
+  return 0.0
+
+# a Char's code: `'a'.code`, `'a'.toInt()`
+fn Char_code({self: str}) -> int:
+  let r = {s: self, at: 0} strDecodeRune
+  return r.runeCode
+
+fn Char_toInt({self: str}) -> int:
+  return {self: self} Char_code
+
+fn Char_toLong({self: str}) -> int:
+  return {self: self} Char_code
+
+fn Char_isDigit({self: str}) -> bool:
+  let c = {self: self} Char_code
+  return c >= 48 and c <= 57
+
+fn Char_isLetter({self: str}) -> bool:
+  let c = {self: self} Char_code
+  return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+fn Char_isWhitespace({self: str}) -> bool:
+  return {s: self, index: 0} strIsSpace
+
+# --- numbers --------------------------------------------------------------------
+
+fn Int_toInt({self: int}) -> int:
+  return self
+
+fn Int_toLong({self: int}) -> int:
+  return self
+
+# the low 16 bits, signed
+fn Int_toShort({self: int}) -> int:
+  let low = self % 65536
+  let u = if low < 0: low + 65536 else: low
+  if u >= 32768:
+    return u - 65536
+  return u
+
+# the low 8 bits, signed
+fn Int_toByte({self: int}) -> int:
+  let low = self % 256
+  let u = if low < 0: low + 256 else: low
+  if u >= 128:
+    return u - 256
+  return u
+
+fn Int_toChar({self: int}) -> str:
+  return {code: self} strFromRune
+
+fn Int_toDouble({self: int}) -> f64:
+  return self ~f64
+
+fn Int_toFloat({self: int}) -> f64:
+  return self ~f64
+
+fn Double_toDouble({self: f64}) -> f64:
+  return self
+
+fn Double_toFloat({self: f64}) -> f64:
+  return self
+
+# toward zero
+fn Double_toInt({self: f64}) -> int:
+  return self ~int
+
+fn Double_toLong({self: f64}) -> int:
+  return self ~int
+
+fn Double_pow({self: f64, x: f64}) -> f64:
+  return {base: self, exp: x} pow
+
+fn Double_pow_Int({self: f64, n: int}) -> f64:
+  return {base: self, exp: n ~f64} pow

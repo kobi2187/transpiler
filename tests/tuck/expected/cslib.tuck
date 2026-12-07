@@ -19,7 +19,7 @@ fn shout({s: str}) -> str:
 
 fn longWords({text: str, min: int}) -> Seq[str]:
   var xResult: Seq[str] = []
-  for w in {s: text, sep: " "} strSplit:
+  for w in {s: text, sep: " "} strSplitAll:
     var cond = (w.len >= min)
     if cond:
       let tmp = {items: xResult, value: w} seqContains

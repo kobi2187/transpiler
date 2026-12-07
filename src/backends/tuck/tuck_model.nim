@@ -60,6 +60,10 @@ let
   tError* = TType(kind: tkStr, name: "error")
     ## Go's `error`: a str holding its message, "" for nil. The name only
     ## marks where a nil one prints as `<nil>`; it is a str everywhere else.
+  tChar* = TType(kind: tkStr, name: "char")
+    ## a source `char` that is not a number (Java's, Kotlin's, C#'s): a str of
+    ## one character. The name tells `c.toInt()` (its code) from `s.toInt()`
+    ## (a number parsed) where a library method differs between the two.
   tByte* = TType(kind: tkInt, name: "byte")
     ## Go's `byte`: an int. The name tells a `[]byte` from a `[]rune`, which
     ## `string(...)` reads differently, and gives the width arithmetic wraps
@@ -348,6 +352,7 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
       return tStr   # its text so far; WriteString appends
     else: discard
   if name in FloatNames or short in FloatNames: return tFloat
+  if name in ["char", "Char", "Character"]: return tChar
   if name in StrNames or short in StrNames: return tStr
   if name in BoolNames or short in BoolNames: return tBool
   if name in VoidNames or short in VoidNames: return tVoid

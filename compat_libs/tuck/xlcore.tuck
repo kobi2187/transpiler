@@ -219,7 +219,7 @@ fn strFields({s: str}) -> Seq[str]:
     out = out.push {value: word}
   return out
 
-fn strSplit({s: str, sep: str}) -> Seq[str]:
+fn strSplitAll({s: str, sep: str}) -> Seq[str]:
   var out: Seq[str] = []
   if sep.len == 0:
     for i in 0 .. (s.len - 1):

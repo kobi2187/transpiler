@@ -28,7 +28,7 @@ fn jvMapStr({keys: Seq[str], vals: Seq[str]}) -> str:
 
 # `String.split(sep)` with a literal separator: trailing empty strings dropped
 fn jvSplit({s: str, sep: str}) -> Seq[str]:
-  let parts = {s: s, sep: sep} strSplit
+  let parts = {s: s, sep: sep} strSplitAll
   var n = parts.len
   for n > 0 and parts[n - 1] == "":
     n -= 1

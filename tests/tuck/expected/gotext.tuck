@@ -36,7 +36,7 @@ fn parseDigits({s: str}) -> {v0: int, v1: str}:
 
 fn sum({fields: str}) -> {v0: int, v1: str}:
   var total = 0
-  for f in {s: fields, sep: ","} strSplit:
+  for f in {s: fields, sep: ","} strSplitAll:
     let tmp = {s: f} strTrimSpace
     let results = {s: tmp} strAtoi
     let v = results.v0
