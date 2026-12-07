@@ -69,10 +69,10 @@ object Hashids:
         let tmp3 = {recv: numbers[it2] % (it2 + 100)} Int_toInt
         items2 = items2.push {value: tmp3}
       let numbersHash = {recv: items2} Iterable_sum_Ints
-      let tmp4 = {recv: self.finalAlphabet} CharSequence_toCharArray
+      let tmp4 = {recv: self.finalAlphabet} String_toCharArray
       let initialCharacter = tmp4[numbersHash % self.finalAlphabet.len]
       let tmp5 = {recv: numbers} Iterable_asList
-      let tmp6 = {recv: self.finalSeparators} CharSequence_toCharArray
+      let tmp6 = {recv: self.finalSeparators} String_toCharArray
       let results = self.initialEncode {numbers: tmp5, separators: tmp6, bufferSeed: initialCharacter, currentIndex: 0, alphabet: self.finalAlphabet, currentReturnString: initialCharacter}
       let encodedString = results.v0
       let encodingAlphabet = results.v1
@@ -88,7 +88,7 @@ object Hashids:
     else:
       let guardsRegex = self.finalGuards
       let hashWithSpacesInsteadOfGuards = {s: hash, chars: guardsRegex, repl: hashidsSpace} strReplaceAnyOf
-      let initialSplit = {s: hashWithSpacesInsteadOfGuards, sep: hashidsSpace} jvSplit
+      let initialSplit = {recv: hashWithSpacesInsteadOfGuards, regex: hashidsSpace} String_split
       let results = self.extractLotteryCharAndHashArray {initialSplit: initialSplit}
       let lottery = results.v0
       let hashBreakdown = results.v1
@@ -103,7 +103,7 @@ object Hashids:
     return choice
 
   fn guardIndex({self: Hashids, numbersHash: int, returnString: str, index: int}) -> int:
-    let tmp = {recv: returnString} CharSequence_toCharArray
+    let tmp = {recv: returnString} String_toCharArray
     return (numbersHash + {recv: tmp[index]} Char_toInt) % self.finalGuards.len
 
   fn encodeHex({self: Hashids, hex: str}) -> str [io]:
@@ -128,7 +128,7 @@ object Hashids:
     var items: Seq[str] = []
     for it in tmp:
       let tmp2 = {n: it, base: 16, upper: false} rsRadix
-      let tmp3 = {s: tmp2, lo: 1, hi: tmp2.len} strSlice
+      let tmp3 = {recv: tmp2, beginIndex: 1} String_substring
       items = items.push {value: tmp3}
     return {parts: items} jvSeqStr
 
@@ -143,7 +143,7 @@ object Hashids:
     if uniqueAlphabet.len < hashidsMinimalAlphabetLength:
       {text: "IllegalArgumentException: " + ("alphabet must contain at least " + hashidsMinimalAlphabetLength.toStr + " unique characters")} printError
       {code: 1} exit
-    elif {s: uniqueAlphabet, sub: hashidsSpace} strContains:
+    elif {recv: uniqueAlphabet, sub: hashidsSpace} String_contains:
       {text: "IllegalArgumentException: " + "alphabet cannot contains spaces"} printError
       {code: 1} exit
     else:
@@ -160,43 +160,36 @@ object Hashids:
       let adjustedSeparators = tmp6.separators
       let tmp7 = {x: {recv: adjustedAlphabet.len} Int_toDouble /f hashidsGuardDiv ~f64} f64Ceil
       let guardCount = {recv: tmp7} Double_toInt
-      let tmp12 = {alphabet: "", separators: "", guards: ""} AlphabetAndSeparators
-      var choice: AlphabetAndSeparators = tmp12
+      let tmp8 = {alphabet: "", separators: "", guards: ""} AlphabetAndSeparators
+      var choice: AlphabetAndSeparators = tmp8
       if adjustedAlphabet.len < 3:
-        let tmp8 = adjustedSeparators
-        let guards = {s: tmp8, lo: 0, hi: guardCount} strSlice
-        let tmp9 = adjustedSeparators
-        let seps = {s: tmp9, lo: guardCount, hi: tmp9.len} strSlice
+        let guards = {recv: adjustedSeparators, beginIndex: 0, endIndex: guardCount} String_substring_Range
+        let seps = {recv: adjustedSeparators, beginIndex: guardCount} String_substring
         choice = {alphabet: adjustedAlphabet, separators: seps, guards: guards} newAlphabetAndSeparators
       else:
-        let tmp10 = adjustedAlphabet
-        let guards2 = {s: tmp10, lo: 0, hi: guardCount} strSlice
-        let tmp11 = adjustedAlphabet
-        let alphabet = {s: tmp11, lo: guardCount, hi: tmp11.len} strSlice
+        let guards2 = {recv: adjustedAlphabet, beginIndex: 0, endIndex: guardCount} String_substring_Range
+        let alphabet = {recv: adjustedAlphabet, beginIndex: guardCount} String_substring
         choice = {alphabet: alphabet, separators: adjustedSeparators, guards: guards2} newAlphabetAndSeparators
       return choice
 
   fn adjustAlphabetAndSeparators({self: Hashids, alphabetWithoutSeparators: str, shuffledSeparators: str}) -> AlphabetAndSeparators:
-    let tmp7 = {alphabet: "", separators: "", guards: ""} AlphabetAndSeparators
-    var choice: AlphabetAndSeparators = tmp7
+    let tmp4 = {alphabet: "", separators: "", guards: ""} AlphabetAndSeparators
+    var choice: AlphabetAndSeparators = tmp4
     if {recv: shuffledSeparators} CharSequence_isEmpty or ({recv: alphabetWithoutSeparators.len /i shuffledSeparators.len} Int_toFloat > hashidsSeparatorDiv):
       let sepsLength = self.calculateSeparatorsLength {alphabet: alphabetWithoutSeparators}
       if sepsLength > shuffledSeparators.len:
         let difference = sepsLength - shuffledSeparators.len
-        let tmp = alphabetWithoutSeparators
-        let seps = shuffledSeparators + {s: tmp, lo: 0, hi: difference} strSlice
-        let tmp2 = alphabetWithoutSeparators
-        let alpha = {s: tmp2, lo: difference, hi: tmp2.len} strSlice
-        let tmp3 = self.consistentShuffle {alphabet: alpha, salt: self.finalSalt}
-        choice = {alphabet: tmp3, separators: seps, guards: ""} newAlphabetAndSeparators
+        let seps = shuffledSeparators + {recv: alphabetWithoutSeparators, beginIndex: 0, endIndex: difference} String_substring_Range
+        let alpha = {recv: alphabetWithoutSeparators, beginIndex: difference} String_substring
+        let tmp = self.consistentShuffle {alphabet: alpha, salt: self.finalSalt}
+        choice = {alphabet: tmp, separators: seps, guards: ""} newAlphabetAndSeparators
       else:
-        let tmp4 = shuffledSeparators
-        let seps2 = {s: tmp4, lo: 0, hi: sepsLength} strSlice
-        let tmp5 = self.consistentShuffle {alphabet: alphabetWithoutSeparators, salt: self.finalSalt}
-        choice = {alphabet: tmp5, separators: seps2, guards: ""} newAlphabetAndSeparators
+        let seps2 = {recv: shuffledSeparators, beginIndex: 0, endIndex: sepsLength} String_substring_Range
+        let tmp2 = self.consistentShuffle {alphabet: alphabetWithoutSeparators, salt: self.finalSalt}
+        choice = {alphabet: tmp2, separators: seps2, guards: ""} newAlphabetAndSeparators
     else:
-      let tmp6 = self.consistentShuffle {alphabet: alphabetWithoutSeparators, salt: self.finalSalt}
-      choice = {alphabet: tmp6, separators: shuffledSeparators, guards: ""} newAlphabetAndSeparators
+      let tmp3 = self.consistentShuffle {alphabet: alphabetWithoutSeparators, salt: self.finalSalt}
+      choice = {alphabet: tmp3, separators: shuffledSeparators, guards: ""} newAlphabetAndSeparators
     return choice
 
   fn calculateSeparatorsLength({self: Hashids, alphabet: str}) -> int:
@@ -218,12 +211,12 @@ object Hashids:
     var choice: str = ""
     if encodedString.len < self.finalHashLength:
       let tmp = self.guardIndex {numbersHash: numbersHash, returnString: encodedString, index: 0}
-      let tmp2 = {recv: self.finalGuards} CharSequence_toCharArray
+      let tmp2 = {recv: self.finalGuards} String_toCharArray
       let guard0 = tmp2[tmp]
       let retString = guard0 + encodedString
       if retString.len < self.finalHashLength:
         let tmp3 = self.guardIndex {numbersHash: numbersHash, returnString: retString, index: 2}
-        let tmp4 = {recv: self.finalGuards} CharSequence_toCharArray
+        let tmp4 = {recv: self.finalGuards} String_toCharArray
         let guard2 = tmp4[tmp3]
         choice = retString + guard2
       else:
@@ -237,10 +230,9 @@ object Hashids:
     let i = if (initialSplit.len == 2) or (initialSplit.len == 3): 1 else: 0
     let ithElementOfSplit = initialSplit[i]
     let lotteryChar = {recv: ithElementOfSplit} CharSequence_first
-    let tmp = ithElementOfSplit
-    let tmp2 = {s: tmp, lo: 1, hi: tmp.len} strSlice
-    let tmp3 = {s: tmp2, chars: separatorsRegex, repl: hashidsSpace} strReplaceAnyOf
-    let finalBreakdown = {s: tmp3, sep: hashidsSpace} jvSplit
+    let tmp = {recv: ithElementOfSplit, beginIndex: 1} String_substring
+    let tmp2 = {s: tmp, chars: separatorsRegex, repl: hashidsSpace} strReplaceAnyOf
+    let finalBreakdown = {recv: tmp2, regex: hashidsSpace} String_split
     return {v0: lotteryChar, v1: finalBreakdown}
 
   fn unhashSubHashes({self: Hashids, hashes: Seq[str], lottery: str, currentReturn: Seq[int], alphabet: str}) -> {v0: Seq[int], hashes: Seq[str], currentReturn: Seq[int]}:
@@ -252,11 +244,10 @@ object Hashids:
       hashesVar = {items: hashesVar, lo: 1, hi: hashesVar.len} seqSlice
       let subHash = tmp
       let buffer = lottery + self.finalSalt + alphabet
-      let tmp2 = buffer
-      let tmp3 = {s: tmp2, lo: 0, hi: alphabet.len} strSlice
-      let newAlphabet = self.consistentShuffle {alphabet: alphabet, salt: tmp3}
-      let tmp4 = self.unhash {xInput: subHash, alphabet: newAlphabet}
-      currentReturnVar = currentReturnVar.push {value: tmp4}
+      let tmp2 = {recv: buffer, beginIndex: 0, endIndex: alphabet.len} String_substring_Range
+      let newAlphabet = self.consistentShuffle {alphabet: alphabet, salt: tmp2}
+      let tmp3 = self.unhash {xInput: subHash, alphabet: newAlphabet}
+      currentReturnVar = currentReturnVar.push {value: tmp3}
       let ret = self.unhashSubHashes {hashes: hashesVar, lottery: lottery, currentReturn: currentReturnVar, alphabet: newAlphabet}
       hashesVar = ret.hashes
       currentReturnVar = ret.currentReturn
@@ -266,7 +257,7 @@ object Hashids:
     return {v0: choice, hashes: hashesVar, currentReturn: currentReturnVar}
 
   fn hash({self: Hashids, xInput: int, alphabet: str}) -> str:
-    let tmp = {recv: alphabet} CharSequence_toCharArray
+    let tmp = {recv: alphabet} String_toCharArray
     let tmp2 = {hash: hashidsEmptyString, current: xInput} newHashData
     let tmp3 = self.doHash {number: xInput, alphabet: tmp, data: tmp2}
     return tmp3.hashValue
@@ -285,16 +276,16 @@ object Hashids:
     return choice
 
   fn unhash({self: Hashids, xInput: str, alphabet: str}) -> int:
-    let tmp = {recv: xInput} CharSequence_toCharArray
+    let tmp = {recv: xInput} String_toCharArray
     let tmp2 = {recv: alphabet.len} Int_toDouble
     return self.doUnhash {xInput: tmp, alphabet: alphabet, alphabetLengthDouble: tmp2, currentNumber: 0, currentIndex: 0}
 
   fn doUnhash({self: Hashids, xInput: Seq[str], alphabet: str, alphabetLengthDouble: f64, currentNumber: int, currentIndex: int}) -> int:
     var choice: int = 0
     if currentIndex < xInput.len:
-      let position = {s: alphabet, sub: xInput[currentIndex]} strIndex
-      let tmp = xInput.len - currentIndex - 1
-      let newNumber = currentNumber + {recv: position ~f64 * {recv: alphabetLengthDouble, x: tmp ~f64} Double_pow} Double_toLong
+      let position = {recv: alphabet, sub: xInput[currentIndex]} String_indexOf
+      let tmp = xInput.len - currentIndex
+      let newNumber = currentNumber + {recv: position ~f64 * {recv: alphabetLengthDouble, x: tmp ~f64 - 1.0} Double_pow} Double_toLong
       let tmp2 = currentIndex + 1
       choice = self.doUnhash {xInput: xInput, alphabet: alphabet, alphabetLengthDouble: alphabetLengthDouble, currentNumber: newNumber, currentIndex: tmp2}
     else:
@@ -335,26 +326,25 @@ object Hashids:
     return choice
 
   fn initialEncode({self: Hashids, numbers: Seq[int], separators: Seq[str], bufferSeed: str, currentIndex: int, alphabet: str, currentReturnString: str}) -> {v0: str, v1: str}:
-    let tmp5 = {v0: "", v1: ""}
-    var choice: {v0: str, v1: str} = tmp5
+    let tmp4 = {v0: "", v1: ""}
+    var choice: {v0: str, v1: str} = tmp4
     if currentIndex < numbers.len:
       let currentNumber = numbers[currentIndex]
       let buffer = bufferSeed + self.finalSalt + alphabet
-      let tmp = buffer
-      let tmp2 = {s: tmp, lo: 0, hi: alphabet.len} strSlice
-      let nextAlphabet = self.consistentShuffle {alphabet: alphabet, salt: tmp2}
+      let tmp = {recv: buffer, beginIndex: 0, endIndex: alphabet.len} String_substring_Range
+      let nextAlphabet = self.consistentShuffle {alphabet: alphabet, salt: tmp}
       let last = self.hash {xInput: currentNumber, alphabet: nextAlphabet}
       var choice2: str = ""
       if currentIndex + 1 < numbers.len:
-        let tmp3 = {recv: last} CharSequence_toCharArray
-        let nextNumber = currentNumber % ({recv: tmp3[0]} Char_toInt + currentIndex)
+        let tmp2 = {recv: last} String_toCharArray
+        let nextNumber = currentNumber % ({recv: tmp2[0]} Char_toInt + currentIndex)
         let sepsIndex = {recv: nextNumber % separators.len} Int_toInt
         choice2 = currentReturnString + last + separators[sepsIndex]
       else:
         choice2 = currentReturnString + last
       let newReturnString = choice2
-      let tmp4 = currentIndex + 1
-      choice = self.initialEncode {numbers: numbers, separators: separators, bufferSeed: bufferSeed, currentIndex: tmp4, alphabet: nextAlphabet, currentReturnString: newReturnString}
+      let tmp3 = currentIndex + 1
+      choice = self.initialEncode {numbers: numbers, separators: separators, bufferSeed: bufferSeed, currentIndex: tmp3, alphabet: nextAlphabet, currentReturnString: newReturnString}
     else:
       choice = {v0: currentReturnString, v1: alphabet}
     return choice
@@ -363,15 +353,12 @@ object Hashids:
     var choice: str = ""
     if returnString.len < self.finalHashLength:
       let newAlphabet = self.consistentShuffle {alphabet: alphabet, salt: alphabet}
-      let tmp = newAlphabet
-      let tmp2 = newAlphabet
-      let tempReturnString = {s: tmp, lo: halfLength, hi: tmp.len} strSlice + returnString + {s: tmp2, lo: 0, hi: halfLength} strSlice
+      let tempReturnString = {recv: newAlphabet, beginIndex: halfLength} String_substring + returnString + {recv: newAlphabet, beginIndex: 0, endIndex: halfLength} String_substring_Range
       let excess = tempReturnString.len - self.finalHashLength
       var choice2: str = ""
       if excess > 0:
         let position = excess /i 2
-        let tmp3 = tempReturnString
-        choice2 = {s: tmp3, lo: position, hi: position + self.finalHashLength} strSlice
+        choice2 = {recv: tempReturnString, beginIndex: position, endIndex: position + self.finalHashLength} String_substring_Range
       else:
         choice2 = tempReturnString
       let newReturnString = choice2

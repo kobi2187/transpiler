@@ -87,6 +87,7 @@ type
     notes: seq[string]
     mutated: HashSet[string]
     mutators: HashSet[string]
+    chainers: HashSet[string]   ## of them, those whose value is the receiver
     loopDepth: int
     sigRefs: Table[string, seq[FnInfo]]   ## fnsig → fns taken as its values
     lifted: seq[FnInfo]                   ## lambdas lifted to fns, to emit
@@ -520,11 +521,31 @@ proc kindNames(lang: string, t: TType): seq[string] =
     of tkFloat: @["double"]
     of tkBool: @["bool"]
     else: @[]
+  of "java":
+    case t.kind
+    of tkStr: (if t.name == "char": @["Character"] else: @["String", "StringBuilder"])
+    of tkSeq:
+      case t.name
+      of "set": @["Set", "Collection"]
+      of "sortedset": @["SortedSet", "Set", "Collection"]
+      of "stack": @["Stack", "List", "Collection"]
+      else: @["List", "Collection"]
+    of tkMap: @["Map"]
+    of tkInt: @["Integer"]
+    of tkFloat: @["Double"]
+    of tkBool: @["Boolean"]
+    else: @[]
   of "kotlin":
+    # Kotlin's own (ktcompat) first; `List`, `Set`, `Collection`, `Map` and
+    # `String` reach Java's too (javacompat), which Kotlin's are on the JVM
     case t.kind
     of tkStr: (if t.name == "char": @["Char"] else: @["String", "CharSequence"])
-    of tkSeq: (if t.name == "set": @["Set", "Iterable"] else: @["List", "Iterable"])
-    of tkMap: @["Map"]
+    of tkSeq:
+      case t.name
+      of "set": @["MutableSet", "Set", "Collection", "Iterable"]
+      of "sortedset": @["SortedSet", "MutableSet", "Set", "Collection", "Iterable"]
+      else: @["MutableList", "List", "Collection", "Iterable"]
+    of tkMap: @["MutableMap", "Map"]
     of tkInt: @["Int"]
     of tkFloat: @["Double"]
     of tkBool: @["Boolean"]
@@ -636,22 +657,47 @@ proc isVariantOf(name, base: string): bool =
   name == base or (name.len > base.len + 1 and name.startsWith(base & "_") and
                    name[base.len + 1] in {'A'..'Z'})
 
-proc hasCompat(e: Emitter, bases: seq[string]): bool =
+proc hasCompat(e: Emitter, bases: seq[string], arity = -1): bool =
   ## Whether the source language's compat modules declare a fn for any of
-  ## `bases`. Asked before the arguments are read: reading them can leave a
-  ## stub or a note behind that a rewind does not take back.
+  ## `bases` (taking `arity` arguments, if given). Asked before the
+  ## arguments are read: reading them can leave a stub or a note behind that
+  ## a rewind does not take back (`toUpperCase(Locale.ROOT)`).
   let mods = compatModulesOf(e.m.sourceLang)
   for name, f in LibFns:
     if f.isType or f.module notin mods: continue
+    if arity >= 0 and f.params.len != arity: continue
     for base in bases:
       if name.isVariantOf(base): return true
   false
 
-proc compatArgs(e: Emitter, nodes: seq[XLangNode]): seq[Ex] =
-  ## The arguments of a library call, read once. A tuple literal is a list
-  ## here: a library fn takes a sequence (Python's `s.startswith(("a", "b"))`).
-  for n in nodes:
+proc compatExpect(e: Emitter, bases: seq[string], recv: TType, nargs: int): seq[TType] =
+  ## What a method's arguments are expected to be, as far as its receiver
+  ## says: `m.put(k, newMap())` with `m` a `Map[K, Map[A, B]]` takes a
+  ## `Map[A, B]`. Read off the first fn for `bases` that takes the receiver;
+  ## nil where it does not say.
+  let mods = compatModulesOf(e.m.sourceLang)
+  for base in bases:
+    var cands: seq[(int, int, string)]
+    for name, f in LibFns:
+      if f.isType or f.module notin mods or f.params.len != nargs + 1: continue
+      if name.isVariantOf(base): cands.add (mods.find(f.module), f.order, name)
+    cands.sort()
+    for (_, _, name) in cands:
+      let f = LibFns[name]
+      var binds: Table[string, TType]
+      if not unify(libType(f.params[0].typ), recv, f.generics, binds): continue
+      for p in f.params[1 .. ^1]:
+        let t = subst(libType(p.typ), f.generics, binds)
+        result.add(if t.isKnown: t else: nil)
+      return
+
+proc compatArgs(e: Emitter, nodes: seq[XLangNode], expect: seq[TType] = @[]): seq[Ex] =
+  ## The arguments of a library call, read once, each as `expect` says. A
+  ## tuple literal is a list here: a library fn takes a sequence (Python's
+  ## `s.startswith(("a", "b"))`).
+  for i, n in nodes:
     let a = n.argOf
+    let want = if i < expect.len: expect[i] else: nil
     if a.kind == xnkTupleExpr and a.elements.len > 0:
       var parts: seq[string]
       var t: TType = nil
@@ -661,35 +707,76 @@ proc compatArgs(e: Emitter, nodes: seq[XLangNode]): seq[Ex] =
         parts.add e.asPayload(v).code
       result.add ex("[" & parts.join(", ") & "]", seqOf(t), fAtom)
     else:
-      result.add e.expr(a)
+      result.add e.expr(a, want)
 
 proc assignTarget(e: Emitter, lhs: XLangNode): Ex
+proc mapStore(e: Emitter, m, key, value: Ex)
+proc mapTarget(e: Emitter, lhs: XLangNode): Option[(Ex, Ex)]
+
+proc jvPlace(e: Emitter, n: XLangNode): XLangNode =
+  ## `xs.get(i)` / `m.get(k)` read as the place `xs[i]` / `m[k]`, so a
+  ## change to what it holds can be written back; any other node as it is.
+  if n.kind != xnkCallExpr or n.args.len != 1 or n.callee.kind != xnkMemberAccessExpr or
+     n.callee.memberName != "get":
+    return n
+  let saved = e.mark
+  let t = e.expr(n.callee.memberExpr).typ
+  e.rewind saved
+  if t.kind notin {tkSeq, tkMap}: return n
+  XLangNode(kind: xnkIndexExpr, indexExpr: e.jvPlace(n.callee.memberExpr),
+            indexArgs: @[n.args[0].argOf])
+
+proc storeBack(e: Emitter, recvNode: XLangNode, value: Ex, isStmt: bool): Ex =
+  ## A method that changes its receiver: the receiver's place assigned
+  ## `value`, its new value. As a value the call is the receiver (Java's
+  ## `sb.append(a).append(b)`: the inner call has already stored into `sb`,
+  ## so the place is the chain's root). A receiver read out of a collection
+  ## (`m.get(k).add(x)`, `m[k].Add(x)`) is stored back into it: the source
+  ## shares the inner object, Tuck copies it.
+  var root = recvNode
+  while root.kind == xnkCallExpr and root.callee.kind == xnkMemberAccessExpr and
+        root.callee.memberName in e.chainers:
+    root = root.callee.memberExpr
+  let b = if e.m.sourceLang in JvmLangs: e.jvPlace(root) else: root
+  let mt = e.mapTarget(b)
+  if mt.isSome:
+    let (m, k) = mt.get
+    e.mapStore(m, k, value)
+    return (if isStmt: ex("", tVoid) else: value)
+  let place = e.assignTarget(b)
+  e.flush()
+  e.line place.code & " = " & value.code
+  if isStmt: ex("", tVoid) else: place
 
 proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex],
-                recvNode: XLangNode = nil): Option[Ex] =
+                recvNode: XLangNode = nil, isStmt = false): Option[Ex] =
   ## A call to the first compat fn named for `bases` (`str_startswith`, then
-  ## its variants) that takes `args`; none when no module declares one. A fn
-  ## marked `#: mutates` returns its receiver's new value, which is assigned
-  ## to `recvNode`, the receiver's place (none without one).
+  ## its variants) that takes `args`; none when no module declares one. The
+  ## language's own module is asked before one it borrows from (Kotlin's
+  ## `List_remove` before Java's). A fn marked `#: mutates` returns its
+  ## receiver's new value, which is assigned to `recvNode`, the receiver's
+  ## place (none without one); as a value, the call is the receiver if the fn
+  ## is also marked `chains` (StringBuilder's `append`), and no match if not.
   let mods = compatModulesOf(e.m.sourceLang)
   if mods.len == 0: return none(Ex)
   for base in bases:
-    var cands: seq[(int, string)]
+    var cands: seq[(int, int, string)]
     for name, f in LibFns:
       if f.isType or f.module notin mods: continue
-      if name.isVariantOf(base): cands.add (f.order, name)
+      if name.isVariantOf(base): cands.add (mods.find(f.module), f.order, name)
     cands.sort()
     var sameArity = 0
-    for (_, name) in cands:
+    for (_, _, name) in cands:
       if LibFns[name].params.len == args.len: inc sameArity
     var unknown = false
     for a in args:
       if a.typ.isNil or a.typ.kind == tkUnknown: unknown = true
     if unknown and sameArity > 1: continue   # which variant is not known
-    for (_, name) in cands:
+    for (_, _, name) in cands:
       let f = LibFns[name]
       if f.params.len != args.len: continue
-      if "mutates" in f.tags and recvNode.isNil: continue
+      if "mutates" in f.tags and (recvNode.isNil or not (isStmt or "chains" in f.tags)):
+        continue
       var binds: Table[string, TType]
       var ok = true
       for i, p in f.params:
@@ -716,13 +803,12 @@ proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex],
           if t in f.tags: ret.name = t
         if "chars" in f.tags: ret.elem = tChar
       if ret.kind == tkStr and "char" in f.tags: ret = tChar
+      for t in f.tags:
+        if t.startsWith("note:"): e.note t[5 .. ^1].strip
       let call = ex("{" & parts.join(", ") & "} " & name, ret, fCall)
       if "mutates" in f.tags:
         # the receiver is assigned what the call makes of it
-        let place = e.assignTarget(recvNode)
-        e.flush()
-        e.line place.code & " = " & call.code
-        return some(ex("", tVoid))
+        return some(e.storeBack(recvNode, call, isStmt))
       return some(call)
   none(Ex)
 
@@ -2201,60 +2287,24 @@ proc goBuilderCall(e: Emitter, base: XLangNode, recv: Ex, name: string,
 # Map (a Map, in insertion order where a HashMap's is its hashes'). A method
 # that changes its receiver assigns it its new value, as C#'s do.
 
-proc mapStore(e: Emitter, m, key, value: Ex)
 proc mapRead(e: Emitter, m: Ex, key: XLangNode, fn: string, ret: TType): Ex
 
-const JvMutators = ["add", "addAll", "put", "putAll", "remove", "clear", "append",
-                    "insert", "set", "sort", "setLength", "reverse", "deleteCharAt",
-                    "putIfAbsent", "removeAll", "retainAll"]
+const JvMutators = ["set", "pop", "poll", "pollFirst", "pollLast", "removeFirst",
+                    "removeLast"]   # jvMethod's own; javacompat marks the rest
 
 proc isSetType(t: TType): bool = t.kind == tkSeq and t.name in ["set", "sortedset"]
 
-proc mapTarget(e: Emitter, lhs: XLangNode): Option[(Ex, Ex)]
-
-proc jvPlace(e: Emitter, n: XLangNode): XLangNode =
-  ## `xs.get(i)` / `m.get(k)` read as the place `xs[i]` / `m[k]`, so a
-  ## change to what it holds can be written back; any other node as it is.
-  if n.kind != xnkCallExpr or n.args.len != 1 or n.callee.kind != xnkMemberAccessExpr or
-     n.callee.memberName != "get":
-    return n
-  let saved = e.mark
-  let t = e.expr(n.callee.memberExpr).typ
-  e.rewind saved
-  if t.kind notin {tkSeq, tkMap}: return n
-  XLangNode(kind: xnkIndexExpr, indexExpr: e.jvPlace(n.callee.memberExpr),
-            indexArgs: @[n.args[0].argOf])
-
 proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
               args: seq[XLangNode], isStmt: bool): Option[Ex] =
+  ## What of a Java receiver's methods is language rather than library (the
+  ## library is javacompat's): an enum's, `getClass`, `equals` as `==`, an
+  ## element read or store (`xs.get(i)` is the place `xs[i]`), a conversion
+  ## that is the value itself, and what javacompat's fns do not take.
   proc arg(i: int, t: TType = nil): Ex =
     let x = e.expr(args[i].argOf, t)
     if t.isNil: x else: e.coerce(x, t)
-  proc store(value: Ex): Option[Ex] =
-    ## the receiver assigned `value`; as a value, the call is the receiver
-    ## (StringBuilder's `append` returns it). A receiver read out of a
-    ## collection (`m.get(k).put(..)`) is stored back into it: Java shares
-    ## the inner object, Tuck copies it
-    # `s.append(a).append(b)`: the inner call has already stored into `s`
-    # and its value is `s`, so the place is the chain's root receiver
-    var root = base
-    while root.kind == xnkCallExpr and root.callee.kind == xnkMemberAccessExpr and
-          root.callee.memberName in ["append", "insert", "reverse", "deleteCharAt"]:
-      root = root.callee.memberExpr
-    let b = e.jvPlace(root)
-    let mt = e.mapTarget(b)
-    if mt.isSome:
-      let (m, k) = mt.get
-      e.mapStore(m, k, value)
-      return some(if isStmt: ex("", tVoid) else: value)
-    let place = e.assignTarget(b)
-    e.flush()
-    e.line place.code & " = " & value.code
-    some(if isStmt: ex("", tVoid) else: place)
-  proc length(x: Ex): Ex = ex(e.asReceiver(x).code & ".len", tInt, fChain)
-  proc slice(x, lo, hi: Ex): Ex = e.libCall("strSlice", @[x, lo, hi], tStr)
-  proc plus(a, b: Ex): Ex =
-    ex(e.asOperand(a, 1, false).code & " + " & e.asOperand(b, 1, true).code, tInt, fBin, 1)
+  proc same(a, b: Ex): Ex =
+    ex(e.asOperand(a, 0, false).code & " == " & e.asOperand(b, 0, true).code, tBool, fBin, 0)
   if name == "getClass" and args.len == 0:
     # the class as its name: exact while no subclass is involved (`getClass()
     # != o.getClass()` in an `equals` whose `o` is already the class)
@@ -2264,9 +2314,7 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
   if eti != nil and eti.kind == tyEnum:
     case name
     of "equals":
-      if args.len == 1:
-        return some(ex(e.asOperand(recv, 0, false).code & " == " &
-                       e.asOperand(arg(0, recv.typ), 0, true).code, tBool, fBin, 0))
+      if args.len == 1: return some(same(recv, arg(0, recv.typ)))
     of "ordinal", "hashCode":
       if args.len == 0: return some(e.enumCall(eti, "ordinal", recv))
     of "name", "toString":
@@ -2281,125 +2329,29 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
   case recv.typ.kind
   of tkStr:
     case name
-    # StringBuilder: a str that its calls change
     of "append":
-      if args.len == 1: return store(e.concat(@[recv, e.toStr(arg(0))]))
-    of "insert":
-      if args.len == 2:
-        let r = e.hoist(recv)
-        let at = e.hoist(arg(0, tInt))
-        return store(e.concat(@[slice(r, ex("0", tInt), at), e.toStr(arg(1)),
-                                slice(r, at, length(r))]))
-    of "setLength":
-      if args.len == 1: return store(slice(recv, ex("0", tInt), arg(0, tInt)))
-    of "deleteCharAt":
+      # what StringBuilder_append's variants do not take: an object's text
       if args.len == 1:
-        let r = e.hoist(recv)
-        let at = e.hoist(arg(0, tInt))
-        return store(e.concat(@[slice(r, ex("0", tInt), at),
-                                slice(r, plus(at, ex("1", tInt)), length(r))]))
-    of "reverse":
-      if args.len == 0: return store(e.libCall("strReverse", @[recv], tStr))
+        return some(e.storeBack(base, e.concat(@[recv, e.toStr(arg(0))]), isStmt))
     of "toString", "intern", "toCharSequence":
       if args.len == 0: return some(recv)
-    # String
     of "length":
-      if args.len == 0: return some(length(recv))
+      if args.len == 0: return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
     of "isEmpty":
-      if args.len == 0: return some(ex(e.asOperand(recv, 0, false).code & " == \"\"", tBool, fBin, 0))
-    of "isBlank":
-      if args.len == 0:
-        let t = e.libCall("strTrimSpace", @[recv], tStr)
-        return some(ex(e.asOperand(t, 0, false).code & " == \"\"", tBool, fBin, 0))
-    of "substring", "subSequence":
-      if args.len in 1..2:
-        let r = e.hoist(recv)
-        let lo = arg(0, tInt)
-        let hi = if args.len == 2: arg(1, tInt) else: length(r)
-        return some(slice(r, lo, hi))
+      if args.len == 0: return some(same(recv, ex("\"\"", tStr)))
     of "equals", "contentEquals":
+      if args.len == 1: return some(same(recv, e.toStr(arg(0))))
+    of "toUpperCase", "toLowerCase":
+      # `toUpperCase(Locale.ROOT)`: the locale is dropped (ASCII case mapping)
       if args.len == 1:
-        return some(ex(e.asOperand(recv, 0, false).code & " == " &
-                       e.asOperand(e.toStr(arg(0)), 0, true).code, tBool, fBin, 0))
-    of "equalsIgnoreCase":
-      if args.len == 1:
-        let a = e.libCall("strToLower", @[recv], tStr)
-        let b = e.libCall("strToLower", @[arg(0, tStr)], tStr)
-        return some(ex(e.asOperand(a, 0, false).code & " == " & e.asOperand(b, 0, true).code,
-                       tBool, fBin, 0))
-    of "compareTo":
-      if args.len == 1: return some(e.libCall("jvStrCompare", @[recv, arg(0, tStr)], tInt))
-    of "concat":
-      if args.len == 1: return some(e.concat(@[recv, arg(0, tStr)]))
-    of "toCharArray":
-      if args.len == 0: return some(e.libCall("strChars", @[recv], seqOf(tStr)))
-    of "indexOf":
-      if args.len == 2:
-        return some(e.libCall("strIndexFrom", @[recv, e.toStr(arg(0)), arg(1, tInt)], tInt))
-    of "split":
-      if args.len == 1:
-        let sep = arg(0, tStr)
-        if sep.code.len > 2 and sep.code[0] == '"':
-          for c in sep.code[1 .. ^2]:
-            if c in {'\\', '[', '(', '.', '*', '+', '?', '|', '^', '$', '{'}:
-              e.note "`split` with a regular expression read as a literal separator"
-              break
-        return some(e.libCall("jvSplit", @[recv, sep], seqOf(tStr)))
+        return some(e.libCall(if name == "toUpperCase": "strToUpper" else: "strToLower",
+                              @[recv], tStr))
     of "matches", "replaceAll", "replaceFirst":
       e.note "`" & name & "` takes a regular expression: Tuck has none, left pending"
-      return none(Ex)
     else: discard
-    let sig: (string, int, TType) = case name
-      of "contains": ("strContains", 1, tBool)
-      of "startsWith": ("strHasPrefix", 1, tBool)
-      of "endsWith": ("strHasSuffix", 1, tBool)
-      of "indexOf": ("strIndex", 1, tInt)
-      of "lastIndexOf": ("strLastIndex", 1, tInt)
-      of "toUpperCase", "uppercase": ("strToUpper", 0, tStr)
-      of "toLowerCase", "lowercase": ("strToLower", 0, tStr)
-      of "trim", "strip": ("strTrimSpace", 0, tStr)
-      of "replace": ("strReplaceAll", 2, tStr)
-      of "repeat": ("strRepeat", 1, tInt)
-      else: ("", 0, tVoid)
-    # `toUpperCase(Locale.ROOT)`: the locale is dropped (ASCII case mapping)
-    let nargs = if name in ["toUpperCase", "toLowerCase"] and args.len == 1: 0 else: args.len
-    if sig[0].len > 0 and nargs == sig[1]:
-      var xs = @[recv]
-      for i in 0 ..< nargs:
-        xs.add(if sig[0] == "strRepeat": arg(i, tInt) else: e.toStr(arg(i, tStr)))
-      return some(e.libCall(sig[0], xs, if sig[0] == "strRepeat": tStr else: sig[2]))
   of tkSeq:
     let el = recv.typ.elem
     case name
-    of "add", "addLast", "offer", "push":
-      if args.len == 1:
-        let v = arg(0, el)
-        let fn = case recv.typ.name
-                 of "set": "seqAddUnique"
-                 of "sortedset": "seqAddSorted"
-                 else: ""
-        if fn.len > 0: return store(e.libCall(fn, @[recv, v], recv.typ))
-        e.useImport "seq"
-        return store(ex(e.asReceiver(recv).code & ".push {value: " & e.asPayload(v).code & "}",
-                        recv.typ, fChain))
-      if args.len == 2 and not recv.typ.isSetType:
-        return store(e.libCall("seqInsert", @[recv, arg(0, tInt), arg(1, el)], recv.typ))
-    of "addFirst":
-      if args.len == 1:
-        return store(e.libCall("seqInsert", @[recv, ex("0", tInt), arg(0, el)], recv.typ))
-    of "addAll":
-      if args.len == 1:
-        if recv.typ.isSetType:
-          let other = e.hoist(arg(0, recv.typ))
-          let fn = if recv.typ.name == "sortedset": "seqAddSorted" else: "seqAddUnique"
-          let acc = e.temp("items")
-          e.flush()
-          e.line "var " & acc & " = " & e.asPayload(recv).code
-          let it = e.temp("item")
-          e.line "for " & it & " in " & other.code & ":"
-          e.line "  " & acc & " = " & e.libCall(fn, @[ex(acc, recv.typ), ex(it, el)], recv.typ).code
-          return store(ex(acc, recv.typ))
-        return store(e.libCall("seqConcat", @[recv, arg(0, recv.typ)], recv.typ))
     of "get", "elementAt":
       if args.len == 1:
         let i = e.asPayload(arg(0, tInt))
@@ -2415,96 +2367,62 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
           e.flush()
           e.line "var " & acc & " = " & e.asPayload(recv).code
           e.line acc & "[" & i.code & "] = " & v.code
-          return store(ex(acc, recv.typ))
+          return some(e.storeBack(base, ex(acc, recv.typ), isStmt))
         let place = e.assignTarget(b)
         e.flush()
         e.line place.code & "[" & i.code & "] = " & v.code
         return some(ex("", tVoid))
-    of "size", "length", "count":
-      if args.len == 0: return some(length(recv))
-    of "isEmpty":
-      if args.len == 0: return some(ex(length(recv).code & " == 0", tBool, fBin, 0))
-    of "contains":
-      if args.len == 1: return some(e.libCall("seqContains", @[recv, arg(0, el)], tBool))
-    of "indexOf":
-      if args.len == 1: return some(e.libCall("seqIndexOf", @[recv, arg(0, el)], tInt))
-    of "remove":
-      if args.len == 1:
-        let a = arg(0)
-        # List.remove(int) takes an index, Collection.remove(Object) a value
-        if a.typ.kind == tkInt and el.kind != tkInt and not recv.typ.isSetType:
-          return store(e.libCall("seqRemoveAt", @[recv, a], recv.typ))
-        if a.typ.kind == tkInt and el.kind == tkInt and not recv.typ.isSetType:
-          e.note "`remove` of an int list read as remove-at-index (Java's `remove(int)`)"
-          return store(e.libCall("seqRemoveAt", @[recv, a], recv.typ))
-        return store(e.libCall("seqRemove", @[recv, e.coerce(a, el)], recv.typ))
-    of "clear":
-      if args.len == 0: return store(Ex(code: "[]", typ: recv.typ, form: fAtom))
-    of "sort":
-      if args.len == 0 or (args.len == 1 and args[0].argOf.kind == xnkNoneLit):
-        return store(e.libCall("seqSorted", @[recv], recv.typ))
-    of "reverse":
-      if args.len == 0: return store(e.libCall("seqReversed", @[recv], recv.typ))
-    of "subList":
-      if args.len == 2:
-        return some(e.libCall("seqSlice", @[recv, arg(0, tInt), arg(1, tInt)], recv.typ))
-    of "first", "getFirst", "peek", "peekFirst", "element":
-      if args.len == 0: return some(ex(e.asReceiver(recv).code & "[0]", el, fChain))
-    of "last", "getLast", "peekLast":
-      if args.len == 0:
+    of "pop", "poll", "pollFirst", "pollLast", "removeFirst", "removeLast", "remove":
+      # what takes an element out and is it: a Stack's end, a Deque's start
+      # (`remove()` is a Queue's head). A compat fn returns its receiver's
+      # new value only, so the element is read here, then the rest stored
+      if args.len == 0 and not recv.typ.isSetType:
+        let last = name in ["pollLast", "removeLast"] or
+                   (name == "pop" and recv.typ.name == "stack")
         let r = e.hoist(recv)
-        return some(ex(r.code & "[" & r.code & ".len - 1]", el, fChain))
+        let at = if last: r.code & ".len - 1" else: "0"
+        let v = e.hoist(ex(r.code & "[" & at & "]", el, fChain))
+        let rest = if last: e.libCall("seqSlice", @[r, ex("0", tInt), ex(at, tInt, fBin, 1)], recv.typ)
+                   else: e.libCall("seqSlice", @[r, ex("1", tInt), ex(r.code & ".len", tInt, fChain)],
+                                   recv.typ)
+        discard e.storeBack(base, rest, true)
+        if name in ["poll", "pollFirst", "pollLast"]:
+          e.note "`" & name & "` of an empty queue ends the program here: Java's gives null"
+        return some(v)
+    of "sort":
+      # `sort(null)`: the natural order
+      if args.len == 1 and args[0].argOf.kind == xnkNoneLit:
+        return e.compatCall(@["List_sort"], @[recv], base, isStmt)
+    of "size", "length", "count":
+      if args.len == 0: return some(ex(e.asReceiver(recv).code & ".len", tInt, fChain))
+    of "isEmpty":
+      if args.len == 0:
+        return some(ex(e.asReceiver(recv).code & ".len == 0", tBool, fBin, 0))
     of "toArray", "toList", "stream", "boxed", "asList":
       if args.len == 0: return some(recv)
     of "equals":
-      if args.len == 1:
-        return some(ex(e.asOperand(recv, 0, false).code & " == " &
-                       e.asOperand(arg(0, recv.typ), 0, true).code, tBool, fBin, 0))
+      if args.len == 1: return some(same(recv, arg(0, recv.typ)))
     else: discard
   of tkMap:
-    case name
-    of "put":
-      if args.len == 2 and isStmt:
-        let b = e.jvPlace(base)
-        if b.kind == xnkIndexExpr:   # a map held in a collection: stored back
-          return store(e.libCall("mapSet", @[recv, arg(0, recv.typ.key),
-                                             arg(1, recv.typ.elem)], recv.typ))
-        e.mapStore(e.assignTarget(b), arg(0, recv.typ.key), arg(1, recv.typ.elem))
-        return some(ex("", tVoid))
-    of "get":
-      if args.len == 1: return some(e.mapRead(recv, args[0].argOf, "mapGet", recv.typ.elem))
-    of "getOrDefault":
-      if args.len == 2:
-        return some(e.libCall("mapGet", @[recv, arg(0, recv.typ.key), arg(1, recv.typ.elem)],
-                              recv.typ.elem))
-    of "containsKey":
-      if args.len == 1:
-        let i = e.libCall("mapIndex", @[recv, arg(0, recv.typ.key)], tInt)
-        return some(ex(e.hoist(i).code & " >= 0", tBool, fBin, 0))
-    of "containsValue":
-      if args.len == 1:
-        return some(e.libCall("seqContains", @[ex(e.asReceiver(recv).code & ".values",
-                                                  seqOf(recv.typ.elem), fChain),
-                                               arg(0, recv.typ.elem)], tBool))
-    of "remove":
-      if args.len == 1 and isStmt:
-        return store(e.libCall("mapDelete", @[recv, arg(0, recv.typ.key)], recv.typ))
-    of "size":
-      if args.len == 0: return some(ex(e.asReceiver(recv).code & ".keys.len", tInt, fChain))
-    of "isEmpty":
-      if args.len == 0: return some(ex(e.asReceiver(recv).code & ".keys.len == 0", tBool, fBin, 0))
-    of "keySet", "keys":
-      if args.len == 0:
-        e.note "a HashMap's keys are visited in insertion order here, not in Java's hash order"
-        return some(ex(e.asReceiver(recv).code & ".keys", seqOf(recv.typ.key), fChain))
-    of "values":
-      if args.len == 0:
-        return some(ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain))
-    of "clear":
-      if args.len == 0: return store(e.defaultValue(recv.typ))
-    else: discard
+    if name == "get" and args.len == 1:
+      return some(e.mapRead(recv, args[0].argOf, "mapGet", recv.typ.elem))
+    if name == "size" and args.len == 0:
+      return some(ex(e.asReceiver(recv).code & ".keys.len", tInt, fChain))
+    if name == "isEmpty" and args.len == 0:
+      return some(ex(e.asReceiver(recv).code & ".keys.len == 0", tBool, fBin, 0))
   else: discard
   none(Ex)
+
+proc jvNotes(e: Emitter, name: string, args: seq[XLangNode]) =
+  ## What a Java call is read as that its library call does not say:
+  ## `split` takes a regular expression, javacompat a literal separator.
+  if name == "split" and args.len == 1:
+    let a = args[0].argOf
+    if a.kind == xnkStringLit:
+      for c in a.literalValue:
+        if c in {'\\', '[', '(', '.', '*', '+', '?', '|', '^', '$', '{'}:
+          e.note "`split` with a regular expression read as a literal separator"
+          break
 
 proc jvSeqText(e: Emitter, x: Ex): Ex =
   ## A collection's text as Java writes it: `[a, b]`, `{k=v}`.
@@ -2536,26 +2454,7 @@ proc jvQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   let o = (let p = owner.rfind('.'); if p >= 0: owner[p + 1 .. ^1] else: owner)
   case o
   of "Math", "StrictMath":
-    case name
-    of "floor", "ceil":
-      if args.len == 1:
-        return some(e.libCall(if name == "floor": "f64Floor" else: "f64Ceil",
-                              @[arg(0, tFloat)], tFloat))
-    of "round":
-      if args.len == 1:
-        let x = arg(0, tFloat)
-        let f = e.libCall("f64Floor", @[ex(e.asOperand(x, 1, false).code & " + 0.5", tFloat, fBin, 1)], tFloat)
-        return some(ex(e.asReceiver(f).code & " ~int", tInt, fUnary))
-    of "floorDiv", "floorMod":
-      if args.len == 2:
-        let a = e.hoist(arg(0, tInt))
-        let b = e.hoist(arg(1, tInt))
-        e.helper("floorDivInt", "fn floorDivInt({a: int, b: int}) -> int:\n  let q = a /i b\n" &
-                 "  if (a % b != 0) and ((a < 0) != (b < 0)):\n    return q - 1\n  return q")
-        if name == "floorDiv": return some(ex("{a: " & a.code & ", b: " & b.code & "} floorDivInt", tInt, fCall))
-        return some(ex(a.code & " - " & e.asOperand(ex("{a: " & a.code & ", b: " & b.code &
-                       "} floorDivInt", tInt, fCall), 2, true).code & " * " & b.code, tInt, fBin, 1))
-    else: discard
+    # what javacompat's Math_ fns do not declare: the shared numeric set
     return e.mathCall(name, args, expected)
   of "String":
     case name
@@ -2589,40 +2488,17 @@ proc jvQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
       if args.len == 1:
         let x = arg(0)
         if name == "valueOf" and x.typ.kind == tkStr:
-          let r = e.hoist(e.libCall("strAtoi", @[x],
-                                    recordOf(@[(name: "v0", typ: tInt), (name: "v1", typ: tStr)])))
-          return some(ex(r.code & ".v0", tInt, fChain))
+          return e.compatCall(@["Integer_parseInt"], @[x])
         return some(if name == "toString": e.toStr(x) else: x)
-    of "parseInt", "parseLong":
-      if args.len == 1:
-        let r = e.hoist(e.libCall("strAtoi", @[arg(0, tStr)],
-                                  recordOf(@[(name: "v0", typ: tInt), (name: "v1", typ: tStr)])))
-        return some(ex(r.code & ".v0", tInt, fChain))
-    of "compare":
-      if args.len == 2:
-        let a = e.hoist(arg(0, tInt))
-        let b = e.hoist(arg(1, tInt))
-        return some(e.hoist(ex("if " & a.code & " < " & b.code & ": -1 elif " & a.code & " > " &
-                               b.code & ": 1 else: 0", tInt, fIf)))
     of "max", "min", "abs":
       return e.mathCall(name, args, expected)
     else: discard
   of "Double", "Float":
     case name
-    of "compare":
-      if args.len == 2:
-        let a = e.hoist(arg(0, tFloat))
-        let b = e.hoist(arg(1, tFloat))
-        return some(e.hoist(ex("if " & a.code & " < " & b.code & ": -1 elif " & a.code & " > " &
-                               b.code & ": 1 else: 0", tInt, fIf)))
     of "toString", "valueOf":
       if args.len == 1:
         let x = arg(0, tFloat)
         return some(if name == "toString": e.toStr(x) else: x)
-    of "isNaN":
-      if args.len == 1:
-        let x = e.hoist(arg(0, tFloat))
-        return some(ex(x.code & " != " & x.code, tBool, fBin, 0))
     of "max", "min", "abs":
       return e.mathCall(name, args, expected)
     else: discard
@@ -2680,26 +2556,7 @@ proc jvQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
                        e.asOperand(arg(1, a.typ), 0, true).code, tBool, fBin, 0))
     else: discard
   of "Character":
-    case name
-    of "isDigit":
-      if args.len == 1:
-        let c = e.hoist(e.toStr(arg(0)))
-        return some(ex(c.code & " >= \"0\" and " & c.code & " <= \"9\"", tBool, fBin, 0))
-    of "isLetter", "isAlphabetic":
-      if args.len == 1:
-        let c = e.hoist(e.toStr(arg(0)))
-        return some(ex("(" & c.code & " >= \"a\" and " & c.code & " <= \"z\") or (" & c.code &
-                       " >= \"A\" and " & c.code & " <= \"Z\")", tBool, fBin, 0))
-    of "isWhitespace", "isSpaceChar":
-      if args.len == 1:
-        return some(e.libCall("strIsSpace", @[e.toStr(arg(0)), ex("0", tInt)], tBool))
-    of "toUpperCase", "toLowerCase":
-      if args.len == 1:
-        return some(e.libCall(if name == "toUpperCase": "strToUpper" else: "strToLower",
-                              @[e.toStr(arg(0))], tStr))
-    of "toString", "valueOf":
-      if args.len == 1: return some(e.toStr(arg(0)))
-    else: discard
+    if name in ["toString", "valueOf"] and args.len == 1: return some(e.toStr(arg(0)))
   of "System":
     if name == "arraycopy" and args.len == 5:
       let dstNode = args[2].argOf
@@ -3212,7 +3069,8 @@ proc qualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
     of "Double": home = "double"
     of "Boolean": home = "bool"
     else: discard
-  if e.hasCompat(@[home & "_" & name]):
+  if e.m.sourceLang in JvmLangs and home == "StrictMath": home = "Math"
+  if e.hasCompat(@[home & "_" & name], args.len):
     # `Owner.f(...)` is `Owner_f` in the language's compat module
     let saved = e.mark
     let c = e.compatCall(@[home & "_" & name], e.compatArgs(args))
@@ -3387,7 +3245,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       # arguments are read again below
       let saved = e.mark
       let home = freeHome(e.m.sourceLang)
-      if home.len > 0 and e.hasCompat(@[home & "_" & name]):
+      if home.len > 0 and e.hasCompat(@[home & "_" & name], args.len):
         let c = e.compatCall(@[home & "_" & name], e.compatArgs(args))
         if c.isSome: return c.get
         e.rewind saved
@@ -3454,9 +3312,11 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     # the source library's method of a str, list, map...: its compat module's
     var bases: seq[string]
     for k in kindNames(e.m.sourceLang, recv.typ): bases.add k & "_" & name
-    if e.hasCompat(bases):
+    if e.m.sourceLang in JvmLangs: e.jvNotes(name, args)
+    if e.hasCompat(bases, args.len + 1):
       let saved = e.mark
-      let c = e.compatCall(bases, @[recv] & e.compatArgs(args), base)
+      let want = e.compatExpect(bases, recv.typ, args.len)
+      let c = e.compatCall(bases, @[recv] & e.compatArgs(args, want), base, isStmt)
       if c.isSome: return c.get
       e.rewind saved
     if e.m.sourceLang == "go":
@@ -4709,6 +4569,7 @@ proc localDecl(e: Emitter, n: XLangNode) =
   else:
     v = e.defaultValue(if declared.isNil: tUnknown else: declared)
   var t = if declared != nil and declared.isKnown: declared else: v.typ
+  if n.initializer.isSome: t = e.m.withCtorKind(t, n.initializer.get)
   if v.typ.kind == tkVoid:
     e.flush()
     e.line v.code
@@ -4881,7 +4742,11 @@ proc exprStmt(e: Emitter, n: XLangNode) =
     if c.kind == xnkIdentifier and c.identName == "discard" and n.args.len == 0:
       return   # a lowered `pass`
     # list append: `xs.add(v)` → `xs = xs.push {v}`
-    if c.kind == xnkMemberAccessExpr and c.memberName in SeqAppendNames and n.args.len == 1:
+    # (not a Java Deque's `push`, which adds at the start, nor a receiver
+    # read out of a collection, which is stored back: compat's, storeBack)
+    if c.kind == xnkMemberAccessExpr and c.memberName in SeqAppendNames and n.args.len == 1 and
+       not (e.m.sourceLang == "java" and c.memberName == "push") and
+       c.memberExpr.kind != xnkCallExpr:
       let saved = e.mark
       let recv = e.expr(c.memberExpr)
       if recv.typ.kind != tkSeq or recv.typ.name in ["set", "sortedset"]:
@@ -6327,12 +6192,12 @@ proc settleEffects(e: Emitter) =
                 f.io = true   # an implementation must match its contract
                 changed = true
 
-proc compatMutators(lang: string): seq[string] =
-  ## The methods the language's compat modules mark `#: mutates`:
+proc compatMutators(lang: string, tag = "mutates"): seq[string] =
+  ## The methods the language's compat modules mark `#: mutates` (or `tag`):
   ## `List_RemoveAt` → `RemoveAt`.
   let mods = compatModulesOf(lang)
   for name, f in LibFns:
-    if f.isType or f.module notin mods or "mutates" notin f.tags: continue
+    if f.isType or f.module notin mods or tag notin f.tags: continue
     let i = name.find('_')
     if i < 0: continue
     var m = name[i + 1 .. ^1]
@@ -6346,6 +6211,7 @@ proc newEmitter*(m: Model): Emitter =
   result = Emitter(m: m)
   result.mutators = computeMutators(m)
   for n in compatMutators(m.sourceLang): result.mutators.incl n
+  for n in compatMutators(m.sourceLang, "chains"): result.chainers.incl n
   if m.sourceLang == "go":
     # a strings.Builder is a str the call appends to (goBuilderCall)
     for n in ["WriteString", "WriteByte", "WriteRune", "Reset"]: result.mutators.incl n

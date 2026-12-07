@@ -2,11 +2,31 @@
 # program needs it.
 #
 # Imported by the Tuck the XLang transpiler writes; the transpiler copies
-# this file beside its output. Semantics are the source library's.
+# this file beside its output. Semantics are Java's.
+#
+# The transpiler finds a call here by name, as pycompat.tuck's header says:
+# `s.m(args)` is `<kind>_m({recv: s, ...})`, kind the receiver's Java type,
+# most specific first: String, StringBuilder (a str), List, Set, SortedSet
+# (a Seq: a set holds each value once, a SortedSet in order), Collection,
+# Map. `Owner.f(args)` is `Owner_f` (`Math_floorDiv`). Kotlin borrows these
+# after its own (ktcompat).
+#
+# A method that changes its receiver (`#: mutates`) returns the receiver's
+# new value; the call site assigns it back. `chains` marks one whose value
+# is the receiver (StringBuilder's `append`).
+#
+# What Java throws and a translated program does not catch, ends it here:
+# the exception on stderr, exit status 1.
 
+import console
+import sys
 import seq
 import str
 import xlcore
+
+fn throwJv({what: str}) [io]:
+  {text: "Exception in thread \"main\" " + what} printError
+  {code: 1} exit
 
 # --- Java -------------------------------------------------------------------
 # `Double.toString`: the shortest digits, an exponent below 1e-3 or from
@@ -45,3 +65,460 @@ fn jvStrCompare({a: str, b: str}) -> int:
     if x != y:
       return x - y
   return a.len - b.len
+
+
+# --- String ------------------------------------------------------------------
+# `length()`, `size()`, `isEmpty()` are Tuck's own `.len`: the emitter's
+
+fn String_isBlank({recv: str}) -> bool:
+  return ({s: recv} strTrimSpace) == ""
+
+fn String_substring({recv: str, beginIndex: int}) -> str:
+  return {s: recv, lo: beginIndex, hi: recv.len} strSlice
+
+fn String_substring_Range({recv: str, beginIndex: int, endIndex: int}) -> str:
+  return {s: recv, lo: beginIndex, hi: endIndex} strSlice
+
+fn String_subSequence({recv: str, beginIndex: int, endIndex: int}) -> str:
+  return {s: recv, lo: beginIndex, hi: endIndex} strSlice
+
+fn String_concat({recv: str, other: str}) -> str:
+  return recv + other
+
+fn String_equalsIgnoreCase({recv: str, other: str}) -> bool:
+  return ({s: recv} strToLower) == ({s: other} strToLower)
+
+fn String_compareTo({recv: str, other: str}) -> int:
+  return {a: recv, b: other} jvStrCompare
+
+fn String_compareToIgnoreCase({recv: str, other: str}) -> int:
+  let a = {s: recv} strToLower
+  let b = {s: other} strToLower
+  return {a: a, b: b} jvStrCompare
+
+#: chars
+fn String_toCharArray({recv: str}) -> Seq[str]:
+  return {s: recv} strChars
+
+fn String_contains({recv: str, sub: str}) -> bool:
+  return {s: recv, sub: sub} strContains
+
+fn String_startsWith({recv: str, prefix: str}) -> bool:
+  return {s: recv, prefix: prefix} strHasPrefix
+
+fn String_startsWith_At({recv: str, prefix: str, toffset: int}) -> bool:
+  if toffset < 0 or toffset > recv.len:
+    return false
+  return {s: recv, sub: prefix, pos: toffset} strMatchAt
+
+fn String_endsWith({recv: str, suffix: str}) -> bool:
+  return {s: recv, suffix: suffix} strHasSuffix
+
+fn String_indexOf({recv: str, sub: str}) -> int:
+  return {s: recv, sub: sub} strIndex
+
+# `indexOf(int ch)`: a code point
+fn String_indexOf_Code({recv: str, ch: int}) -> int:
+  let sub = {code: ch} strFromRune
+  return {s: recv, sub: sub} strIndex
+
+fn String_indexOf_From({recv: str, sub: str, fromIndex: int}) -> int:
+  return {s: recv, sub: sub, start: fromIndex} strIndexFrom
+
+fn String_lastIndexOf({recv: str, sub: str}) -> int:
+  return {s: recv, sub: sub} strLastIndex
+
+fn String_toUpperCase({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+fn String_toLowerCase({recv: str}) -> str:
+  return {s: recv} strToLower
+
+fn String_trim({recv: str}) -> str:
+  return {s: recv} strTrimSpace
+
+fn String_strip({recv: str}) -> str:
+  return {s: recv} strTrimSpace
+
+fn String_replace({recv: str, target: str, replacement: str}) -> str:
+  return {s: recv, find: target, repl: replacement} strReplaceAll
+
+fn String_repeat({recv: str, count: int}) -> str [io]:
+  if count < 0:
+    {what: "java.lang.IllegalArgumentException: count is negative: " + ({value: count} toStr)} throwJv
+  return {s: recv, count: count} strRepeat
+
+# with a literal separator: a regular expression's metacharacters are not
+# read as such (the transpiler says so where it sees one)
+fn String_split({recv: str, regex: str}) -> Seq[str]:
+  return {s: recv, sep: regex} jvSplit
+
+
+# --- StringBuilder: a str its calls change -----------------------------------
+
+#: mutates, chains
+fn StringBuilder_append_Str({recv: str, s: str}) -> str:
+  return recv + s
+
+#: mutates, chains
+fn StringBuilder_append_Int({recv: str, i: int}) -> str:
+  return recv + ({value: i} toStr)
+
+#: mutates, chains
+fn StringBuilder_append_Float({recv: str, d: f64}) -> str:
+  return recv + ({x: d} jvFloatStr)
+
+#: mutates, chains
+fn StringBuilder_append_Bool({recv: str, b: bool}) -> str:
+  if b:
+    return recv + "true"
+  return recv + "false"
+
+#: mutates, chains
+fn StringBuilder_insert({recv: str, offset: int, s: str}) -> str:
+  let head = {s: recv, lo: 0, hi: offset} strSlice
+  let tail = {s: recv, lo: offset, hi: recv.len} strSlice
+  return head + s + tail
+
+#: mutates, chains
+fn StringBuilder_insert_Int({recv: str, offset: int, i: int}) -> str:
+  let s = {value: i} toStr
+  return {recv: recv, offset: offset, s: s} StringBuilder_insert
+
+#: mutates
+fn StringBuilder_setLength({recv: str, newLength: int}) -> str:
+  if newLength <= recv.len:
+    return {s: recv, lo: 0, hi: newLength} strSlice
+  var out = recv
+  for out.len < newLength:
+    out = out + "\0"
+  return out
+
+#: mutates, chains
+fn StringBuilder_deleteCharAt({recv: str, index: int}) -> str [io]:
+  if index < 0 or index >= recv.len:
+    {what: "java.lang.StringIndexOutOfBoundsException: index " + ({value: index} toStr) + ",length " + ({value: recv.len} toStr)} throwJv
+  let head = {s: recv, lo: 0, hi: index} strSlice
+  let tail = {s: recv, lo: index + 1, hi: recv.len} strSlice
+  return head + tail
+
+#: mutates, chains
+fn StringBuilder_delete({recv: str, start: int, stop: int}) -> str:
+  let hi = if stop > recv.len: recv.len else: stop
+  let head = {s: recv, lo: 0, hi: start} strSlice
+  let tail = {s: recv, lo: hi, hi: recv.len} strSlice
+  return head + tail
+
+#: mutates, chains
+fn StringBuilder_reverse({recv: str}) -> str:
+  return {s: recv} strReverse
+
+
+# --- Collection: a List or a Set ---------------------------------------------
+
+fn Collection_contains[T]({recv: Seq[T], o: T}) -> bool:
+  return {items: recv, value: o} seqContains
+
+fn Collection_containsAll[T]({recv: Seq[T], c: Seq[T]}) -> bool:
+  for x in c:
+    let found = {items: recv, value: x} seqContains
+    if not found:
+      return false
+  return true
+
+#: mutates
+fn Collection_clear[T]({recv: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  return out
+
+#: mutates
+fn Collection_removeAll[T]({recv: Seq[T], c: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in recv:
+    let found = {items: c, value: x} seqContains
+    if not found:
+      out = out.push {value: x}
+  return out
+
+#: mutates
+fn Collection_retainAll[T]({recv: Seq[T], c: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in recv:
+    let found = {items: c, value: x} seqContains
+    if found:
+      out = out.push {value: x}
+  return out
+
+
+# --- List (and Deque, Queue) -------------------------------------------------
+
+#: mutates
+fn List_add[T]({recv: Seq[T], e: T}) -> Seq[T]:
+  return recv.push {value: e}
+
+#: mutates
+fn List_add_At[T]({recv: Seq[T], index: int, element: T}) -> Seq[T]:
+  return {items: recv, index: index, value: element} seqInsert
+
+#: mutates
+fn List_addLast[T]({recv: Seq[T], e: T}) -> Seq[T]:
+  return recv.push {value: e}
+
+#: mutates
+fn List_offer[T]({recv: Seq[T], e: T}) -> Seq[T]:
+  return recv.push {value: e}
+
+#: mutates
+fn List_addFirst[T]({recv: Seq[T], e: T}) -> Seq[T]:
+  return {items: recv, index: 0, value: e} seqInsert
+
+# a Deque's `push` is its `addFirst` (a stack's top is its first element)
+#: mutates
+fn List_push[T]({recv: Seq[T], e: T}) -> Seq[T]:
+  return {items: recv, index: 0, value: e} seqInsert
+
+#: mutates
+fn List_addAll[T]({recv: Seq[T], c: Seq[T]}) -> Seq[T]:
+  return {a: recv, b: c} seqConcat
+
+fn List_indexOf[T]({recv: Seq[T], o: T}) -> int:
+  return {items: recv, value: o} seqIndexOf
+
+fn List_lastIndexOf[T]({recv: Seq[T], o: T}) -> int:
+  var i = recv.len - 1
+  for i >= 0:
+    if recv[i] == o:
+      return i
+    i -= 1
+  return -1
+
+# `remove(int)` takes an index, `remove(Object)` a value: an int argument is
+# an index, as Java's overload resolution picks for an `int`
+#: mutates
+fn List_remove_At[T]({recv: Seq[T], index: int}) -> Seq[T]:
+  return {items: recv, index: index} seqRemoveAt
+
+#: mutates
+fn List_remove[T]({recv: Seq[T], o: T}) -> Seq[T]:
+  return {items: recv, value: o} seqRemove
+
+#: mutates
+fn List_sort[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqSorted
+
+#: mutates
+fn List_reverse[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqReversed
+
+fn List_subList[T]({recv: Seq[T], fromIndex: int, toIndex: int}) -> Seq[T]:
+  return {items: recv, lo: fromIndex, hi: toIndex} seqSlice
+
+fn List_getFirst[T]({recv: Seq[T]}) -> T [io]:
+  if recv.len == 0:
+    {what: "java.util.NoSuchElementException"} throwJv
+  return recv[0]
+
+fn List_getLast[T]({recv: Seq[T]}) -> T [io]:
+  if recv.len == 0:
+    {what: "java.util.NoSuchElementException"} throwJv
+  return recv[recv.len - 1]
+
+fn List_peek[T]({recv: Seq[T]}) -> T:
+  return recv[0]
+
+fn List_peekFirst[T]({recv: Seq[T]}) -> T:
+  return recv[0]
+
+fn List_element[T]({recv: Seq[T]}) -> T [io]:
+  return {recv: recv} List_getFirst
+
+fn List_peekLast[T]({recv: Seq[T]}) -> T:
+  return recv[recv.len - 1]
+
+
+# --- Stack: its top is its last element --------------------------------------
+# (`pop`, which returns the element it takes, is the emitter's)
+
+#: mutates
+fn Stack_push[T]({recv: Seq[T], item: T}) -> Seq[T]:
+  return recv.push {value: item}
+
+fn Stack_peek[T]({recv: Seq[T]}) -> T [io]:
+  if recv.len == 0:
+    {what: "java.util.EmptyStackException"} throwJv
+  return recv[recv.len - 1]
+
+fn Stack_empty[T]({recv: Seq[T]}) -> bool:
+  return recv.len == 0
+
+
+# --- Set, SortedSet ----------------------------------------------------------
+
+#: mutates
+fn Set_add[T]({recv: Seq[T], e: T}) -> Seq[T]:
+  return {items: recv, value: e} seqAddUnique
+
+#: mutates
+fn SortedSet_add[T]({recv: Seq[T], e: T}) -> Seq[T]:
+  return {items: recv, value: e} seqAddSorted
+
+#: mutates
+fn Set_addAll[T]({recv: Seq[T], c: Seq[T]}) -> Seq[T]:
+  var out = recv
+  for x in c:
+    out = {items: out, value: x} seqAddUnique
+  return out
+
+#: mutates
+fn SortedSet_addAll[T]({recv: Seq[T], c: Seq[T]}) -> Seq[T]:
+  var out = recv
+  for x in c:
+    out = {items: out, value: x} seqAddSorted
+  return out
+
+#: mutates
+fn Set_remove[T]({recv: Seq[T], o: T}) -> Seq[T]:
+  return {items: recv, value: o} seqRemove
+
+fn SortedSet_first[T]({recv: Seq[T]}) -> T [io]:
+  return {recv: recv} List_getFirst
+
+fn SortedSet_last[T]({recv: Seq[T]}) -> T [io]:
+  return {recv: recv} List_getLast
+
+
+# --- Map ---------------------------------------------------------------------
+
+#: mutates
+fn Map_put[K, V]({recv: Map[K, V], key: K, value: V}) -> Map[K, V]:
+  return {m: recv, key: key, value: value} mapSet
+
+#: mutates
+fn Map_putIfAbsent[K, V]({recv: Map[K, V], key: K, value: V}) -> Map[K, V]:
+  let i = {m: recv, key: key} mapIndex
+  if i >= 0:
+    return recv
+  return {m: recv, key: key, value: value} mapSet
+
+#: mutates
+fn Map_putAll[K, V]({recv: Map[K, V], m: Map[K, V]}) -> Map[K, V]:
+  var out = recv
+  for i, k in m.keys:
+    out = {m: out, key: k, value: m.values[i]} mapSet
+  return out
+
+fn Map_getOrDefault[K, V]({recv: Map[K, V], key: K, defaultValue: V}) -> V:
+  return {m: recv, key: key, zero: defaultValue} mapGet
+
+fn Map_containsKey[K, V]({recv: Map[K, V], key: K}) -> bool:
+  return ({m: recv, key: key} mapIndex) >= 0
+
+fn Map_containsValue[K, V]({recv: Map[K, V], value: V}) -> bool:
+  return {items: recv.values, value: value} seqContains
+
+#: mutates
+fn Map_remove[K, V]({recv: Map[K, V], key: K}) -> Map[K, V]:
+  return {m: recv, key: key} mapDelete
+
+#: mutates
+fn Map_clear[K, V]({recv: Map[K, V]}) -> Map[K, V]:
+  var keys: Seq[K] = []
+  var values: Seq[V] = []
+  return {keys: keys, values: values}
+
+#: set
+#: note: a HashMap's keys are visited in insertion order here, not in Java's hash order
+fn Map_keySet[K, V]({recv: Map[K, V]}) -> Seq[K]:
+  return recv.keys
+
+fn Map_values[K, V]({recv: Map[K, V]}) -> Seq[V]:
+  return recv.values
+
+
+# --- Math, Integer, Long, Double, Character ----------------------------------
+
+fn Math_floor({a: f64}) -> f64:
+  return {x: a} f64Floor
+
+fn Math_ceil({a: f64}) -> f64:
+  return {x: a} f64Ceil
+
+# `Math.round(double)`: the long nearest, halves up
+fn Math_round({a: f64}) -> int:
+  return ({x: a + 0.5} f64Floor) ~int
+
+fn Math_floorDiv({x: int, y: int}) -> int:
+  let q = x /i y
+  if (x % y != 0) and ((x < 0) != (y < 0)):
+    return q - 1
+  return q
+
+fn Math_floorMod({x: int, y: int}) -> int:
+  let q = {x: x, y: y} Math_floorDiv
+  return x - q * y
+
+fn Integer_parseInt({s: str}) -> int [io]:
+  let r = {s: s} strAtoi
+  if r.v1 != "" or s == "":
+    {what: "java.lang.NumberFormatException: For input string: \"" + s + "\""} throwJv
+  return r.v0
+
+fn Long_parseLong({s: str}) -> int [io]:
+  return {s: s} Integer_parseInt
+
+fn Integer_compare({x: int, y: int}) -> int:
+  if x < y:
+    return -1
+  if x > y:
+    return 1
+  return 0
+
+fn Long_compare({x: int, y: int}) -> int:
+  return {x: x, y: y} Integer_compare
+
+fn Double_compare({d1: f64, d2: f64}) -> int:
+  if d1 < d2:
+    return -1
+  if d1 > d2:
+    return 1
+  return 0
+
+fn Double_isNaN({v: f64}) -> bool:
+  return v != v
+
+fn Double_parseDouble({s: str}) -> f64 [io]:
+  let t = {s: s} strTrimSpace
+  let v = {t: t} parseFloat
+  if not v.ok:
+    {what: "java.lang.NumberFormatException: For input string: \"" + s + "\""} throwJv
+    return 0.0
+  return v.value
+
+fn Character_isDigit({ch: str}) -> bool:
+  return ch >= "0" and ch <= "9"
+
+fn Character_isLetter({ch: str}) -> bool:
+  return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z")
+
+fn Character_isAlphabetic({ch: str}) -> bool:
+  return {ch: ch} Character_isLetter
+
+fn Character_isLetterOrDigit({ch: str}) -> bool:
+  return ({ch: ch} Character_isLetter) or ({ch: ch} Character_isDigit)
+
+fn Character_isUpperCase({ch: str}) -> bool:
+  return ch >= "A" and ch <= "Z"
+
+fn Character_isLowerCase({ch: str}) -> bool:
+  return ch >= "a" and ch <= "z"
+
+fn Character_isWhitespace({ch: str}) -> bool:
+  return {s: ch, index: 0} strIsSpace
+
+#: char
+fn Character_toUpperCase({ch: str}) -> str:
+  return {s: ch} strToUpper
+
+#: char
+fn Character_toLowerCase({ch: str}) -> str:
+  return {s: ch} strToLower

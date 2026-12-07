@@ -251,7 +251,7 @@ public class JavaToXLangParser {
                 importNode.put("isStatic", true);
             }
             if (imp.isAsterisk()) {
-                importNode.put("isWildcard", true);
+                importNode.put("importKind", "ikNamespace");
             }
             importsArray.add(importNode);
         });

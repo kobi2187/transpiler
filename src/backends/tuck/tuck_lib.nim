@@ -13,7 +13,8 @@
 ## a call needs (parameter names and types, the result type, `[io]`) and
 ## copies the modules a translation imports beside the file it writes. So
 ## what a language's std covers is whatever its module declares: adding a fn
-## there is all it takes to map a library call (see `CompatConvention`).
+## there is all it takes to map a library call (the convention is written at
+## the top of pycompat.tuck and javacompat.tuck).
 
 import std/[strutils, tables, os]
 
@@ -31,7 +32,9 @@ type
     tags*: seq[string]         ## `#: set` on the line above: what the result
                                ## is beyond its Tuck type: `set` (each value
                                ## once), `sortedset`, `char` (a str that is a
-                               ## source char), `chars` (a list of them)
+                               ## source char), `chars` (a list of them);
+                               ## `mutates`, `chains`, `note: text` say how
+                               ## the emitter calls it (javacompat's header)
 
 const
   CompatDir = currentSourcePath().parentDir / ".." / ".." / ".." / "compat_libs" / "tuck"
@@ -105,12 +108,45 @@ proc parseHead(module, head: string): (string, LibFn) =
   if rest.startsWith("->"): f.ret = rest[2 .. ^1].strip
   (name, f)
 
+proc moduleClosure(m: string): seq[string] =
+  ## `m` and the compat modules it imports, in turn.
+  var todo = @[m]
+  while todo.len > 0:
+    let x = todo.pop()
+    if x in result: continue
+    result.add x
+    for line in compatSource(x).splitLines:
+      if line.startsWith("import ") and line[7 .. ^1].strip in CompatModules:
+        todo.add line[7 .. ^1].strip
+
+proc nimKey(name: string): string =
+  ## Tuck's Nim backend keeps names as written, and Nim compares them with
+  ## case (but the first letter's) and underscores ignored.
+  name[0] & name[1 .. ^1].replace("_", "").toLowerAscii
+
+proc checkNimNames(lib: Table[string, LibFn]) =
+  ## No two fns one program can see are one name to Nim. A program sees a
+  ## module and what it imports: C#'s `StringBuilder_Append_Str` and Java's
+  ## `StringBuilder_append_Str` never meet.
+  for m in CompatModules:
+    let mods = moduleClosure(m)
+    var seen: Table[string, string]
+    for name, f in lib:
+      if f.isType or f.module notin mods: continue
+      let key = nimKey(name)
+      doAssert key notin seen, "compat fns `" & name & "` and `" & seen.getOrDefault(key) &
+        "` are one name to Nim"
+      seen[key] = name
+
 proc buildLib(): Table[string, LibFn] =
   var order = 0
-  var nimKeys: Table[string, string]
   for i, m in CompatModules:
     var tags: seq[string]
     for line in CompatSources[i].splitLines:
+      if line.startsWith("#: note:"):
+        # what the translation tells its reader where it is used
+        tags.add line[2 .. ^1].strip
+        continue
       if line.startsWith("#:"):
         for t in line[2 .. ^1].split(','): tags.add t.strip
         continue
@@ -120,18 +156,13 @@ proc buildLib(): Table[string, LibFn] =
         f.tags = tags
         inc order
         doAssert name notin result, "compat fn `" & name & "` declared twice"
-        # Tuck's Nim backend keeps names as written, and Nim compares them
-        # with case (but the first letter's) and underscores ignored
-        let key = name[0] & name[1 .. ^1].replace("_", "").toLowerAscii
-        doAssert key notin nimKeys, "compat fns `" & name & "` and `" &
-          nimKeys.getOrDefault(key) & "` are one name to Nim"
-        nimKeys[key] = name
         result[name] = f
       elif line.startsWith("type "):
         var j = 5
         while j < line.len and line[j] in IdentChars: inc j
         result[line[5 ..< j]] = LibFn(module: m, isType: true, head: line)
       if not line.startsWith("#"): tags = @[]
+  checkNimNames(result)
 
 let LibFns*: Table[string, LibFn] = buildLib()
 

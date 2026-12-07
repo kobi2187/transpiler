@@ -186,7 +186,7 @@ class KotlinToXLangParser {
             put("importPath", import.importedFqName?.asString() ?: "")
             import.aliasName?.let { put("importAlias", it) }
             if (import.isAllUnder) {
-                put("isWildcard", true)
+                put("importKind", "ikNamespace")
             }
         }
     }
@@ -1905,7 +1905,7 @@ class KotlinToXLangParser {
             return buildJsonObject {
                 put("kind", "xnkNamedType")
                 put("typeName", "*")
-                put("isWildcard", true)
+                put("importKind", "ikNamespace")
             }
         }
 

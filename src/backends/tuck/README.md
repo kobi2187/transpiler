@@ -53,14 +53,17 @@ file imports Tuck modules that mimic its source language's library. They are
 | `xlcore` | what every source language needs and Tuck's std does not have: byte and rune text, Go-style string functions (`strIndex`, `strSplitAll`, ...), the `Map` type, sequence helpers, wrapping integers, float layout |
 | `pycompat` | Python's builtins (`builtins_sorted`, `builtins_int_Str`, ...) and str/list/dict methods (`str_startswith`, `dict_get_Or`, ...) |
 | `ktcompat` | Kotlin's stdlib: collection conversions and set operations, `joinToString`, `first`/`last`, number and Char conversions, `String.toInt` |
-| `javacompat`, `gocompat`, `cscompat`, `rscompat` | the helpers those languages' mappings call (float and collection text, `String.split`, ...); their method and function mappings are still in the emitter, to be moved here as Python's and Kotlin's were |
+| `javacompat` | Java's String, StringBuilder, List/Deque/Stack, Set/SortedSet, Collection and Map methods, and `Math`/`Integer`/`Long`/`Double`/`Character` statics; Kotlin reaches it after its own |
+| `gocompat` | Go's `strings`, `strconv`, `errors` and `math/bits` |
+| `cscompat` | C#'s string, StringBuilder, List and Dictionary methods, `string.Join`/`IsNullOrEmpty` |
+| `rscompat` | the helpers Rust's mapping calls (radix text, ...); its method and function mappings are still in the emitter, to be moved here as the others' were |
 
 The emitter finds a library call in the language's module by name, so what a
 module declares is what is covered:
 
 | Source | Compat fn |
 |---|---|
-| `x.m(args)` | `<Kind>_m({recv: x, ...})`, Kind the receiver's type as the source spells it (`str`, `list`, `dict` in Python; `String`/`CharSequence`, `Char`, `List`/`Iterable`, `Map`, `Int`, `Double` in Kotlin) |
+| `x.m(args)` | `<Kind>_m({recv: x, ...})`, Kind the receiver's type as the source spells it, most specific first (`str`, `list`, `dict` in Python; `String`/`StringBuilder`, `List`/`Collection`, `SortedSet`/`Set`, `Map` in Java; `MutableList`/`List`/`Collection`/`Iterable`, `Char`, `Int` in Kotlin; `string`, `List`, `Dictionary` in C#) |
 | `Owner.f(args)` | `<Owner>_f` (`dict.fromkeys` → `dict_fromkeys`) |
 | `f(args)` | `builtins_f` (Python), `kotlin_f` (Kotlin) |
 
@@ -68,15 +71,29 @@ Tuck has no overloading: a name's variants are `<name>_<Tag>`, and the first
 in the module whose parameter types take the arguments' types is called
 (`builtins_max_Ints({xs: Seq[int]})` before `builtins_max_Floats`). A str goes
 where a Python fn takes a list as its characters, a dict as its keys; a
-tuple literal goes as a list. A `#:` line above a fn says what its result is
-beyond its Tuck type: `set`, `sortedset`, `char`, `chars`. A fn that raises
-in the source ends the program as an uncaught exception does: the message on
-stderr, exit 1.
+tuple literal goes as a list. An argument is read as the type the receiver
+implies (`m.put(k, newMap())` with `m` a `Map[str, Map[A, B]]` takes a
+`Map[A, B]`). A `#:` line above a fn says what its result is beyond its Tuck
+type (`set`, `sortedset`, `char`, `chars`) and how it is called:
 
-What stays in the emitter is what a library fn cannot do in Tuck:
-comprehensions, Kotlin's lambda operations (`map`, `filter`, `any`...; Tuck
-has no closures), a value `if`/`when`, truthiness, varargs, and a method
-that changes its receiver (an iterator's `next`).
+- `mutates`: the fn returns the receiver's new value, which is assigned back
+  to the receiver's place (`xs = {recv: xs, e: v} List_add`), including a
+  receiver read out of a collection (`m.get(k).add(v)` stores into `m`).
+- `chains`: as a value, the call is the receiver (`sb.append(a).append(b)`).
+  A `mutates` fn without it matches only as a statement.
+- `note: text`: what a reader of the translation is told where it is used.
+
+A fn that raises in the source ends the program as an uncaught exception
+does: the message on stderr, exit 1.
+
+What stays in the emitter is what a library fn cannot do in Tuck, or what is
+the language rather than its library: comprehensions, Kotlin's lambda
+operations (`map`, `filter`, `any`...; Tuck has no closures), a value
+`if`/`when`, truthiness, varargs (`String.join(sep, a, b)`), a method that
+changes its receiver and returns something else (an iterator's `next`, a
+Stack's `pop`), an element read or store (`xs.get(i)` is `xs[i]`), `equals` as
+`==`, `length()`/`size()` as `.len`, an enum's methods, and a conversion that
+is the value's own text (`String.valueOf`, which knows the program's types).
 
 The transpiler writes the modules a file imports beside it (`--stdout`
 leaves that to the caller; `tests/tuck/run.sh` copies them). Two names Nim

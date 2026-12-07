@@ -124,11 +124,11 @@ object LatLong:
 
   fn toString({self: LatLong}) -> str:
     var builder = ""
-    builder = builder + "LatLong [lat="
-    builder = builder + {x: self.lat} jvFloatStr
-    builder = builder + ", lon="
-    builder = builder + {x: self.lon} jvFloatStr
-    builder = builder + "]"
+    builder = {recv: builder, s: "LatLong [lat="} StringBuilder_append_Str
+    builder = {recv: builder, d: self.lat} StringBuilder_append_Float
+    builder = {recv: builder, s: ", lon="} StringBuilder_append_Str
+    builder = {recv: builder, d: self.lon} StringBuilder_append_Float
+    builder = {recv: builder, s: "]"} StringBuilder_append_Str
     return builder
 
   fn equals({self: LatLong, o: LatLong}) -> bool:
@@ -137,16 +137,7 @@ object LatLong:
     if false or ("LatLong" != "LatLong"):
       return false
     let latLong = o
-    let tmp = self.lat
-    let tmp2 = latLong.lat
-    let tmp3 = if tmp < tmp2: -1 elif tmp > tmp2: 1 else: 0
-    var cond = (tmp3 == 0)
-    if cond:
-      let tmp4 = self.lon
-      let tmp5 = latLong.lon
-      let tmp6 = if tmp4 < tmp5: -1 elif tmp4 > tmp5: 1 else: 0
-      cond = (tmp6 == 0)
-    return cond
+    return ({d1: self.lat, d2: latLong.lat} Double_compare == 0) and ({d1: self.lon, d2: latLong.lon} Double_compare == 0)
 
   fn hashCode({self: LatLong}) -> int [io]:
     return 31 * {arg0: self.lat} xDoubleHashCode + {arg0: self.lon} xDoubleHashCode
@@ -219,7 +210,7 @@ fn base32EncodeBase32({i: int}) -> str:
   return {i: i, length: geoHashMaxHashLength} encodeBase32
 
 fn decodeBase32({hash: str}) -> int [io]:
-  let isNegative = {s: hash, prefix: "-"} strHasPrefix
+  let isNegative = {recv: hash, prefix: "-"} String_startsWith
   let startIndex = if isNegative: 1 else: 0
   var base = 1
   var xResult = 0
@@ -248,8 +239,8 @@ fn padLeftWithZerosToLength({s: str, length: int}) -> str:
     let countLocal = length - s.len
     var b = ""
     for i in 0 .. (countLocal - 1):
-      b = b + "0"
-    b = b + s
+      b = {recv: b, s: "0"} StringBuilder_append_Str
+    b = {recv: b, s: s} StringBuilder_append_Str
     return b
   else:
     return s
@@ -261,7 +252,7 @@ fn characters() -> Seq[str]:
   for c in charactersLocal:
     let old = i
     i += 1
-    characterIndexesLocal = {m: characterIndexesLocal, key: c, value: old} mapSet
+    characterIndexesLocal = {recv: characterIndexesLocal, key: c, value: old} Map_put
   return charactersLocal
 
 fn characterIndexes() -> Map[str, int]:
@@ -271,7 +262,7 @@ fn characterIndexes() -> Map[str, int]:
   for c in charactersLocal:
     let old = i
     i += 1
-    characterIndexesLocal = {m: characterIndexesLocal, key: c, value: old} mapSet
+    characterIndexesLocal = {recv: characterIndexesLocal, key: c, value: old} Map_put
   return characterIndexesLocal
 
 fn newCoverage({hashes: Seq[str], ratio: f64}) -> Coverage:
@@ -286,7 +277,7 @@ fn newCoverage1({coverage: CoverageLongs}) -> Coverage [io]:
   self.hashes = []
   for l in coverage.getHashes:
     let tmp = {hash: l} fromLongToString
-    self.hashes = {items: self.hashes, value: tmp} seqAddSorted
+    self.hashes = {recv: self.hashes, e: tmp} SortedSet_add
   return self
 
 fn newCoverageLongs({hashes: Seq[int], countValue: int, ratio: f64}) -> CoverageLongs:
@@ -300,19 +291,19 @@ fn createBorders() -> Map[Direction, Map[Parity, str]]:
   var m = {} createDirectionParityMap
   let tmp: Map[Parity, str] = {keys: [], values: []} Map
   let tmp2 = {m: m, key: Direction.Right, zero: tmp} mapGet
-  let tmp3 = {m: tmp2, key: Parity.Even, value: "bcfguvyz"} mapSet
+  let tmp3 = {recv: tmp2, key: Parity.Even, value: "bcfguvyz"} Map_put
   m = {m: m, key: Direction.Right, value: tmp3} mapSet
   let tmp4: Map[Parity, str] = {keys: [], values: []} Map
   let tmp5 = {m: m, key: Direction.Left, zero: tmp4} mapGet
-  let tmp6 = {m: tmp5, key: Parity.Even, value: "0145hjnp"} mapSet
+  let tmp6 = {recv: tmp5, key: Parity.Even, value: "0145hjnp"} Map_put
   m = {m: m, key: Direction.Left, value: tmp6} mapSet
   let tmp7: Map[Parity, str] = {keys: [], values: []} Map
   let tmp8 = {m: m, key: Direction.Top, zero: tmp7} mapGet
-  let tmp9 = {m: tmp8, key: Parity.Even, value: "prxz"} mapSet
+  let tmp9 = {recv: tmp8, key: Parity.Even, value: "prxz"} Map_put
   m = {m: m, key: Direction.Top, value: tmp9} mapSet
   let tmp10: Map[Parity, str] = {keys: [], values: []} Map
   let tmp11 = {m: m, key: Direction.Bottom, zero: tmp10} mapGet
-  let tmp12 = {m: tmp11, key: Parity.Even, value: "028b"} mapSet
+  let tmp12 = {recv: tmp11, key: Parity.Even, value: "028b"} Map_put
   m = {m: m, key: Direction.Bottom, value: tmp12} mapSet
   let ret = {m: m} addOddParityEntries
   m = ret
@@ -322,19 +313,19 @@ fn createNeighbours() -> Map[Direction, Map[Parity, str]]:
   var m = {} createDirectionParityMap
   let tmp: Map[Parity, str] = {keys: [], values: []} Map
   let tmp2 = {m: m, key: Direction.Right, zero: tmp} mapGet
-  let tmp3 = {m: tmp2, key: Parity.Even, value: "bc01fg45238967deuvhjyznpkmstqrwx"} mapSet
+  let tmp3 = {recv: tmp2, key: Parity.Even, value: "bc01fg45238967deuvhjyznpkmstqrwx"} Map_put
   m = {m: m, key: Direction.Right, value: tmp3} mapSet
   let tmp4: Map[Parity, str] = {keys: [], values: []} Map
   let tmp5 = {m: m, key: Direction.Left, zero: tmp4} mapGet
-  let tmp6 = {m: tmp5, key: Parity.Even, value: "238967debc01fg45kmstqrwxuvhjyznp"} mapSet
+  let tmp6 = {recv: tmp5, key: Parity.Even, value: "238967debc01fg45kmstqrwxuvhjyznp"} Map_put
   m = {m: m, key: Direction.Left, value: tmp6} mapSet
   let tmp7: Map[Parity, str] = {keys: [], values: []} Map
   let tmp8 = {m: m, key: Direction.Top, zero: tmp7} mapGet
-  let tmp9 = {m: tmp8, key: Parity.Even, value: "p0r21436x8zb9dcf5h7kjnmqesgutwvy"} mapSet
+  let tmp9 = {recv: tmp8, key: Parity.Even, value: "p0r21436x8zb9dcf5h7kjnmqesgutwvy"} Map_put
   m = {m: m, key: Direction.Top, value: tmp9} mapSet
   let tmp10: Map[Parity, str] = {keys: [], values: []} Map
   let tmp11 = {m: m, key: Direction.Bottom, zero: tmp10} mapGet
-  let tmp12 = {m: tmp11, key: Parity.Even, value: "14365h7k9dcfesgujnmqp0r2twvyx8zb"} mapSet
+  let tmp12 = {recv: tmp11, key: Parity.Even, value: "14365h7k9dcfesgujnmqp0r2twvyx8zb"} Map_put
   m = {m: m, key: Direction.Bottom, value: tmp12} mapSet
   let ret = {m: m} addOddParityEntries
   m = ret
@@ -343,13 +334,13 @@ fn createNeighbours() -> Map[Direction, Map[Parity, str]]:
 fn createDirectionParityMap() -> Map[Direction, Map[Parity, str]]:
   var m = {} newHashMapDirectionXMapParityStr
   let tmp = {} newHashMapParityStr
-  m = {m: m, key: Direction.Bottom, value: tmp} mapSet
+  m = {recv: m, key: Direction.Bottom, value: tmp} Map_put
   let tmp2 = {} newHashMapParityStr
-  m = {m: m, key: Direction.Top, value: tmp2} mapSet
+  m = {recv: m, key: Direction.Top, value: tmp2} Map_put
   let tmp3 = {} newHashMapParityStr
-  m = {m: m, key: Direction.Left, value: tmp3} mapSet
+  m = {recv: m, key: Direction.Left, value: tmp3} Map_put
   let tmp4 = {} newHashMapParityStr
-  m = {m: m, key: Direction.Right, value: tmp4} mapSet
+  m = {recv: m, key: Direction.Right, value: tmp4} Map_put
   return m
 
 fn addOddParityEntries({m: Map[Direction, Map[Parity, str]]}) -> Map[Direction, Map[Parity, str]]:
@@ -359,28 +350,28 @@ fn addOddParityEntries({m: Map[Direction, Map[Parity, str]]}) -> Map[Direction, 
   let tmp3 = {m: mVar, key: Direction.Left, zero: tmp2} mapGet
   let tmp4 = {m: mVar, key: Direction.Bottom, zero: tmp} mapGet
   let tmp5 = {m: tmp3, key: Parity.Even, zero: ""} mapGet
-  let tmp6 = {m: tmp4, key: Parity.Odd, value: tmp5} mapSet
+  let tmp6 = {recv: tmp4, key: Parity.Odd, value: tmp5} Map_put
   mVar = {m: mVar, key: Direction.Bottom, value: tmp6} mapSet
   let tmp7: Map[Parity, str] = {keys: [], values: []} Map
   let tmp8: Map[Parity, str] = {keys: [], values: []} Map
   let tmp9 = {m: mVar, key: Direction.Right, zero: tmp8} mapGet
   let tmp10 = {m: mVar, key: Direction.Top, zero: tmp7} mapGet
   let tmp11 = {m: tmp9, key: Parity.Even, zero: ""} mapGet
-  let tmp12 = {m: tmp10, key: Parity.Odd, value: tmp11} mapSet
+  let tmp12 = {recv: tmp10, key: Parity.Odd, value: tmp11} Map_put
   mVar = {m: mVar, key: Direction.Top, value: tmp12} mapSet
   let tmp13: Map[Parity, str] = {keys: [], values: []} Map
   let tmp14: Map[Parity, str] = {keys: [], values: []} Map
   let tmp15 = {m: mVar, key: Direction.Bottom, zero: tmp14} mapGet
   let tmp16 = {m: mVar, key: Direction.Left, zero: tmp13} mapGet
   let tmp17 = {m: tmp15, key: Parity.Even, zero: ""} mapGet
-  let tmp18 = {m: tmp16, key: Parity.Odd, value: tmp17} mapSet
+  let tmp18 = {recv: tmp16, key: Parity.Odd, value: tmp17} Map_put
   mVar = {m: mVar, key: Direction.Left, value: tmp18} mapSet
   let tmp19: Map[Parity, str] = {keys: [], values: []} Map
   let tmp20: Map[Parity, str] = {keys: [], values: []} Map
   let tmp21 = {m: mVar, key: Direction.Top, zero: tmp20} mapGet
   let tmp22 = {m: mVar, key: Direction.Right, zero: tmp19} mapGet
   let tmp23 = {m: tmp21, key: Parity.Even, zero: ""} mapGet
-  let tmp24 = {m: tmp22, key: Parity.Odd, value: tmp23} mapSet
+  let tmp24 = {recv: tmp22, key: Parity.Odd, value: tmp23} Map_put
   mVar = {m: mVar, key: Direction.Right, value: tmp24} mapSet
   return mVar
 
@@ -393,20 +384,19 @@ fn adjacentHash({hash: str, direction: Direction}) -> str [io]:
   let source = {s: hash} strToLower
   let lastChar = {s: source, index: source.len - 1} charAt
   let parity = if source.len % 2 == 0: Parity.Even else: Parity.Odd
-  let tmp = source
-  var base = {s: tmp, lo: 0, hi: source.len - 1} strSlice
-  let tmp2 = {} borders
-  let tmp3: Map[Parity, str] = {keys: [], values: []} Map
-  let tmp4 = {m: tmp2, key: direction, zero: tmp3} mapGet
-  let tmp5 = {m: tmp4, key: parity, zero: ""} mapGet
-  if {s: tmp5, sub: lastChar} strIndex != -1:
+  var base = {recv: source, beginIndex: 0, endIndex: source.len - 1} String_substring_Range
+  let tmp = {} borders
+  let tmp2: Map[Parity, str] = {keys: [], values: []} Map
+  let tmp3 = {m: tmp, key: direction, zero: tmp2} mapGet
+  let tmp4 = {m: tmp3, key: parity, zero: ""} mapGet
+  if {recv: tmp4, sub: lastChar} String_indexOf != -1:
     base = {hash: base, direction: direction} adjacentHash
-  let tmp6 = {} geoHashNeighbours
-  let tmp7: Map[Parity, str] = {keys: [], values: []} Map
-  let tmp8 = {m: tmp6, key: direction, zero: tmp7} mapGet
-  let tmp9 = {m: tmp8, key: parity, zero: ""} mapGet
-  let tmp10 = {s: tmp9, sub: lastChar} strIndex
-  return base + {s: geoHashBase32, index: tmp10} charAt
+  let tmp5 = {} geoHashNeighbours
+  let tmp6: Map[Parity, str] = {keys: [], values: []} Map
+  let tmp7 = {m: tmp5, key: direction, zero: tmp6} mapGet
+  let tmp8 = {m: tmp7, key: parity, zero: ""} mapGet
+  let tmp9 = {recv: tmp8, sub: lastChar} String_indexOf
+  return base + {s: geoHashBase32, index: tmp9} charAt
 
 fn adjacentHashAtBorder({hash: str, direction: Direction}) -> str [io]:
   let centre = {geohash: hash} decodeHash
@@ -540,7 +530,7 @@ fn decodeHash({geohash: str}) -> LatLong [io]:
   var i = 0
   for i < geohash.len:
     let c = {s: geohash, index: i} charAt
-    let cd = {s: geoHashBase32, sub: c} strIndex
+    let cd = {recv: geoHashBase32, sub: c} String_indexOf
     for j in 0 .. (5 - 1):
       let tmp = {} bits
       let mask = tmp[j]
@@ -714,11 +704,11 @@ fn geoHashGridAsString2({hash: str, fromRight: int, fromBottom: int, toRight: in
     for rightLocal in fromRight .. toRight:
       var h = {hash: hash, direction: Direction.Right, steps: rightLocal} geoHashAdjacentHash
       h = {hash: h, direction: Direction.Bottom, steps: bottomLocal} geoHashAdjacentHash
-      if {items: highlightThese, value: h} seqContains:
+      if {recv: highlightThese, o: h} Collection_contains:
         h = {s: h} strToUpper
-      s = s + h
-      s = s + " "
-    s = s + "\n"
+      s = {recv: s, s: h} StringBuilder_append_Str
+      s = {recv: s, s: " "} StringBuilder_append_Str
+    s = {recv: s, s: "\n"} StringBuilder_append_Str
   return s
 
 fn to180({d: f64}) -> f64:
@@ -728,8 +718,8 @@ fn to180({d: f64}) -> f64:
     return -tmp2
   else:
     if d > 180.0:
-      let tmp3 = {x: {x: (d + 180.0) /f 360.0} f64Floor + 0.5} f64Floor
-      let n = tmp3 ~int
+      let tmp3 = {a: (d + 180.0) /f 360.0} Math_floor
+      let n = {a: tmp3} Math_round
       return d - n ~f64 * 360.0
     else:
       return d

@@ -308,7 +308,9 @@ const
   SeqNames = ["List", "list", "IList", "ArrayList", "LinkedList",
               "IEnumerable", "ICollection", "IReadOnlyList", "Collection",
               "Array", "seq", "Seq", "Vec", "vector", "Iterable", "Sequence",
-              "MutableList", "Slice", "Span", "ReadOnlySpan", "ImmutableArray"]
+              "MutableList", "Slice", "Span", "ReadOnlySpan", "ImmutableArray",
+              "ArrayDeque", "Deque", "Queue", "Vector"]
+  StackNames = ["Stack"]   # Java's: `push` and `peek` at its end, a Deque's at its start
   OptNames = ["Optional", "Option", "Nullable", "Maybe"]
   SetNames = ["Set", "HashSet", "LinkedHashSet", "MutableSet", "ISet"]
   SortedSetNames = ["TreeSet", "SortedSet", "NavigableSet", "SortedDictionary.Keys"]
@@ -361,6 +363,10 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     return named(m.types[name].name)
   if short in SeqNames:
     return seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+  if short in StackNames and m.sourceLang == "java":
+    result = seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+    result.name = "stack"
+    return
   if short in SetNames or short in SortedSetNames:
     # a Seq that holds each value once (and, sorted, in order): see jvMethod
     result = seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
@@ -863,6 +869,20 @@ proc typeEquals(m: Model, ti: TypeInfo, f: FnInfo, params: seq[XLangNode]) =
      p.paramType.get.kind == xnkNamedType and p.paramType.get.typeName in ["Object", "java.lang.Object"]:
     f.params[0].typ = named(ti.name)
 
+proc withCtorKind*(m: Model, t: TType, init: XLangNode): TType =
+  ## `Set<T> s = new TreeSet<>()`: the interface says what is read, the class
+  ## what each call does (a TreeSet's `add` keeps its order, a Stack's `push`
+  ## is at its end). `t` with the constructed class's kind, where it has one.
+  if t.isNil or t.kind != tkSeq or init.isNil or init.kind != xnkCallExpr or
+     not init.isConstructor or init.callee.kind notin {xnkGenericType, xnkNamedType}:
+    return t
+  let c = m.mapType(init.callee)
+  if c.kind == tkSeq and c.name in ["sortedset", "stack"] and c.name != t.name:
+    result = seqOf(t.elem)
+    result.name = c.name
+  else:
+    result = t
+
 proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
   case mem.kind
   of xnkFieldDecl:
@@ -879,8 +899,9 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
         ti.staticVars.add mem.fieldName
         ti.staticFields.add mem
       return
-    ti.fields.add FieldInfo(src: mem.fieldName, typ: m.mapType(mem.fieldType),
-                            init: if mem.fieldInitializer.isSome: mem.fieldInitializer.get else: nil,
+    let init = if mem.fieldInitializer.isSome: mem.fieldInitializer.get else: nil
+    ti.fields.add FieldInfo(src: mem.fieldName, typ: m.withCtorKind(m.mapType(mem.fieldType), init),
+                            init: init,
                             isChar: mem.fieldType.isCharType)
   of xnkConstDecl:
     if mem.initializer.isSome:
