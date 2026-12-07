@@ -1,0 +1,17 @@
+# cscompat.tuck: C#'s base library, as far as a translated C# program needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are the source library's.
+
+import seq
+import str
+import xlcore
+
+# C#'s `double.ToString()`
+fn csFloatStr({x: f64}) -> str:
+  return {x: x, lo: -4, hi: 17, style: 0} floatLayout
+
+fn csBoolStr({b: bool}) -> str:
+  if b:
+    return "True"
+  return "False"

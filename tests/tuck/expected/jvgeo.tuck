@@ -17,6 +17,11 @@ import seq
 import str
 import sys
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import javacompat
+import xlcore
+
 const geoHashBase32 = "0123456789bcdefghjkmnpqrstuvwxyz"
 const geoHashMaxHashLength = 12
 const geoHashPrecision = 1.0E-12
@@ -786,196 +791,6 @@ fn checkNotNullStrStr({reference: str, errorMessage: str}) -> str [io]:
     {code: 1} exit
   return reference
 
-fn jvFloatStr({x: f64}) -> str:
-  return {x: x, lo: -3, hi: 7, style: 4} floatLayout
-
-fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
-  let s = x.toStr
-  if s == "nan" or s == "-nan":
-    return "NaN"
-  if s == "inf" or s == "-inf":
-    var word = "inf"
-    if style == 0 or style == 4:
-      word = "Infinity"
-    if style == 3:
-      word = "Inf"
-    if s == "-inf":
-      return "-" + word
-    if style == 3:
-      return "+" + word
-    return word
-  let f = {x: x} floatParts
-  let sign = if f.fpNeg: "-" else: ""
-  let ds = f.fpDigits
-  let n = ds.len
-  if n == 0:
-    if style == 2 or style == 4:
-      return sign + "0.0"
-    return sign + "0"
-  let e = f.fpPoint - 1
-  if e < lo or e >= hi:
-    var m = {t: ds, index: 0} charAt
-    if n > 1:
-      m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
-    elif style == 4:
-      m = m + ".0"
-    if style == 4:
-      return sign + m + "E" + e.toStr
-    let ea = if e < 0: 0 - e else: e
-    if style == 0 or style == 3:
-      let pad = if ea < 10: "0" else: ""
-      let es = if e < 0: "-" else: "+"
-      let mark = if style == 0: "E" else: "e"
-      return sign + m + mark + es + pad + ea.toStr
-    return sign + m + "e" + e.toStr
-  let p = f.fpPoint
-  if p <= 0:
-    return sign + "0." + ({n: 0 - p} strZeros) + ds
-  if p >= n:
-    if style == 2 or style == 4:
-      return sign + ds + ({n: p - n} strZeros) + ".0"
-    return sign + ds + ({n: p - n} strZeros)
-  return sign + ({s: ds, lo: 0, hi: p} strSlice) + "." + ({s: ds, lo: p, hi: n} strSlice)
-
-fn floatParts({x: f64}) -> {fpNeg: bool, fpDigits: str, fpPoint: int}:
-  let s = x.toStr
-  var neg = false
-  var digits = ""
-  var before = 0
-  var point = false
-  var exp = 0
-  var expNeg = false
-  var inExp = false
-  for i in 0 .. (s.len - 1):
-    let c = {t: s, index: i} charAt
-    let b = {t: s, index: i} byteAt ^int
-    if inExp:
-      if c == "-":
-        expNeg = true
-      elif b >= 48 and b <= 57:
-        exp = exp * 10 + (b - 48)
-    elif c == "-":
-      neg = true
-    elif c == ".":
-      point = true
-    elif c == "e":
-      inExp = true
-    elif digits == "" and c == "0":
-      if point:
-        before -= 1
-    else:
-      digits = digits + c
-      if not point:
-        before += 1
-  if expNeg:
-    exp = 0 - exp
-  var n = digits.len
-  for n > 0 and ({t: digits, index: n - 1} charAt) == "0":
-    n -= 1
-  let ds = {s: digits, lo: 0, hi: n} strSlice
-  return {fpNeg: neg, fpDigits: ds, fpPoint: before + exp}
-
-fn strSlice({s: str, lo: int, hi: int}) -> str:
-  var bytes: Seq[u8] = []
-  for i in lo .. (hi - 1):
-    let b = {t: s, index: i} byteAt
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn strZeros({n: int}) -> str:
-  var z = ""
-  for k in 0 .. (n - 1):
-    z = z + "0"
-  return z
-
-fn jvSeqStr({parts: Seq[str]}) -> str:
-  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"
-
-fn seqFilled[T]({value: T, count: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in 1 .. count:
-    out = out.push {value: value}
-  return out
-
-fn seqSlice[T]({items: Seq[T], lo: int, hi: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in lo .. (hi - 1):
-    out = out.push {value: items[i]}
-  return out
-
-fn strHasPrefix({s: str, prefix: str}) -> bool:
-  return {s: s, sub: prefix, pos: 0} strMatchAt
-
-fn strMatchAt({s: str, sub: str, pos: int}) -> bool:
-  if pos < 0 or pos + sub.len > s.len:
-    return false
-  for j in 0 .. (sub.len - 1):
-    let a = {t: s, index: pos + j} byteAt
-    let b = {t: sub, index: j} byteAt
-    if a != b:
-      return false
-  return true
-
-fn mapGet[K, V]({m: Map[K, V], key: K, zero: V}) -> V:
-  let i = {m: m, key: key} mapIndex
-  if i < 0:
-    return zero
-  return m.values[i]
-
-fn mapIndex[K, V]({m: Map[K, V], key: K}) -> int:
-  for i, k in m.keys:
-    if k == key:
-      return i
-  return -1
-
-type Map[K, V] = {keys: Seq[K], values: Seq[V]}
-
-fn mapSet[K, V]({m: Map[K, V], key: K, value: V}) -> Map[K, V]:
-  var out = m
-  let i = {m: m, key: key} mapIndex
-  if i >= 0:
-    {items: out.values, index: i, value: value} setAt
-    return out
-  out.keys = out.keys.push {value: key}
-  out.values = out.values.push {value: value}
-  return out
-
-fn seqAddSorted[T]({items: Seq[T], value: T}) -> Seq[T]:
-  var out: Seq[T] = []
-  var placed = false
-  for x in items:
-    if x == value:
-      return items
-    if not placed and value < x:
-      out = out.push {value: value}
-      placed = true
-    out = out.push {value: x}
-  if not placed:
-    out = out.push {value: value}
-  return out
-
-fn seqCopyInto[T]({dst: Seq[T], dp: int, src: Seq[T], sp: int, n: int}) -> Seq[T]:
-  var out = dst
-  for i in 0 .. (n - 1):
-    {items: out, index: dp + i, value: src[sp + i]} setAt
-  return out
-
-fn strToLower({s: str}) -> str:
-  var bytes: Seq[u8] = []
-  for i in 0 .. (s.len - 1):
-    var b = {t: s, index: i} byteAt
-    if b >= 65 and b <= 90:
-      b = b + 32
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn strIndex({s: str, sub: str}) -> int:
-  for i in 0 .. (s.len - sub.len):
-    let found = {s: s, sub: sub, pos: i} strMatchAt
-    if found:
-      return i
-  return -1
-
 fn absF64({x: f64}) -> f64:
   if x < 0.0:
     return 0.0 - x
@@ -985,27 +800,6 @@ fn absInt({x: int}) -> int:
   if x < 0:
     return 0 - x
   return x
-
-fn seqContains[T]({items: Seq[T], value: T}) -> bool:
-  for x in items:
-    if x == value:
-      return true
-  return false
-
-fn strToUpper({s: str}) -> str:
-  var bytes: Seq[u8] = []
-  for i in 0 .. (s.len - 1):
-    var b = {t: s, index: i} byteAt
-    if b >= 97 and b <= 122:
-      b = b - 32
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn f64Floor({x: f64}) -> f64:
-  let t = (x ~int) ~f64
-  if t > x:
-    return t - 1.0
-  return t
 
 # Holes: what this file calls or reads but does not define. Each is
 # a typed stub that checks, builds, and logs when reached.

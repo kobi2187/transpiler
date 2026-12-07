@@ -5,6 +5,10 @@ import console
 import seq
 import str
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 fnsig FnIntAndIntToBool = {v0: int, v1: int} -> bool
 
 object Person:
@@ -113,70 +117,3 @@ fn mainLess2({a: int, b: int, nums: Seq[int], limit: int}) -> bool:
   if db < 0:
     db = -db
   return da < db
-
-fn seqFilled[T]({value: T, count: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in 1 .. count:
-    out = out.push {value: value}
-  return out
-
-fn seqCopy[T]({dst: Seq[T], src: Seq[T]}) -> Seq[T]:
-  var out = dst
-  var i = 0
-  for i < out.len and i < src.len:
-    {items: out, index: i, value: src[i]} setAt
-    i += 1
-  return out
-
-fn seqIota({count: int}) -> Seq[int]:
-  var out: Seq[int] = []
-  for i in 0 .. (count - 1):
-    out = out.push {value: i}
-  return out
-
-fn seqPermute[T]({items: Seq[T], order: Seq[int]}) -> Seq[T]:
-  var out: Seq[T] = []
-  for k in order:
-    out = out.push {value: items[k]}
-  return out
-
-fn fmtSeq[T]({items: Seq[T]}) -> str:
-  var parts: Seq[str] = []
-  for x in items:
-    let text = x.toStr
-    parts = parts.push {value: text}
-  let inner = {parts: parts, sep: " "} joinStr
-  return "[" + inner + "]"
-
-fn strFields({s: str}) -> Seq[str]:
-  var out: Seq[str] = []
-  var start = -1
-  for i in 0 .. (s.len - 1):
-    let space = {s: s, index: i} strIsSpace
-    if space and start >= 0:
-      let word = {s: s, lo: start, hi: i} strSlice
-      out = out.push {value: word}
-      start = -1
-    elif not space and start < 0:
-      start = i
-  if start >= 0:
-    let word = {s: s, lo: start, hi: s.len} strSlice
-    out = out.push {value: word}
-  return out
-
-fn strIsSpace({s: str, index: int}) -> bool:
-  let b = {t: s, index: index} byteAt
-  return b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12
-
-fn strSlice({s: str, lo: int, hi: int}) -> str:
-  var bytes: Seq[u8] = []
-  for i in lo .. (hi - 1):
-    let b = {t: s, index: i} byteAt
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn strRepeat({s: str, count: int}) -> str:
-  var parts: Seq[str] = []
-  for i in 1 .. count:
-    parts = parts.push {value: s}
-  return {parts: parts, sep: ""} joinStr

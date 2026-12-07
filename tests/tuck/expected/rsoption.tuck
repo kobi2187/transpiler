@@ -6,6 +6,10 @@ import seq
 import str
 import sys
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 object Node:
   val: int
   next: int?
@@ -139,14 +143,3 @@ fn main() [io]:
   if tmp10.ok:
     debug4 = "Some(" + tmp10.value.toStr + ")"
   {text: "c " + c.toStr + " " + debug3 + " " + debug4} printLine
-
-fn intMax({a: int, b: int}) -> int:
-  if a > b:
-    return a
-  return b
-
-fn seqSlice[T]({items: Seq[T], lo: int, hi: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in lo .. (hi - 1):
-    out = out.push {value: items[i]}
-  return out

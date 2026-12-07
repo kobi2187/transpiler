@@ -13,6 +13,10 @@ import console
 import seq
 import str
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 object Point:
   x: int
   y: int
@@ -121,41 +125,3 @@ fn main() [io]:
   let lo = results.v0
   let hi = results.v1
   {text: lo.toStr + " " + hi.toStr + " " + a.toStr + " " + b.toStr} printLine
-
-fn mapGet[K, V]({m: Map[K, V], key: K, zero: V}) -> V:
-  let i = {m: m, key: key} mapIndex
-  if i < 0:
-    return zero
-  return m.values[i]
-
-fn mapIndex[K, V]({m: Map[K, V], key: K}) -> int:
-  for i, k in m.keys:
-    if k == key:
-      return i
-  return -1
-
-type Map[K, V] = {keys: Seq[K], values: Seq[V]}
-
-fn mapSet[K, V]({m: Map[K, V], key: K, value: V}) -> Map[K, V]:
-  var out = m
-  let i = {m: m, key: key} mapIndex
-  if i >= 0:
-    {items: out.values, index: i, value: value} setAt
-    return out
-  out.keys = out.keys.push {value: key}
-  out.values = out.values.push {value: value}
-  return out
-
-fn seqFilled[T]({value: T, count: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in 1 .. count:
-    out = out.push {value: value}
-  return out
-
-fn fmtSeq[T]({items: Seq[T]}) -> str:
-  var parts: Seq[str] = []
-  for x in items:
-    let text = x.toStr
-    parts = parts.push {value: text}
-  let inner = {parts: parts, sep: " "} joinStr
-  return "[" + inner + "]"

@@ -358,12 +358,10 @@ proc helper(e: Emitter, name, body: string) =
   if name notin e.helpers: e.helpers[name] = body
 
 proc useLib(e: Emitter, name: string) =
-  ## Write helper `name` (and every helper it calls) into this file.
-  if name in e.helpers: return
+  ## Compat fn or type `name` is called: its module is imported.
   let l = LibFns[name]
-  e.helper(name, l.src)
-  for i in l.imports: e.useImport i
-  for d in l.deps: e.useLib d
+  e.useImport l.module
+  if l.io: e.markIo()
 
 proc libCall(e: Emitter, name: string, args: seq[Ex], ret: TType): Ex =
   ## A call to helper `name`, `args` in its parameter order.
@@ -6537,8 +6535,16 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
     for w in m.warnings: o.add "#   - " & w
     for n in e.notes: o.add "#   - " & n
   o.add ""
-  for i in e.imports.sorted: o.add "import " & i
-  if e.imports.len > 0: o.add ""
+  var std, compat: seq[string]
+  for i in e.imports:
+    if i in CompatModules: compat.add i else: std.add i
+  for i in std.sorted: o.add "import " & i
+  if std.len > 0: o.add ""
+  if compat.len > 0:
+    o.add "# the source language's library, in Tuck (compat_libs/tuck: the"
+    o.add "# transpiler writes these modules beside this file)"
+    for i in compat.sorted: o.add "import " & i
+    o.add ""
   # constants
   var consts: seq[ConstInfo]
   for c in m.consts.values: consts.add c

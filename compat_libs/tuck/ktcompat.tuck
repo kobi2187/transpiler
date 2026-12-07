@@ -1,0 +1,10 @@
+# ktcompat.tuck: Kotlin's standard library, as far as a translated Kotlin
+# program needs it. Kotlin runs on the JVM: what it shares with Java is in
+# javacompat.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are the source library's.
+
+import str
+import seq
+import xlcore

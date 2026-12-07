@@ -5,6 +5,10 @@ import console
 import seq
 import str
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 fn wordCount({text: str}) -> Map[str, int]:
   var counts: Map[str, int] = {keys: [], values: []} Map
   for w in {s: text} strFields:
@@ -69,100 +73,3 @@ fn main() [io]:
 
 fn romans() -> Map[str, int]:
   return {keys: ["I", "V", "X"], values: [1, 5, 10]} Map
-
-type Map[K, V] = {keys: Seq[K], values: Seq[V]}
-
-fn strFields({s: str}) -> Seq[str]:
-  var out: Seq[str] = []
-  var start = -1
-  for i in 0 .. (s.len - 1):
-    let space = {s: s, index: i} strIsSpace
-    if space and start >= 0:
-      let word = {s: s, lo: start, hi: i} strSlice
-      out = out.push {value: word}
-      start = -1
-    elif not space and start < 0:
-      start = i
-  if start >= 0:
-    let word = {s: s, lo: start, hi: s.len} strSlice
-    out = out.push {value: word}
-  return out
-
-fn strIsSpace({s: str, index: int}) -> bool:
-  let b = {t: s, index: index} byteAt
-  return b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12
-
-fn strSlice({s: str, lo: int, hi: int}) -> str:
-  var bytes: Seq[u8] = []
-  for i in lo .. (hi - 1):
-    let b = {t: s, index: i} byteAt
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn strToLower({s: str}) -> str:
-  var bytes: Seq[u8] = []
-  for i in 0 .. (s.len - 1):
-    var b = {t: s, index: i} byteAt
-    if b >= 65 and b <= 90:
-      b = b + 32
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn mapGet[K, V]({m: Map[K, V], key: K, zero: V}) -> V:
-  let i = {m: m, key: key} mapIndex
-  if i < 0:
-    return zero
-  return m.values[i]
-
-fn mapIndex[K, V]({m: Map[K, V], key: K}) -> int:
-  for i, k in m.keys:
-    if k == key:
-      return i
-  return -1
-
-fn mapSet[K, V]({m: Map[K, V], key: K, value: V}) -> Map[K, V]:
-  var out = m
-  let i = {m: m, key: key} mapIndex
-  if i >= 0:
-    {items: out.values, index: i, value: value} setAt
-    return out
-  out.keys = out.keys.push {value: key}
-  out.values = out.values.push {value: value}
-  return out
-
-fn seqSorted[T]({items: Seq[T]}) -> Seq[T]:
-  var out = items
-  for i in 1 .. (out.len - 1):
-    let x = out[i]
-    var j = i - 1
-    for j >= 0 and out[j] > x:
-      {items: out, index: j + 1, value: out[j]} setAt
-      j -= 1
-    {items: out, index: j + 1, value: x} setAt
-  return out
-
-fn mapLookup[K, V]({m: Map[K, V], key: K, zero: V}) -> {v0: V, v1: bool}:
-  let i = {m: m, key: key} mapIndex
-  if i < 0:
-    return {v0: zero, v1: false}
-  return {v0: m.values[i], v1: true}
-
-fn mapDelete[K, V]({m: Map[K, V], key: K}) -> Map[K, V]:
-  let i = {m: m, key: key} mapIndex
-  if i < 0:
-    return m
-  var keys: Seq[K] = []
-  var values: Seq[V] = []
-  for j, k in m.keys:
-    if j != i:
-      keys = keys.push {value: k}
-      values = values.push {value: m.values[j]}
-  return {keys: keys, values: values} Map
-
-fn fmtSeq[T]({items: Seq[T]}) -> str:
-  var parts: Seq[str] = []
-  for x in items:
-    let text = x.toStr
-    parts = parts.push {value: text}
-  let inner = {parts: parts, sep: " "} joinStr
-  return "[" + inner + "]"

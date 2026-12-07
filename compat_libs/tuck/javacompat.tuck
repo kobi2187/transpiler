@@ -1,0 +1,47 @@
+# javacompat.tuck: Java's standard library, as far as a translated Java (or Kotlin)
+# program needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are the source library's.
+
+import seq
+import str
+import xlcore
+
+# --- Java -------------------------------------------------------------------
+# `Double.toString`: the shortest digits, an exponent below 1e-3 or from
+# 1e7 (`1.0E-5`, `1.234E7`), a fraction always (`45.0`)
+fn jvFloatStr({x: f64}) -> str:
+  return {x: x, lo: -3, hi: 7, style: 4} floatLayout
+
+# `AbstractCollection.toString`: `[a, b]`
+fn jvSeqStr({parts: Seq[str]}) -> str:
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"
+
+# `AbstractMap.toString`: `{k=v, k2=v2}`
+fn jvMapStr({keys: Seq[str], vals: Seq[str]}) -> str:
+  var parts: Seq[str] = []
+  for i, k in keys:
+    let part = k + "=" + vals[i]
+    parts = parts.push {value: part}
+  return "{" + ({parts: parts, sep: ", "} joinStr) + "}"
+
+# `String.split(sep)` with a literal separator: trailing empty strings dropped
+fn jvSplit({s: str, sep: str}) -> Seq[str]:
+  let parts = {s: s, sep: sep} strSplit
+  var n = parts.len
+  for n > 0 and parts[n - 1] == "":
+    n -= 1
+  if n == 0 and s == "":
+    return [""]
+  return {items: parts, lo: 0, hi: n} seqSlice
+
+# `String.compareTo`: the first differing char's difference, else the lengths'
+fn jvStrCompare({a: str, b: str}) -> int:
+  let n = if a.len < b.len: a.len else: b.len
+  for i in 0 .. (n - 1):
+    let x = ({t: a, index: i} byteAt) ^int
+    let y = ({t: b, index: i} byteAt) ^int
+    if x != y:
+      return x - y
+  return a.len - b.len

@@ -14,6 +14,10 @@ import seq
 import str
 import sys
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 const optimusDefaultSize = 31
 const optimusModeGmp = "gmp"
 const optimusModeNative = "native"
@@ -79,18 +83,6 @@ fn main() [io]:
     let tmp4 = small.encode {value: i}
     {text: tmp4.toStr + " "} print
   {text: "\n"} print
-
-fn intPow({a: int, n: int}) -> int:
-  var r = 1
-  for k in 1 .. n:
-    r = r * a
-  return r
-
-fn seqContains[T]({items: Seq[T], value: T}) -> bool:
-  for x in items:
-    if x == value:
-      return true
-  return false
 
 # Holes: what this file calls or reads but does not define. Each is
 # a typed stub that checks, builds, and logs when reached.

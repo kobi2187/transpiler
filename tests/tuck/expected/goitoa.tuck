@@ -10,6 +10,10 @@ import seq
 import str
 import sys
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 const fastSmalls = true
 const nSmalls = 100
 const smallsString = "00010203040506070809" + "10111213141516171819" + "20212223242526272829" + "30313233343536373839" + "40414243444546474849" + "50515253545556575859" + "60616263646566676869" + "70717273747576777879" + "80818283848586878889" + "90919293949596979899"
@@ -166,90 +170,3 @@ fn main() [io]:
   let tmp2 = {dst: tmp, i: -77, base: 10} appendInt
   let tmp3 = {dst: [], i: 255, base: 2} appendUint
   {text: {i: -5} itoa + " " + {i: 12345} itoa + " " + {codes: tmp2} strFromBytes + " " + {codes: tmp3} strFromBytes} printLine
-
-fn u64Less({a: int, b: int}) -> bool:
-  return (a ~u64) < (b ~u64)
-
-fn strBytes({s: str}) -> Seq[int]:
-  var out: Seq[int] = []
-  for i in 0 .. (s.len - 1):
-    let b = {t: s, index: i} byteAt ^int
-    out = out.push {value: b}
-  return out
-
-fn seqConcat[T]({a: Seq[T], b: Seq[T]}) -> Seq[T]:
-  var out = a
-  for x in b:
-    out = out.push {value: x}
-  return out
-
-fn strSlice({s: str, lo: int, hi: int}) -> str:
-  var bytes: Seq[u8] = []
-  for i in lo .. (hi - 1):
-    let b = {t: s, index: i} byteAt
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn seqFilled[T]({value: T, count: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in 1 .. count:
-    out = out.push {value: value}
-  return out
-
-fn wrapNeg({a: int}) -> int:
-  let flipped = {a: a} notInt
-  return {a: flipped, b: 1} wrapAdd
-
-fn wrapAdd({a: int, b: int}) -> int:
-  let alo = {a: a, b: 4294967295} andInt
-  let blo = {a: b, b: 4294967295} andInt
-  let ahi = {a: a, by: 32} shiftRightLogicalInt
-  let bhi = {a: b, by: 32} shiftRightLogicalInt
-  let lo = alo + blo
-  let carry = {a: lo, by: 32} shiftRightLogicalInt
-  let hi = {a: ahi + bhi + carry, b: 4294967295} andInt
-  let top = {a: hi, by: 32} shiftLeftInt
-  let low = {a: lo, b: 4294967295} andInt
-  return {a: top, b: low} orInt
-
-fn u64Div({a: int, b: int}) -> int:
-  let q = (a ~u64) /i (b ~u64)
-  return q ~int
-
-fn wrapMul({a: int, b: int}) -> int:
-  let alo = {a: a, b: 4294967295} andInt
-  let blo = {a: b, b: 4294967295} andInt
-  let ahi = {a: a, by: 32} shiftRightLogicalInt
-  let bhi = {a: b, by: 32} shiftRightLogicalInt
-  let low = {x: alo, y: blo} mulLo32
-  let c1 = {x: ahi, y: blo} mulLo32
-  let c2 = {x: alo, y: bhi} mulLo32
-  let cross = {a: c1 + {a: c2, b: 4294967295} andInt, b: 4294967295} andInt
-  let up = {a: cross, by: 32} shiftLeftInt
-  return {a: low, b: up} wrapAdd
-
-fn mulLo32({x: int, y: int}) -> int:
-  let p1 = (x /i 65536) * y
-  let p0 = (x % 65536) * y
-  let up = {a: p1, by: 16} shiftLeftInt
-  return {a: up, b: p0} wrapAdd
-
-fn wrapSub({a: int, b: int}) -> int:
-  let nb = {a: b} wrapNeg
-  return {a: a, b: nb} wrapAdd
-
-fn u64Mod({a: int, b: int}) -> int:
-  let r = (a ~u64) % (b ~u64)
-  return r ~int
-
-fn seqSlice[T]({items: Seq[T], lo: int, hi: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in lo .. (hi - 1):
-    out = out.push {value: items[i]}
-  return out
-
-fn strFromBytes({codes: Seq[int]}) -> str:
-  var bytes: Seq[u8] = []
-  for c in codes:
-    bytes = bytes.push {value: (c % 256) ~u8}
-  return {bytes: bytes} fromBytes

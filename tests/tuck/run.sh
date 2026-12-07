@@ -30,7 +30,8 @@
 #               writes lowering.xljs
 #
 # and runs through four stages, each compared or checked:
-#   1. transpile to Tuck           = expected/NAME.tuck (golden; --bless rewrites)
+#   1. transpile to Tuck           = expected/NAME.tuck (golden; --bless rewrites);
+#      compat_libs/tuck/*.tuck, the modules it may import, go beside it
 #   2. `tuck ch`                   must pass
 #   3. `tuck b`                    must build
 #   4. run the binary              stdout + "exit=N" = expected/NAME.out
@@ -217,6 +218,9 @@ run_case() {
   fi
 
   if [ -z "$TUCK" ]; then skipped "check, build, run"; return; fi
+  # the compat modules it imports (the transpiler writes them beside a file
+  # it writes; --stdout leaves that to its caller)
+  cp "$ROOT"/compat_libs/tuck/*.tuck "$dir/"
 
   # 2. check
   if (cd "$dir" && "$TUCK" ch "$name.tuck") > "$dir/check.log" 2>&1; then

@@ -1,0 +1,17 @@
+# pycompat.tuck: Python's builtins and standard library, as far as a translated Python
+# program needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are the source library's.
+
+import seq
+import str
+import xlcore
+
+# Python's `repr` of a list of strs: `['a', 'b']`
+fn pyReprStrs({items: Seq[str]}) -> str:
+  var parts: Seq[str] = []
+  for x in items:
+    let part = "'" + x + "'"
+    parts = parts.push {value: part}
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"

@@ -6,6 +6,11 @@ import seq
 import str
 import sys
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import rscompat
+import xlcore
+
 type ParseError:
   | Empty
   | BadChar({v0: str})
@@ -250,104 +255,6 @@ fn main() [io]:
   let e4 = value4
   let tmp15 = e4 == {value: 12345, limit: 1000} ParseError.TooBig
   {text: tmp15.toStr} printLine
-
-fn strChars({s: str}) -> Seq[str]:
-  var out: Seq[str] = []
-  let codes = {s: s} strRuneCodes
-  for c in codes:
-    let one = {code: c} strFromRune
-    out = out.push {value: one}
-  return out
-
-fn strRuneCodes({s: str}) -> Seq[int]:
-  var out: Seq[int] = []
-  let runes = {s: s} strRunes
-  for r in runes:
-    out = out.push {value: r.runeCode}
-  return out
-
-fn strRunes({s: str}) -> Seq[{runeAt: int, runeCode: int}]:
-  var out: Seq[{runeAt: int, runeCode: int}] = []
-  var i = 0
-  for i < s.len:
-    let r = {s: s, at: i} strDecodeRune
-    out = out.push {value: {runeAt: i, runeCode: r.runeCode}}
-    i += r.runeLen
-  return out
-
-fn strDecodeRune({s: str, at: int}) -> {runeCode: int, runeLen: int}:
-  let n = s.len - at
-  let b0 = {t: s, index: at} byteAt ^int
-  if b0 < 128:
-    return {runeCode: b0, runeLen: 1}
-  if b0 < 194 or b0 > 244:
-    return {runeCode: 65533, runeLen: 1}
-  var lo = 128
-  var hi = 191
-  if b0 == 224:
-    lo = 160
-  elif b0 == 237:
-    hi = 159
-  elif b0 == 240:
-    lo = 144
-  elif b0 == 244:
-    hi = 143
-  if n < 2:
-    return {runeCode: 65533, runeLen: 1}
-  let b1 = {t: s, index: at + 1} byteAt ^int
-  if b1 < lo or b1 > hi:
-    return {runeCode: 65533, runeLen: 1}
-  if b0 < 224:
-    return {runeCode: (b0 % 32) * 64 + b1 % 64, runeLen: 2}
-  if n < 3:
-    return {runeCode: 65533, runeLen: 1}
-  let b2 = {t: s, index: at + 2} byteAt ^int
-  if b2 < 128 or b2 > 191:
-    return {runeCode: 65533, runeLen: 1}
-  if b0 < 240:
-    return {runeCode: (b0 % 16) * 4096 + (b1 % 64) * 64 + b2 % 64, runeLen: 3}
-  if n < 4:
-    return {runeCode: 65533, runeLen: 1}
-  let b3 = {t: s, index: at + 3} byteAt ^int
-  if b3 < 128 or b3 > 191:
-    return {runeCode: 65533, runeLen: 1}
-  return {runeCode: (b0 % 8) * 262144 + (b1 % 64) * 4096 + (b2 % 64) * 64 + b3 % 64, runeLen: 4}
-
-fn strFromRune({code: int}) -> str:
-  var bytes: Seq[u8] = []
-  var code = code
-  if code < 0 or code > 1114111 or (code >= 55296 and code <= 57343):
-    code = 65533
-  if code < 128:
-    bytes = bytes.push {value: code ~u8}
-  elif code < 2048:
-    bytes = bytes.push {value: (192 + code /i 64) ~u8}
-    bytes = bytes.push {value: (128 + code % 64) ~u8}
-  elif code < 65536:
-    bytes = bytes.push {value: (224 + code /i 4096) ~u8}
-    bytes = bytes.push {value: (128 + (code /i 64) % 64) ~u8}
-    bytes = bytes.push {value: (128 + code % 64) ~u8}
-  else:
-    bytes = bytes.push {value: (240 + code /i 262144) ~u8}
-    bytes = bytes.push {value: (128 + (code /i 4096) % 64) ~u8}
-    bytes = bytes.push {value: (128 + (code /i 64) % 64) ~u8}
-    bytes = bytes.push {value: (128 + code % 64) ~u8}
-  return {bytes: bytes} fromBytes
-
-fn rsDebugCharText({s: str}) -> str:
-  if s == "'":
-    return "'\\''"
-  elif s == "\\":
-    return "'\\\\'"
-  elif s == "\n":
-    return "'\\n'"
-  elif s == "\t":
-    return "'\\t'"
-  elif s == "\r":
-    return "'\\r'"
-  elif s == "\0":
-    return "'\\0'"
-  return "'" + s + "'"
 
 fn debugParseError({v: ParseError}) -> str:
   match v:

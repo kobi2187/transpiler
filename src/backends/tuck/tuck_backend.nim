@@ -7,7 +7,7 @@
 import std/os
 import ../../core/xlangtypes
 import ../nim/naming_conventions   # getOutputFileName: shared output layout
-import tuck_names, tuck_model, tuck_emit
+import tuck_names, tuck_model, tuck_emit, tuck_lib
 
 export tuck_names.TuckKeywords, tuck_names.TuckHostKeywords
 
@@ -30,9 +30,12 @@ proc tuckOutputPath*(ast: XLangNode, inputFile, outputDir, inputRoot: string,
 
 proc writeTuck*(code: string, path: string, useStdout, verbose: bool) =
   if useStdout:
+    # the compat modules it imports are compat_libs/tuck/*.tuck: whoever
+    # builds it puts them beside it
     stdout.write code
     return
   let dir = path.parentDir
   if dir.len > 0 and not dirExists(dir): createDir(dir)
   writeFile(path, code)
+  writeCompatModules(code, if dir.len > 0: dir else: ".")
   if verbose: echo "✓ Tuck code written to: ", path

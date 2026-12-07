@@ -1,0 +1,12 @@
+# gocompat.tuck: Go's standard library, as far as a translated Go program needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are the source library's.
+
+import seq
+import str
+import xlcore
+
+# Go's `%v` and `%g` of a float64 (and `fmt.Println`'s)
+fn goFloatStr({x: f64}) -> str:
+  return {x: x, lo: -4, hi: 6, style: 3} floatLayout

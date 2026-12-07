@@ -8,6 +8,10 @@ import console
 import seq
 import str
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 object Lazybuf:
   s: str
   buf: Seq[int]
@@ -140,58 +144,3 @@ fn main() [io]:
   let parts = ["x", "y", "z"]
   let tmp2 = {elem: parts} join
   {text: tmp2} printLine
-
-fn strLastIndexByte({s: str, b: int}) -> int:
-  var i = s.len - 1
-  for i >= 0:
-    let c = {t: s, index: i} byteAt ^int
-    if c == b:
-      return i
-    i -= 1
-  return -1
-
-fn strSlice({s: str, lo: int, hi: int}) -> str:
-  var bytes: Seq[u8] = []
-  for i in lo .. (hi - 1):
-    let b = {t: s, index: i} byteAt
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn strBytes({s: str}) -> Seq[int]:
-  var out: Seq[int] = []
-  for i in 0 .. (s.len - 1):
-    let b = {t: s, index: i} byteAt ^int
-    out = out.push {value: b}
-  return out
-
-fn seqConcat[T]({a: Seq[T], b: Seq[T]}) -> Seq[T]:
-  var out = a
-  for x in b:
-    out = out.push {value: x}
-  return out
-
-fn strFromBytes({codes: Seq[int]}) -> str:
-  var bytes: Seq[u8] = []
-  for c in codes:
-    bytes = bytes.push {value: (c % 256) ~u8}
-  return {bytes: bytes} fromBytes
-
-fn seqFilled[T]({value: T, count: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in 1 .. count:
-    out = out.push {value: value}
-  return out
-
-fn seqCopy[T]({dst: Seq[T], src: Seq[T]}) -> Seq[T]:
-  var out = dst
-  var i = 0
-  for i < out.len and i < src.len:
-    {items: out, index: i, value: src[i]} setAt
-    i += 1
-  return out
-
-fn seqSlice[T]({items: Seq[T], lo: int, hi: int}) -> Seq[T]:
-  var out: Seq[T] = []
-  for i in lo .. (hi - 1):
-    out = out.push {value: items[i]}
-  return out

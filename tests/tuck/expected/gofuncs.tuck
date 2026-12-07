@@ -5,6 +5,10 @@ import console
 import seq
 import str
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import xlcore
+
 fnsig FnStrToBool = {v0: str} -> bool
 fnsig FnIntAndIntToInt = {v0: int, v1: int} -> int
 fnsig FnStrToStr = {v0: str} -> str
@@ -77,33 +81,3 @@ fn mainFn2({s: str}) -> str:
 
 fn mainFn3({s: str}) -> bool:
   return {s: s, prefix: "go"} strHasPrefix
-
-fn strToUpper({s: str}) -> str:
-  var bytes: Seq[u8] = []
-  for i in 0 .. (s.len - 1):
-    var b = {t: s, index: i} byteAt
-    if b >= 97 and b <= 122:
-      b = b - 32
-    bytes = bytes.push {value: b}
-  return {bytes: bytes} fromBytes
-
-fn fmtSeq[T]({items: Seq[T]}) -> str:
-  var parts: Seq[str] = []
-  for x in items:
-    let text = x.toStr
-    parts = parts.push {value: text}
-  let inner = {parts: parts, sep: " "} joinStr
-  return "[" + inner + "]"
-
-fn strHasPrefix({s: str, prefix: str}) -> bool:
-  return {s: s, sub: prefix, pos: 0} strMatchAt
-
-fn strMatchAt({s: str, sub: str, pos: int}) -> bool:
-  if pos < 0 or pos + sub.len > s.len:
-    return false
-  for j in 0 .. (sub.len - 1):
-    let a = {t: s, index: pos + j} byteAt
-    let b = {t: sub, index: j} byteAt
-    if a != b:
-      return false
-  return true
