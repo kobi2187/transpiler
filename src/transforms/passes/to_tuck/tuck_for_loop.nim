@@ -139,6 +139,12 @@ proc withStepBeforeContinue(n: XLangNode, step: XLangNode): XLangNode =
                             defaultBody: withStepBeforeContinue(c.defaultBody, step))
       else: cases.add c
     XLangNode(kind: xnkSwitchStmt, switchExpr: n.switchExpr, switchCases: cases)
+  of xnkMatchStmt:
+    var arms: seq[XLangNode]
+    for a in n.matchArms:
+      arms.add XLangNode(kind: xnkMatchArm, armPattern: a.armPattern, armGuard: a.armGuard,
+                         armBody: withStepBeforeContinue(a.armBody, step))
+    XLangNode(kind: xnkMatchStmt, matchSubject: n.matchSubject, matchArms: arms)
   of xnkTryStmt:
     XLangNode(kind: xnkTryStmt, tryBody: withStepBeforeContinue(n.tryBody, step),
               catchClauses: n.catchClauses, finallyClause: n.finallyClause)

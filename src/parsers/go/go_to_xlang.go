@@ -529,20 +529,20 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		}, stats)
 
 	case *ast.DeferStmt:
-		stats.Constructs["xnkDeferStmt"]++
+		// Go's defer runs at function exit, last first, with its arguments
+		// evaluated where the defer stands: not a scope-exit xnkDeferStmt
+		stats.Constructs["xnkExternal_GoDefer"]++
 		return map[string]interface{}{
-			"kind":       "xnkDeferStmt",
-			"staticBody": convertToXLang(n.Call, stats),
+			"kind":           "xnkExternal_GoDefer",
+			"extGoDeferCall": convertToXLang(n.Call, stats),
 		}
 
 	case *ast.GoStmt:
-		// Go statement - mark as goroutine via metadata
-		stats.Constructs["xnkCallExpr(goroutine)"]++
-		callExpr := convertToXLang(n.Call, stats)
-		if callExpr != nil {
-			callExpr["isGoroutine"] = true
+		stats.Constructs["xnkExternal_Goroutine"]++
+		return map[string]interface{}{
+			"kind":             "xnkExternal_Goroutine",
+			"extGoroutineCall": convertToXLang(n.Call, stats),
 		}
-		return callExpr
 
 	case *ast.ExprStmt:
 		// Expression as statement
@@ -1675,7 +1675,7 @@ func convertTypeSwitchCase(clause *ast.CaseClause, stats *Statistics) map[string
 	if len(types) == 0 {
 		return map[string]interface{}{
 			"kind":             "xnkExternal_GoTypeCase",
-			"extTypeCaseTypes": nil,
+			"extTypeCaseTypes": []interface{}{},
 			"extTypeCaseBody": map[string]interface{}{
 				"kind":      "xnkBlockStmt",
 				"blockBody": body,

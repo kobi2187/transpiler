@@ -198,7 +198,15 @@ type
     init*: XLangNode        ## nil when the field has no initializer
 
   TypeKind* = enum
-    tyObject, tyInterface, tyEnum
+    tyObject, tyInterface, tyEnum, tySum
+
+  VariantInfo* = object
+    ## One variant of a sum type. Its payload is a record: a tuple variant's
+    ## positional fields are named `v0`, `v1`, ... (`src` "0", "1", ...).
+    src*: string
+    name*: string
+    fields*: seq[FieldInfo]
+    isTuple*: bool
 
   TypeInfo* = ref object
     src*: string
@@ -213,6 +221,8 @@ type
     parent*: TypeInfo             ## the base class, if it is one we know
     ifaces*: seq[TypeInfo]        ## interfaces satisfied (declared, inherited or structural)
     enumMembers*: seq[tuple[src, name: string]]
+    variants*: seq[VariantInfo]   ## tySum: in declaration order
+    genericParams*: seq[string]   ## tySum: type parameters, as written
     staticVars*: seq[string]      ## mutable statics: unsupported, reported
     flattened: bool
 
@@ -419,6 +429,13 @@ proc userType*(m: Model, t: TType): TypeInfo =
 # Member lookup
 # =============================================================================
 
+proc findVariant*(ti: TypeInfo, src: string): int =
+  ## The index of the sum variant named `src`, or -1.
+  if ti.isNil: return -1
+  for i, v in ti.variants:
+    if v.src == src: return i
+  -1
+
 proc findField*(ti: TypeInfo, src: string): int =
   ## Index of field `src` (source name, case-sensitive then -insensitive), or -1.
   if ti.isNil: return -1
@@ -517,6 +534,8 @@ proc declareTypes(m: Model, decls: seq[XLangNode]) =
       discard
     of xnkEnumDecl:
       m.declareType(d, tyEnum, d.enumName)
+    of xnkSumTypeDecl:
+      m.declareType(d, tySum, d.sumName)
     of xnkTypeAlias:
       m.aliases[d.aliasName] = d.aliasTarget
     of xnkTypeDecl:
@@ -719,6 +738,18 @@ proc collectType(m: Model, d: XLangNode, src: string) =
     for em in d.enumMembers:
       if em.kind == xnkEnumMember:
         ti.enumMembers.add (em.enumMemberName, names.fresh(enumMemberName(em.enumMemberName)))
+  of xnkSumTypeDecl:
+    for g in d.sumGenericParams:
+      if g.kind == xnkGenericParameter: ti.genericParams.add g.genericParamName
+    var names: NameSet
+    for v in d.sumVariants:
+      if v.kind != xnkSumVariant: continue
+      var vi = VariantInfo(src: v.variantName, isTuple: v.variantIsTuple,
+                           name: names.fresh(typeName(v.variantName)))
+      for f in v.variantFields:
+        if f.kind == xnkFieldDecl:
+          vi.fields.add FieldInfo(src: f.fieldName, typ: m.mapType(f.fieldType))
+      ti.variants.add vi
   else: discard
 
 proc addFreeFn(m: Model, f: FnInfo) =
@@ -733,6 +764,7 @@ proc collectDecls(m: Model, decls: seq[XLangNode]) =
       m.collectType(d, d.typeNameDecl)
     of xnkExternal_Interface: m.collectType(d, d.extInterfaceName)
     of xnkEnumDecl: m.collectType(d, d.enumName)
+    of xnkSumTypeDecl: m.collectType(d, d.sumName)
     of xnkFuncDecl:
       m.addFreeFn m.newFn(fkFree, nil, d.funcName, m.paramsOf(d.params, false),
                           m.retOf(d.returnType), d.body, d)
@@ -1039,7 +1071,7 @@ proc flatten(m: Model, ti: TypeInfo, depth = 0) =
           if not dup: inheritedMethods.add bm.copyFn(ti)
       elif b notin ti.ifaces:
         ti.ifaces.add b
-    of tyEnum: discard
+    of tyEnum, tySum: discard
   ti.fields = inheritedFields & ti.fields
   ti.methods = inheritedMethods & ti.methods
 
@@ -1128,6 +1160,21 @@ proc assignNames(m: Model) =
       var base = valueName(fld.src)
       if base in m.taken: base = base & "Value"
       fld.name = members.fresh(base)
+    # a payload field is named per variant (a positional one `v0`, `v1`,
+    # ...), but within one sum a name keeps one type: Tuck's recursive-sum
+    # lowering takes a field name for a handle in every variant once one
+    # variant's field of that name recurs, and its build then fails
+    var typeOfName: Table[string, string]
+    for v in ti.variants.mitems:
+      var payload: NameSet
+      for fld in v.fields.mitems:
+        var base = if v.isTuple: "v" & fld.src else: valueName(fld.src)
+        if base in m.taken: base = base & "Value"
+        let ts = $fld.typ
+        if base in typeOfName and typeOfName[base] != ts:
+          base = base & typeName(ts.replace("[", "").replace("]", "").replace(", ", ""))
+        fld.name = payload.fresh(base)
+        if fld.name notin typeOfName: typeOfName[fld.name] = ts
     var counts: CountTable[string]
     for f in ti.methods:
       counts.inc f.src

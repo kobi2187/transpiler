@@ -200,6 +200,16 @@ type
     # Legacy (deprecated - renamed to *Literal):
     xnkListExpr, xnkSetExpr, xnkDictExpr, xnkArrayLit
 
+    # Sum types and pattern matching (Rust's enums and `match`; Swift's and
+    # the ML family's alike). A target without sums lowers them; one with
+    # them (Tuck) maps them directly.
+    xnkSumTypeDecl, xnkSumVariant
+    xnkMatchStmt, xnkMatchArm
+    # Patterns. A literal or a range (`1 .. 5`, a `range` binary) is an
+    # ordinary expression node in pattern position.
+    xnkWildcardPattern, xnkBindingPattern, xnkVariantPattern, xnkFieldPattern,
+    xnkTuplePattern, xnkOrPattern
+
     # ==========================================================================
     # External/Source-Specific Kinds (xnkExternal_*)
     # ==========================================================================
@@ -397,6 +407,47 @@ type
       ifBody*: XLangNode
       elifBranches*: seq[tuple[condition: XLangNode, body: XLangNode]]
       elseBody*: Option[XLangNode]
+    of xnkSumTypeDecl:
+      sumName*: string
+      sumGenericParams*: seq[XLangNode]
+      sumVariants*: seq[XLangNode]       # xnkSumVariant, in declaration order
+      sumIsPublic*: bool
+    of xnkSumVariant:
+      variantName*: string
+      variantFields*: seq[XLangNode]     # xnkFieldDecl; none for a unit variant.
+                                         # A positional field is named by its
+                                         # index ("0", "1", ...), as `.0` reads it
+      variantIsTuple*: bool              # `Circle(f64)`, not `Rect { w: f64 }`
+    of xnkMatchStmt:
+      ## The first arm whose pattern matches (and whose guard holds) runs; no
+      ## fallthrough. A `break` or `continue` in an arm is the enclosing
+      ## loop's, unlike in a C switch. Source languages make it exhaustive.
+      matchSubject*: XLangNode
+      matchArms*: seq[XLangNode]         # xnkMatchArm, tried in order
+    of xnkMatchArm:
+      armPattern*: XLangNode
+      armGuard*: Option[XLangNode]       # `if cond` after the pattern
+      armBody*: XLangNode
+    of xnkWildcardPattern:
+      discard
+    of xnkBindingPattern:
+      bindName*: string                  # matches anything, bound to the name
+      bindSubpattern*: Option[XLangNode] # `name @ pattern`: must also match
+    of xnkVariantPattern:
+      ## A path: a variant (`Shape::Circle(r)`, `Rect { w, .. }`, `None`), or,
+      ## with no sub-patterns, a constant the subject must equal.
+      patTypeName*: string               # the sum type as written; "" if bare
+      patVariantName*: string
+      patPositional*: seq[XLangNode]     # a tuple variant's sub-patterns
+      patNamed*: seq[XLangNode]          # xnkFieldPattern
+      patHasRest*: bool                  # `..`: the other fields match anything
+    of xnkFieldPattern:
+      fieldPatName*: string
+      fieldPatPattern*: XLangNode
+    of xnkTuplePattern:
+      tuplePatElements*: seq[XLangNode]
+    of xnkOrPattern:
+      orAlternatives*: seq[XLangNode]    # matches when any one does
     of xnkSwitchStmt:
       switchExpr*: XLangNode
       switchCases*: seq[XLangNode]       # Contains xnkCaseClause and xnkDefaultClause nodes
@@ -1169,6 +1220,18 @@ proc `$`*(node: XLangNode): string =
     result &= "(" & node.typeNameDecl & ")"
   of xnkEnumDecl:
     result &= "(" & node.enumName & ")"
+  of xnkSumTypeDecl:
+    result &= "(" & node.sumName & ")"
+  of xnkSumVariant:
+    result &= "(" & node.variantName & ")"
+  of xnkBindingPattern:
+    result &= "(" & node.bindName & ")"
+  of xnkVariantPattern:
+    result &= "(" & node.patVariantName & ")"
+  of xnkFieldPattern:
+    result &= "(" & node.fieldPatName & ")"
+  of xnkMatchStmt, xnkMatchArm, xnkWildcardPattern, xnkTuplePattern, xnkOrPattern:
+    discard
   of xnkVarDecl, xnkLetDecl, xnkConstDecl:
     result &= "(" & node.declName & ")"
   of xnkTypeDecl:

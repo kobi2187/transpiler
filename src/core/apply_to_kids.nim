@@ -98,6 +98,29 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     visit node.caseBody, p
   of xnkDefaultClause:
     visit node.defaultBody, p
+  of xnkSumTypeDecl:
+    for item in node.sumGenericParams.mitems: visit item, p
+    for item in node.sumVariants.mitems: visit item, p
+  of xnkSumVariant:
+    for item in node.variantFields.mitems: visit item, p
+  of xnkMatchStmt:
+    visit node.matchSubject, p
+    for item in node.matchArms.mitems: visit item, p
+  of xnkMatchArm:
+    visit node.armPattern, p
+    if node.armGuard.isSome(): visit node.armGuard.get, p
+    visit node.armBody, p
+  of xnkBindingPattern:
+    if node.bindSubpattern.isSome(): visit node.bindSubpattern.get, p
+  of xnkVariantPattern:
+    for item in node.patPositional.mitems: visit item, p
+    for item in node.patNamed.mitems: visit item, p
+  of xnkFieldPattern:
+    visit node.fieldPatPattern, p
+  of xnkTuplePattern:
+    for item in node.tuplePatElements.mitems: visit item, p
+  of xnkOrPattern:
+    for item in node.orAlternatives.mitems: visit item, p
   of xnkExternal_ForStmt:
     if node.extForInit.isSome(): visit node.extForInit.get, p
     if node.extForCond.isSome(): visit node.extForCond.get, p

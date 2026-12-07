@@ -319,11 +319,10 @@ fn visibility(vis: &Visibility) -> &'static str {
 }
 
 fn convert_enum(e: &ItemEnum) -> Value {
-    // A Rust enum whose variants carry data is a sum type; XLang's enum is a
-    // set of names, so such an enum is not translated (rather than losing its
-    // payloads silently).
+    // An enum whose variants carry data is a sum type; one of bare names
+    // (with or without discriminants) stays an XLang enum.
     if e.variants.iter().any(|v| !matches!(v.fields, Fields::Unit)) {
-        return unknown(&format!("enum {} with data-carrying variants", e.ident));
+        return convert_sum(e);
     }
     json!({
         "kind": "xnkEnumDecl",
@@ -334,6 +333,31 @@ fn convert_enum(e: &ItemEnum) -> Value {
             "enumMemberValue": v.discriminant.as_ref().map(|(_, x)| convert_expr(x))
         })).collect::<Vec<_>>(),
         "enumIsPublic": !matches!(e.vis, Visibility::Inherited)
+    })
+}
+
+fn convert_sum(e: &ItemEnum) -> Value {
+    let generics: Vec<Value> = e.generics.type_params().map(|t| json!({
+        "kind": "xnkGenericParameter",
+        "genericParamName": t.ident.to_string(),
+        "genericParamConstraints": [],
+        "bounds": []
+    })).collect();
+    let variants: Vec<Value> = e.variants.iter().map(|v| {
+        let (fields, tuple): (Vec<Value>, bool) = match &v.fields {
+            Fields::Named(f) => (f.named.iter().enumerate().map(|(i, x)| convert_field(i, x)).collect(), false),
+            Fields::Unnamed(f) => (f.unnamed.iter().enumerate().map(|(i, x)| convert_field(i, x)).collect(), true),
+            Fields::Unit => (vec![], false),
+        };
+        json!({"kind": "xnkSumVariant", "variantName": v.ident.to_string(),
+               "variantFields": fields, "variantIsTuple": tuple})
+    }).collect();
+    json!({
+        "kind": "xnkSumTypeDecl",
+        "sumName": e.ident.to_string(),
+        "sumGenericParams": generics,
+        "sumVariants": variants,
+        "sumIsPublic": !matches!(e.vis, Visibility::Inherited)
     })
 }
 
@@ -559,22 +583,59 @@ fn fn_body(b: &Block, returns: bool) -> Value {
     if !returns {
         return convert_block(b);
     }
+    let r = |v| ret(Some(v));
+    block(stmts_value(&b.stmts, Some(&r)))
+}
+
+fn convert_block(b: &Block) -> Value {
+    block(stmts_value(&b.stmts, None))
+}
+
+/// The statements of a block; with `sink`, its tail value is handed to it (a
+/// `return`, an assignment). A `let` that destructures by a pattern, or that
+/// has an `else`, becomes a match whose arm holds the rest of the block: its
+/// names are bound exactly there, as in Rust.
+fn stmts_value(stmts: &[Stmt], sink: Option<&dyn Fn(Value) -> Value>) -> Vec<Value> {
     let mut out = vec![];
-    let n = b.stmts.len();
-    for (i, s) in b.stmts.iter().enumerate() {
+    let n = stmts.len();
+    for (i, s) in stmts.iter().enumerate() {
+        if let Stmt::Local(l) = s {
+            if let Some(m) = pattern_let(l, &stmts[i + 1..], sink) {
+                out.push(m);
+                return out;
+            }
+        }
         if i + 1 == n {
-            if let Stmt::Expr(e, None) = s {
-                out.extend(value_stmts(e, &|v| ret(Some(v))));
+            if let (Some(k), Stmt::Expr(e, None)) = (sink, s) {
+                out.extend(value_stmts(e, k));
                 continue;
             }
         }
         out.extend(convert_stmt(s));
     }
-    block(out)
+    out
 }
 
-fn convert_block(b: &Block) -> Value {
-    block(b.stmts.iter().flat_map(convert_stmt).collect())
+/// `let PAT = e;` / `let PAT = e else { .. };` over the statements after it,
+/// when the pattern is more than a name or a tuple of names.
+fn pattern_let(l: &Local, rest: &[Stmt], sink: Option<&dyn Fn(Value) -> Value>) -> Option<Value> {
+    let pat = match &l.pat {
+        Pat::Type(t) => &*t.pat,
+        p => p,
+    };
+    let init = l.init.as_ref()?;
+    let simple = pat_name(pat).is_some()
+        || matches!(pat, Pat::Tuple(t) if t.elems.iter().all(|e| pat_name(e).is_some()));
+    if simple && init.diverge.is_none() {
+        return None;
+    }
+    let body = block(stmts_value(rest, sink));
+    let mut arms = vec![match_arm(convert_pat(pat), None, body)];
+    if let Some((_, els)) = &init.diverge {
+        arms.push(match_arm(json!({"kind": "xnkWildcardPattern"}), None,
+                            block(vec![convert_expr_stmt(els)])));
+    }
+    Some(match_stmt(convert_expr(&init.expr), arms))
 }
 
 /// An expression that leaves rather than producing a value.
@@ -594,6 +655,7 @@ fn diverges(e: &Expr) -> bool {
 /// `match` or a block, so no branch needs to be an expression.
 fn value_stmts(e: &Expr, sink: &dyn Fn(Value) -> Value) -> Vec<Value> {
     match e {
+        Expr::If(i) if let_cond(&i.cond).is_some() => vec![if_let(i, Some(sink))],
         Expr::If(i) if i.else_branch.is_some() => {
             let then = block_value(&i.then_branch, sink);
             let els = match &i.else_branch {
@@ -621,18 +683,7 @@ fn value_stmts(e: &Expr, sink: &dyn Fn(Value) -> Value) -> Vec<Value> {
 }
 
 fn block_value(b: &Block, sink: &dyn Fn(Value) -> Value) -> Value {
-    let mut out = vec![];
-    let n = b.stmts.len();
-    for (i, s) in b.stmts.iter().enumerate() {
-        if i + 1 == n {
-            if let Stmt::Expr(e, None) = s {
-                out.extend(value_stmts(e, sink));
-                continue;
-            }
-        }
-        out.extend(convert_stmt(s));
-    }
-    block(out)
+    block(stmts_value(&b.stmts, Some(sink)))
 }
 
 fn convert_stmt(s: &Stmt) -> Vec<Value> {
@@ -670,12 +721,20 @@ fn labeled(label: &Option<Label>, stmt: Value) -> Value {
 }
 
 fn convert_if_stmt(i: &ExprIf) -> Value {
-    // `else if` chains become elif branches
+    if let_cond(&i.cond).is_some() {
+        return if_let(i, None);
+    }
+    // `else if` chains become elif branches; an `else if let` ends the chain
+    // and is the else branch's one statement
     let mut elifs = vec![];
     let mut els = Value::Null;
     let mut cur = &i.else_branch;
     while let Some((_, x)) = cur {
         match &**x {
+            Expr::If(inner) if let_cond(&inner.cond).is_some() => {
+                els = block(vec![if_let(inner, None)]);
+                break;
+            }
             Expr::If(inner) => {
                 elifs.push(json!({"condition": convert_expr(&inner.cond),
                                   "body": convert_block(&inner.then_branch)}));
@@ -777,66 +836,157 @@ fn convert_local(l: &Local) -> Vec<Value> {
 // Match
 // =============================================================================
 
-/// A `match` as a switch. Each arm's patterns are its case values (an enum
-/// path, a literal, `a | b`); `_` or a bare binding is the default arm. With
-/// `sink`, each arm hands its value on (a `return`, an assignment).
-fn convert_match(m: &ExprMatch, sink: Option<&dyn Fn(Value) -> Value>) -> Value {
-    let mut cases = vec![];
-    for arm in &m.arms {
-        let body = match sink {
-            Some(s) => match &*arm.body {
-                Expr::Block(b) if b.label.is_none() => block_value(&b.block, s),
-                other => block(value_stmts(other, s)),
-            },
-            None => match &*arm.body {
-                Expr::Block(b) if b.label.is_none() => convert_block(&b.block),
-                other => block(vec![convert_expr_stmt(other)]),
-            },
-        };
-        if arm.guard.is_some() {
-            cases.push(json!({"kind": "xnkCaseClause",
-                              "caseValues": [unknown("match guard")],
-                              "caseBody": body, "caseFallthrough": false}));
-            continue;
-        }
-        match case_values(&arm.pat) {
-            Some(vs) if vs.is_empty() => cases.push(json!({"kind": "xnkDefaultClause", "defaultBody": body})),
-            Some(vs) => cases.push(json!({"kind": "xnkCaseClause", "caseValues": vs,
-                                          "caseBody": body, "caseFallthrough": false})),
-            None => cases.push(json!({"kind": "xnkCaseClause",
-                                      "caseValues": [unknown(&format!("pattern {}", tokens(&arm.pat)))],
-                                      "caseBody": body, "caseFallthrough": false})),
-        }
-    }
-    json!({"kind": "xnkSwitchStmt", "switchExpr": convert_expr(&m.expr), "switchCases": cases})
+fn match_stmt(subject: Value, arms: Vec<Value>) -> Value {
+    json!({"kind": "xnkMatchStmt", "matchSubject": subject, "matchArms": arms})
 }
 
-/// A pattern's case values; empty for a catch-all; None when it binds or
-/// destructures, which a switch case cannot.
-fn case_values(p: &Pat) -> Option<Vec<Value>> {
-    match p {
-        Pat::Wild(_) => Some(vec![]),
-        Pat::Ident(i) if i.subpat.is_none() => {
-            // a lone name binds the whole value: it matches everything. (An
-            // unqualified enum variant brought in by `use` reads the same; such
-            // code is rare in libraries and the path form is the convention.)
-            Some(vec![])
-        }
-        Pat::Lit(l) => Some(vec![convert_lit(&l.lit)]),
-        Pat::Path(p) => Some(vec![convert_path_expr(&p.path)]),
-        Pat::Or(o) => {
-            let mut vs = vec![];
-            for c in &o.cases {
-                let x = case_values(c)?;
-                if x.is_empty() {
-                    return Some(vec![]);
-                }
-                vs.extend(x);
-            }
-            Some(vs)
-        }
-        Pat::Paren(p) => case_values(&p.pat),
+fn match_arm(pattern: Value, guard: Option<Value>, body: Value) -> Value {
+    json!({"kind": "xnkMatchArm", "armPattern": pattern, "armGuard": guard, "armBody": body})
+}
+
+/// The body of an arm or branch: with `sink`, its value handed on.
+fn branch_body(e: &Expr, sink: Option<&dyn Fn(Value) -> Value>) -> Value {
+    match (sink, e) {
+        (Some(s), Expr::Block(b)) if b.label.is_none() => block_value(&b.block, s),
+        (Some(s), other) => block(value_stmts(other, s)),
+        (None, Expr::Block(b)) if b.label.is_none() => convert_block(&b.block),
+        (None, other) => block(vec![convert_expr_stmt(other)]),
+    }
+}
+
+/// A `match`: each arm's pattern, guard and body. With `sink`, each arm
+/// hands its value on (a `return`, an assignment).
+fn convert_match(m: &ExprMatch, sink: Option<&dyn Fn(Value) -> Value>) -> Value {
+    let arms = m.arms.iter().map(|arm| match_arm(
+        convert_pat(&arm.pat),
+        arm.guard.as_ref().map(|(_, g)| convert_expr(g)),
+        branch_body(&arm.body, sink),
+    )).collect();
+    match_stmt(convert_expr(&m.expr), arms)
+}
+
+/// The `let` of an `if let` condition, and the `&& cond` after it, if any
+/// (a let chain of one `let` and one condition).
+fn let_cond(c: &Expr) -> Option<(&ExprLet, Option<&Expr>)> {
+    match c {
+        Expr::Let(l) => Some((l, None)),
+        Expr::Paren(p) => let_cond(&p.expr),
+        Expr::Binary(b) if matches!(b.op, BinOp::And(_)) => match &*b.left {
+            Expr::Let(l) if !contains_let(&b.right) => Some((l, Some(&*b.right))),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+fn contains_let(e: &Expr) -> bool {
+    match e {
+        Expr::Let(_) => true,
+        Expr::Binary(b) => contains_let(&b.left) || contains_let(&b.right),
+        Expr::Paren(p) => contains_let(&p.expr),
+        _ => false,
+    }
+}
+
+/// `if let P = e [&& c] { a } else { b }`: a match of `e` against `P` (with
+/// `c` its guard), and `_` for the else branch.
+fn if_let(i: &ExprIf, sink: Option<&dyn Fn(Value) -> Value>) -> Value {
+    let (l, guard) = let_cond(&i.cond).expect("an if-let condition");
+    let then = match sink {
+        Some(s) => block_value(&i.then_branch, s),
+        None => convert_block(&i.then_branch),
+    };
+    let els = match &i.else_branch {
+        Some((_, x)) => branch_body(x, sink),
+        None => block(vec![]),
+    };
+    match_stmt(convert_expr(&l.expr), vec![
+        match_arm(convert_pat(&l.pat), guard.map(convert_expr), then),
+        match_arm(json!({"kind": "xnkWildcardPattern"}), None, els),
+    ])
+}
+
+/// Whether a path names a constant or a unit variant rather than binding a
+/// name. Rust's naming rules (enforced by its lints) decide: variants and
+/// constants are capitalised, bindings are not.
+fn is_constant_name(name: &str) -> bool {
+    name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+}
+
+/// A path pattern: its last segment the variant (or constant or struct), the
+/// rest the type it is qualified by.
+fn variant_pattern(p: &Path, positional: Vec<Value>, named: Vec<Value>, rest: bool) -> Value {
+    let segs: Vec<String> = p.segments.iter().map(|s| resolve_self(&s.ident.to_string())).collect();
+    let (ty, name) = segs.split_at(segs.len() - 1);
+    json!({
+        "kind": "xnkVariantPattern",
+        "patTypeName": ty.join("::"),
+        "patVariantName": name[0],
+        "patPositional": positional,
+        "patNamed": named,
+        "patHasRest": rest
+    })
+}
+
+/// Sub-patterns with an optional `..`, which only a trailing one may be.
+fn positional_pats(elems: &Punctuated<Pat, Token![,]>) -> std::result::Result<(Vec<Value>, bool), Value> {
+    let mut out = vec![];
+    let mut rest = false;
+    for e in elems {
+        if matches!(e, Pat::Rest(_)) {
+            rest = true;
+        } else if rest {
+            return Err(unknown("pattern with sub-patterns after `..`"));
+        } else {
+            out.push(convert_pat(e));
+        }
+    }
+    Ok((out, rest))
+}
+
+fn convert_pat(p: &Pat) -> Value {
+    match p {
+        Pat::Wild(_) => json!({"kind": "xnkWildcardPattern"}),
+        Pat::Ident(i) => {
+            let name = i.ident.to_string();
+            if i.subpat.is_none() && i.by_ref.is_none() && i.mutability.is_none() && is_constant_name(&name) {
+                return json!({"kind": "xnkVariantPattern", "patTypeName": "",
+                              "patVariantName": name, "patPositional": [],
+                              "patNamed": [], "patHasRest": false});
+            }
+            json!({"kind": "xnkBindingPattern", "bindName": name,
+                   "bindSubpattern": i.subpat.as_ref().map(|(_, s)| convert_pat(s))})
+        }
+        Pat::Lit(l) => convert_expr(&Expr::Lit(l.clone())),
+        Pat::Range(r) => range_value(r).unwrap_or_else(|| unknown("open range pattern")),
+        Pat::Path(p) => variant_pattern(&p.path, vec![], vec![], false),
+        Pat::TupleStruct(t) => match positional_pats(&t.elems) {
+            Ok((pos, rest)) => variant_pattern(&t.path, pos, vec![], rest),
+            Err(u) => u,
+        },
+        Pat::Struct(st) => {
+            let named = st.fields.iter().map(|f| json!({
+                "kind": "xnkFieldPattern",
+                "fieldPatName": match &f.member {
+                    Member::Named(i) => i.to_string(),
+                    Member::Unnamed(i) => i.index.to_string(),
+                },
+                "fieldPatPattern": convert_pat(&f.pat)
+            })).collect();
+            variant_pattern(&st.path, vec![], named, st.rest.is_some())
+        }
+        Pat::Tuple(t) => match positional_pats(&t.elems) {
+            Ok((pos, false)) => json!({"kind": "xnkTuplePattern", "tuplePatElements": pos}),
+            Ok((_, true)) => unknown("tuple pattern with `..`"),
+            Err(u) => u,
+        },
+        Pat::Or(o) => json!({"kind": "xnkOrPattern",
+                             "orAlternatives": o.cases.iter().map(convert_pat).collect::<Vec<_>>()}),
+        Pat::Paren(p) => convert_pat(&p.pat),
+        Pat::Reference(r) => convert_pat(&r.pat),
+        Pat::Type(t) => convert_pat(&t.pat),
+        Pat::Slice(_) => unknown("slice pattern"),
+        _ => unknown(&format!("pattern {}", tokens(p))),
     }
 }
 
@@ -889,6 +1039,9 @@ fn ternary(i: &ExprIf) -> Option<Value> {
             }
         }
         None
+    }
+    if let_cond(&i.cond).is_some() || contains_let(&i.cond) {
+        return None;
     }
     let then = only_value(&i.then_branch)?;
     let els = match &i.else_branch {
@@ -1071,7 +1224,16 @@ fn convert_expr(e: &Expr) -> Value {
         }, convert_expr(&u.expr)),
         Expr::Unsafe(u) => convert_block(&u.block),
         Expr::While(w) => labeled(&w.label, match &*w.cond {
-            Expr::Let(_) => unknown("while-let loop"),
+            Expr::Let(l) => json!({
+                // `while let P = e { body }`: loop, match, leave on no match
+                "kind": "xnkWhileStmt",
+                "whileCondition": {"kind": "xnkBoolLit", "boolValue": true},
+                "whileBody": block(vec![match_stmt(convert_expr(&l.expr), vec![
+                    match_arm(convert_pat(&l.pat), None, convert_block(&w.body)),
+                    match_arm(json!({"kind": "xnkWildcardPattern"}), None,
+                              block(vec![json!({"kind": "xnkBreakStmt", "label": null})])),
+                ])])
+            }),
             c => json!({"kind": "xnkWhileStmt", "whileCondition": convert_expr(c),
                         "whileBody": convert_block(&w.body)}),
         }),

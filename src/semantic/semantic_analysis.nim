@@ -11,6 +11,7 @@
 import std/[tables, sets, options, hashes, strutils]
 import uuid4
 import core/xlangtypes
+import core/xlang_children
 
 # Nim builtin identifiers that don't need to be declared
 const NimBuiltins* = [
@@ -426,6 +427,22 @@ proc collectDeclarations(a: Analyzer, node: XLangNode) =
       a.collectDeclarations(val)
     a.collectDeclarations(node.caseBody)
 
+  of xnkMatchStmt:
+    a.collectDeclarations(node.matchSubject)
+    for arm in node.matchArms:
+      a.collectDeclarations(arm)
+
+  of xnkMatchArm:
+    # an arm is a scope: its pattern's names are bound in its guard and body
+    a.withScope(scopeBlock, node):
+      proc declareBindings(a: Analyzer, p: XLangNode) =
+        if p.isNil: return
+        if p.kind == xnkBindingPattern:
+          discard a.currentScope.addSymbol(p.bindName, skVariable, p, a.info)
+        for c in p.children: a.declareBindings(c)
+      a.declareBindings(node.armPattern)
+      a.collectDeclarations(node.armBody)
+
   # Skip everything else - expressions don't contain declarations
   else:
     discard
@@ -703,6 +720,15 @@ proc analyzeReferences(a: Analyzer, node: XLangNode) =
 
   of xnkDefaultClause:
     a.analyzeReferences(node.defaultBody)
+
+  of xnkMatchStmt:
+    a.analyzeReferences(node.matchSubject)
+    a.analyzeReferencesChildren(node.matchArms)
+
+  of xnkMatchArm:
+    a.withExistingScope(node):
+      a.analyzeReferencesOption(node.armGuard)
+      a.analyzeReferences(node.armBody)
 
   of xnkCaseStmt:
     a.analyzeReferencesOption(node.expr)

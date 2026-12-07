@@ -332,6 +332,10 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
       if ti.enumMembers.len > 0: ex(ti.name & "." & ti.enumMembers[0].name, t, fChain)
       else: e.hole("default " & t.name, t)
     of tyInterface: e.hole("default " & t.name, t)
+    of tySum:
+      for v in ti.variants:
+        if v.fields.len == 0: return ex(ti.name & "." & v.name, t, fChain)
+      e.hole("default " & t.name, t)
     of tyObject:
       var parts: seq[string]
       for f in ti.fields:
@@ -340,6 +344,8 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
       ex("{" & parts.join(", ") & "} " & ti.name, t, fCall)
 
 proc callMethod(e: Emitter, recv: Ex, f: FnInfo, args: seq[XLangNode]): Ex
+proc sumVariantOf(e: Emitter, callee: XLangNode): (TypeInfo, int)
+proc variantValue(e: Emitter, ti: TypeInfo, vi: int, args: seq[XLangNode]): Ex
 
 proc coerce(e: Emitter, x: Ex, target: TType): Ex =
   ## The implicit numeric widenings C-family sources rely on.
@@ -1792,6 +1798,9 @@ proc rsQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   ## `String::from`, `Vec::new`, `HashMap::new`, `vec::from_elem`, `std::cmp::max`.
   let o = owner.split('.')[^1]
   case o & "::" & name
+  of "Box::new", "Rc::new", "Arc::new", "RefCell::new", "Cell::new":
+    # the parser reads these wrappers as the type they hold
+    if args.len == 1: return some(e.expr(args[0].argOf, expected))
   of "String::from", "String::from_str":
     if args.len == 1: return some(e.toStr(e.expr(args[0].argOf, tStr)))
   of "String::new", "String::with_capacity":
@@ -1865,6 +1874,9 @@ proc ctorName(callee: XLangNode): string =
 proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   let callee = n.callee
   let args = n.args
+  # a sum's variant: `Shape::Circle(r)`, `Shape::Rect { w, h }`
+  let (sumTi, vi) = e.sumVariantOf(callee)
+  if sumTi != nil: return e.variantValue(sumTi, vi, args)
   # constructors
   if n.isConstructor or e.isTypeName(callee) != nil:
     let ti = e.isTypeName(callee)
@@ -2071,6 +2083,12 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
       if (ti.src & "." & name) in e.m.classConsts:
         let c = e.m.classConsts[ti.src & "." & name]
         return ex(c.name, c.typ)
+    of tySum:
+      let i = ti.findVariant(name)
+      if i >= 0:
+        if ti.variants[i].fields.len == 0:
+          return ex(ti.name & "." & ti.variants[i].name, named(ti.name), fChain)
+        return e.hole("variant " & name & " as a fn value", expected)
     else: discard
   let dn = dottedName(base)
   if dn.len > 0 and e.lookup(dn.split('.')[0]).isNone and ti.isNil and
@@ -3567,6 +3585,322 @@ proc switchStmt(e: Emitter, n: XLangNode) =
   e.ifChain(arms, proc (v: XLangNode): XLangNode =
     XLangNode(kind: xnkBinaryExpr, binaryOp: opEqual, binaryLeft: subjNode, binaryRight: v))
 
+# --- sums and `match` ----------------------------------------------------------
+
+proc sumVariantOf(e: Emitter, callee: XLangNode): (TypeInfo, int) =
+  ## `Shape.Circle` (Rust `Shape::Circle`): the sum and the variant's index.
+  if callee.kind == xnkMemberAccessExpr:
+    let ti = e.isTypeName(callee.memberExpr)
+    if ti != nil and ti.kind == tySum:
+      let i = ti.findVariant(callee.memberName)
+      if i >= 0: return (ti, i)
+  (nil, -1)
+
+proc variantValue(e: Emitter, ti: TypeInfo, vi: int, args: seq[XLangNode]): Ex =
+  ## A variant built: `{v0: r} Shape.Circle`, `{w: w, h: h} Shape.Rect`.
+  let v = ti.variants[vi]
+  let t = named(ti.name)
+  if v.fields.len == 0:
+    return ex(ti.name & "." & v.name, t, fChain)
+  var vals = newSeq[string](v.fields.len)
+  for i, a in args:
+    var fi = i
+    if a.kind == xnkArgument and a.argName.isSome:
+      fi = -1
+      for j, f in v.fields:
+        if f.src == a.argName.get: fi = j
+    if fi < 0 or fi >= v.fields.len:
+      return e.hole("argument " & $i & " of variant " & v.src, t)
+    let f = v.fields[fi]
+    vals[fi] = f.name & ": " & e.asPayload(e.coerce(e.expr(a.argOf, f.typ), f.typ)).code
+  for x in vals:
+    if x.len == 0: return e.hole("variant " & v.src & " with a field left out", t)
+  ex("{" & vals.join(", ") & "} " & ti.name & "." & v.name, t, fCall)
+
+proc isIdentCode(c: string): bool =
+  c.len > 0 and c[0] in IdentStartChars and c.allCharsInSet(IdentChars)
+
+proc bindLocal(e: Emitter, src: string, v: Ex) =
+  ## A pattern's name, bound to what it matched.
+  let kw = if src in e.mutated: "var " else: "let "
+  let x = e.asPayload(v)
+  e.flush()
+  let name = e.declare(src, v.typ)
+  e.line kw & name & " = " & x.code
+
+proc snapshot(e: Emitter, v: Ex): Ex =
+  ## `v` as a local, to be narrowed by a `match` and read again.
+  if isIdentCode(v.code): return v
+  let x = e.asPayload(v)
+  e.flush()
+  let t = e.temp("subject")
+  e.line "let " & t & " = " & x.code
+  ex(t, v.typ)
+
+proc payloadOf(e: Emitter, p: XLangNode, v: VariantInfo, s: Ex): seq[(XLangNode, Ex)] =
+  ## Each sub-pattern of a variant pattern, with the field it is matched to.
+  for i, sp in p.patPositional:
+    if i < v.fields.len:
+      let f = v.fields[i]
+      result.add (sp, ex(s.code & "." & f.name, f.typ, fChain))
+  for np in p.patNamed:
+    if np.kind != xnkFieldPattern: continue
+    for f in v.fields:
+      if f.src == np.fieldPatName:
+        result.add (np.fieldPatPattern, ex(s.code & "." & f.name, f.typ, fChain))
+
+proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ())
+
+proc matchSeq(e: Emitter, pats: seq[(XLangNode, Ex)], k: proc ()) =
+  ## Every pattern of `pats` against its value, then `k`.
+  if pats.len == 0:
+    k()
+    return
+  let rest = pats[1 .. ^1]
+  e.matchPat(pats[0][0], pats[0][1], proc () = e.matchSeq(rest, k))
+
+proc testThen(e: Emitter, cond: string, k: proc ()) =
+  e.flush()
+  e.line "if " & cond & ":"
+  e.ind += 2
+  k()
+  e.ind -= 2
+
+proc refusePattern(e: Emitter, p: XLangNode, k: proc ()) =
+  ## A pattern this backend cannot test: a typed stub stands for the test.
+  let h = e.hole("pattern " & $p.kind, tBool)
+  e.testThen(h.code, k)
+
+proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ()) =
+  ## Code that runs `k` when `v` matches `p`, and falls through otherwise.
+  ## `k` runs at the indentation it is called at.
+  case p.kind
+  of xnkWildcardPattern:
+    k()
+  of xnkBindingPattern:
+    e.bindLocal(p.bindName, v)
+    if p.bindSubpattern.isSome: e.matchPat(p.bindSubpattern.get, v, k)
+    else: k()
+  of xnkTuplePattern:
+    let s = e.snapshot(v)
+    if s.typ.kind != tkRecord or s.typ.fields.len != p.tuplePatElements.len:
+      e.refusePattern(p, k)
+      return
+    var pats: seq[(XLangNode, Ex)]
+    for i, sp in p.tuplePatElements:
+      let f = s.typ.fields[i]
+      pats.add (sp, ex(s.code & "." & f.name, f.typ, fChain))
+    e.matchSeq(pats, k)
+  of xnkOrPattern:
+    # the first alternative that matches; `k` is written once per alternative,
+    # since each binds its own names
+    let hit = e.temp("alternative")
+    e.line "var " & hit & " = false"
+    for i, alt in p.orAlternatives:
+      if i > 0:
+        e.line "if not " & hit & ":"
+        e.ind += 2
+      e.pushScope()
+      e.matchPat(alt, v, proc () =
+        e.line hit & " = true"
+        k())
+      e.popScope()
+      if i > 0: e.ind -= 2
+  of xnkVariantPattern:
+    let ti = e.m.userType(v.typ)
+    let name = p.patVariantName
+    let bare = p.patPositional.len == 0 and p.patNamed.len == 0
+    if ti != nil and ti.kind == tySum and ti.findVariant(name) >= 0:
+      let vi = ti.variants[ti.findVariant(name)]
+      let s = e.snapshot(v)
+      e.flush()
+      e.line "match " & s.code & ":"
+      e.ind += 2
+      e.line vi.name & ":"
+      e.ind += 2
+      e.matchSeq(e.payloadOf(p, vi, s), k)
+      e.ind -= 2
+      if ti.variants.len > 1:
+        e.line "_:"
+        e.line "  discard"
+      e.ind -= 2
+    elif ti != nil and ti.kind == tyEnum and bare:
+      for (src, tn) in ti.enumMembers:
+        if src == name:
+          e.testThen(e.asPayload(v).code & " == " & ti.name & "." & tn, k)
+          return
+      e.refusePattern(p, k)
+    elif ti != nil and ti.kind == tyObject and ti.src == name:
+      # a struct pattern: `Point { x, y }` destructures, it does not test
+      let s = e.snapshot(v)
+      var pats: seq[(XLangNode, Ex)]
+      for i, sp in p.patPositional:
+        if i < ti.fields.len:
+          pats.add (sp, ex(s.code & "." & ti.fields[i].name, ti.fields[i].typ, fChain))
+      for np in p.patNamed:
+        let fi = ti.findField(np.fieldPatName)
+        if np.kind == xnkFieldPattern and fi >= 0:
+          pats.add (np.fieldPatPattern, ex(s.code & "." & ti.fields[fi].name,
+                                           ti.fields[fi].typ, fChain))
+      e.matchSeq(pats, k)
+    elif bare and (e.lookup(name).isSome or name in e.m.consts):
+      # a constant: the value must equal it
+      let c = e.expr(XLangNode(kind: xnkIdentifier, identName: name), v.typ)
+      e.testThen(e.asPayload(v).code & " == " & e.asPayload(c).code, k)
+    else:
+      e.refusePattern(p, k)
+  of xnkBinaryExpr:
+    if p.binaryOp == opRange:
+      let lo = e.asPayload(e.expr(p.binaryLeft, v.typ))
+      let hi = e.asPayload(e.expr(p.binaryRight, v.typ))
+      let x = e.asPayload(v).code
+      e.testThen(x & " >= " & lo.code & " and " & x & " <= " & hi.code, k)
+    else:
+      e.refusePattern(p, k)
+  of xnkIntLit, xnkFloatLit, xnkStringLit, xnkCharLit, xnkBoolLit, xnkUnaryExpr:
+    let lit = e.asPayload(e.expr(p, v.typ))
+    e.testThen(e.asPayload(v).code & " == " & lit.code, k)
+  else:
+    e.refusePattern(p, k)
+
+proc nativeLabels(e: Emitter, p: XLangNode, ti: TypeInfo, subjT: TType): Option[seq[string]] =
+  ## The labels of a plain Tuck `match` arm that tests exactly `p`: a
+  ## variant whose payload is only bound, an enum member, a literal, `_`
+  ## ("_", also for a name binding everything), or an or of names and
+  ## literals that binds nothing. None when `p` needs the general form.
+  case p.kind
+  of xnkWildcardPattern: some(@["_"])
+  of xnkBindingPattern:
+    if p.bindSubpattern.isNone: some(@["_"]) else: none(seq[string])
+  of xnkVariantPattern:
+    if ti != nil and ti.kind == tySum:
+      let i = ti.findVariant(p.patVariantName)
+      if i < 0: return none(seq[string])
+      for sp in p.patPositional:
+        if sp.kind notin {xnkWildcardPattern, xnkBindingPattern} or
+           (sp.kind == xnkBindingPattern and sp.bindSubpattern.isSome):
+          return none(seq[string])
+      for np in p.patNamed:
+        let sp = np.fieldPatPattern
+        if sp.kind notin {xnkWildcardPattern, xnkBindingPattern} or
+           (sp.kind == xnkBindingPattern and sp.bindSubpattern.isSome):
+          return none(seq[string])
+      return some(@[ti.variants[i].name])
+    if ti != nil and ti.kind == tyEnum and p.patPositional.len == 0 and p.patNamed.len == 0:
+      for (src, tn) in ti.enumMembers:
+        if src == p.patVariantName: return some(@[tn])
+    none(seq[string])
+  of xnkIntLit, xnkStringLit, xnkCharLit, xnkUnaryExpr:
+    if subjT.kind notin {tkInt, tkStr}: return none(seq[string])
+    let c = e.casePattern(p, subjT)
+    if c.isSome: some(@[c.get]) else: none(seq[string])
+  of xnkOrPattern:
+    var all: seq[string]
+    for alt in p.orAlternatives:
+      if alt.kind == xnkBindingPattern: return none(seq[string])
+      if alt.kind == xnkVariantPattern and (alt.patPositional.len > 0 or alt.patNamed.len > 0):
+        for sp in alt.patPositional & alt.patNamed:
+          if sp.kind != xnkWildcardPattern and
+             not (sp.kind == xnkFieldPattern and sp.fieldPatPattern.kind == xnkWildcardPattern):
+            return none(seq[string])
+      let l = e.nativeLabels(alt, ti, subjT)
+      if l.isNone or "_" in l.get: return none(seq[string])
+      all.add l.get
+    some(all)
+  else: none(seq[string])
+
+proc armScope(e: Emitter, bindings: proc (), body: XLangNode) =
+  ## An arm's indented block: its bindings, then its body.
+  e.ind += 2
+  e.pushScope()
+  let before = e.lines.len
+  bindings()
+  e.emitStmts(body)
+  var real = false
+  for i in before ..< e.lines.len:
+    if not e.lines[i].strip.startsWith("#"): real = true
+  if not real: e.line "discard"
+  e.popScope()
+  e.ind -= 2
+
+proc matchStmt(e: Emitter, n: XLangNode) =
+  ## A `match`: the first arm whose pattern matches (and whose guard holds)
+  ## runs. A plain Tuck `match` when every arm tests one variant, member or
+  ## literal and only binds what is inside; otherwise each arm is tried in
+  ## turn, under a flag that the first match sets.
+  let subj0 = e.expr(n.matchSubject)
+  let ti = e.m.userType(subj0.typ)
+  var labels: seq[seq[string]]
+  var native = subj0.typ.kind in {tkInt, tkStr} or
+               (ti != nil and ti.kind in {tySum, tyEnum})
+  for a in n.matchArms:
+    if not native: break
+    if a.kind != xnkMatchArm or a.armGuard.isSome:
+      native = false
+      break
+    let l = e.nativeLabels(a.armPattern, ti, subj0.typ)
+    if l.isNone: native = false
+    else: labels.add l.get
+  let keep = n.matchSubject.kind == xnkIdentifier and
+             n.matchSubject.identName notin e.mutated
+  let subj = if keep: subj0 else: e.snapshot(subj0)
+  e.flush()
+  if native:
+    e.line "match " & e.asPayload(subj).code & ":"
+    e.ind += 2
+    var covered: HashSet[string]
+    var catchAll = false
+    for i, a in n.matchArms:
+      if catchAll: break   # unreachable after a catch-all
+      let p = a.armPattern
+      if "_" in labels[i]:
+        catchAll = true
+        e.line "_:"
+        e.armScope(proc () =
+          if p.kind == xnkBindingPattern: e.bindLocal(p.bindName, subj), a.armBody)
+        continue
+      for lbl in labels[i]:
+        if lbl in covered: continue   # an earlier arm took it
+        covered.incl lbl
+        e.line lbl & ":"
+        e.armScope(proc () =
+          if p.kind == xnkVariantPattern and ti != nil and ti.kind == tySum:
+            let vi = ti.variants[ti.findVariant(p.patVariantName)]
+            for (sp, fv) in e.payloadOf(p, vi, subj):
+              if sp.kind == xnkBindingPattern: e.bindLocal(sp.bindName, fv), a.armBody)
+    let total = if ti.isNil: -1
+                elif ti.kind == tySum: ti.variants.len
+                elif ti.kind == tyEnum: ti.enumMembers.len
+                else: -1
+    if not catchAll and covered.len != total:
+      e.line "_:"
+      e.line "  discard"
+    e.ind -= 2
+    return
+  let done = e.temp("matched")
+  e.line "var " & done & " = false"
+  for i, a in n.matchArms:
+    if a.kind != xnkMatchArm: continue
+    if i > 0:
+      e.line "if not " & done & ":"
+      e.ind += 2
+    e.pushScope()
+    e.matchPat(a.armPattern, subj, proc () =
+      var guarded = false
+      if a.armGuard.isSome:
+        let g = e.asCondition(e.expr(a.armGuard.get, tBool))
+        e.flush()
+        e.line "if " & g.code & ":"
+        e.ind += 2
+        guarded = true
+      e.line done & " = true"
+      e.pushScope()
+      e.emitStmts(a.armBody)
+      e.popScope()
+      if guarded: e.ind -= 2)
+    e.popScope()
+    if i > 0: e.ind -= 2
+
 proc taglessSwitchStmt(e: Emitter, n: XLangNode) =
   ## Go's `switch { case cond: ... }`: each label is a condition.
   e.ifChain(e.switchArms(n.extGoTaglessSwitchCases), proc (v: XLangNode): XLangNode = v)
@@ -3665,6 +3999,7 @@ proc stmt(e: Emitter, n: XLangNode) =
   of xnkWhileStmt: e.whileStmt(n)
   of xnkForeachStmt: e.foreachStmt(n)
   of xnkSwitchStmt: e.switchStmt(n)
+  of xnkMatchStmt: e.matchStmt(n)
   of xnkExternal_GoTaglessSwitch: e.taglessSwitchStmt(n)
   of xnkReturnStmt: e.returnStmt(n)
   of xnkBreakStmt:
@@ -4166,6 +4501,23 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       for (_, n) in ti.enumMembers: names.add n
       o.add "type " & ti.name & " = {" & names.join(", ") & "}"
       o.add ""
+  # sum types
+  for ti in m.types.values:
+    if ti.kind != tySum: continue
+    if ti.genericParams.len > 0:
+      # Tuck cannot build a generic sum yet: even an unused one fails the
+      # Nim build (`undeclared identifier: 'T'`)
+      e.note "generic sum type `" & ti.src & "` not emitted: Tuck cannot build a generic sum"
+      continue
+    o.add "type " & ti.name & ":"
+    for v in ti.variants:
+      if v.fields.len == 0:
+        o.add "  | " & v.name
+      else:
+        var fs: seq[string]
+        for f in v.fields: fs.add f.name & ": " & $concrete(f.typ)
+        o.add "  | " & v.name & "({" & fs.join(", ") & "})"
+    o.add ""
   # interfaces
   for ti in m.types.values:
     if ti.kind != tyInterface or ti.methods.len == 0: continue
