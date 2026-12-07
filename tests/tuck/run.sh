@@ -22,6 +22,9 @@
 #   NAME.php    PHP, read by src/parsers/php (nikic/php-parser; skipped when
 #               `php` is absent; its vendor/ is installed by `composer install`).
 #               The expected output is what `php` prints
+#   NAME.py     Python, read by src/parsers/python/python_to_xlang_canonical.py
+#               (skipped when `python3` is absent). The expected output is
+#               what `python3 NAME.py` prints
 #   NAME.xljs   XLang JSON as-is, for the source-specific (xnkExternal_*) kinds
 #               no parser that builds here produces; make_lowering_xljs.py
 #               writes lowering.xljs
@@ -175,6 +178,10 @@ to_xljs() {
             || { echo "no PHP parser dependencies (composer install)"; return 2; }
           php "$ROOT/src/parsers/php/php_to_xlang.php" "$src" > "$dir/$name.xljs" \
             2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "PHP parse failed"; return 1; } ;;
+    *.py) command -v python3 >/dev/null 2>&1 || { echo "no python3"; return 2; }
+          python3 "$ROOT/src/parsers/python/python_to_xlang_canonical.py" "$src" \
+            > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \
+            || { echo "Python parse failed"; return 1; } ;;
     *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }
           local rsp; rsp="$(rs_parser)" || { echo "Rust parser build failed"; return 1; }
           cp "$src" "$dir/$name.rs"
@@ -238,7 +245,7 @@ run_case() {
 # --- all cases -----------------------------------------------------------------
 
 echo
-for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.kt "$CASES"/*.php "$CASES"/*.xljs; do
+for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.kt "$CASES"/*.php "$CASES"/*.py "$CASES"/*.xljs; do
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi

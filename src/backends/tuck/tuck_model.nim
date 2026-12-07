@@ -1563,12 +1563,17 @@ proc assignNames(m: Model) =
                  m.taken.fresh(valueName(ti.name) & typeName(f.src))
   for n in fieldOnly: m.taken.excl n
   # members, once every module-level name is settled: a field shares the
-  # call namespace with module fns, so it steps around them
+  # call namespace with module fns, and with every type's methods (Tuck
+  # refuses field `hash` of one object beside method `hash` of another), so
+  # it steps around them
+  var methodNames: HashSet[string]
+  for ti in m.types.values:
+    for f in ti.methods: methodNames.incl memberName(f.src)
   for ti in m.types.values:
     var members: NameSet
     for fld in ti.fields.mitems:
       var base = valueName(fld.src)
-      if base in m.taken: base = base & "Value"
+      if base in m.taken or base in methodNames: base = base & "Value"
       fld.name = members.fresh(base)
     m.nameVariants(ti)
     for n in fieldOnly: members.incl n   # a method is a fn: as above

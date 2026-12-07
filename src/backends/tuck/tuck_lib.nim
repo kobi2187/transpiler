@@ -901,6 +901,17 @@ fn jvMapStr({keys: Seq[str], vals: Seq[str]}) -> str:
     parts = parts.push {value: k + "=" + vals[i]}
   return "{" + ({parts: parts, sep: ", "} joinStr) + "}"""", [], ["str", "seq"]),
   # a HashSet's `add`: no duplicates
+  "seqUnique": lib("""
+fn seqUnique[T]({items: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in items:
+    var seen = false
+    for y in out:
+      if y == x:
+        seen = true
+    if not seen:
+      out = out.push {value: x}
+  return out""", [], ["seq"]),
   "seqAddUnique": lib("""
 fn seqAddUnique[T]({items: Seq[T], value: T}) -> Seq[T]:
   for x in items:
@@ -1025,6 +1036,13 @@ fn intMin({a: int, b: int}) -> int:
   if a < b:
     return a
   return b""", [], []),
+  # Python's `repr` of a list of strs: `['a', 'b']`
+  "pyReprStrs": lib("""
+fn pyReprStrs({items: Seq[str]}) -> str:
+  var parts: Seq[str] = []
+  for x in items:
+    parts = parts.push {value: "'" + x + "'"}
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"""", [], ["str", "seq"]),
 }.toTable
 
 proc libNames*(): seq[string] =

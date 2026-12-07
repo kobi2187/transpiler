@@ -2,7 +2,7 @@
 # Source language: go
 #
 # Not translated, or translated approximately:
-#   - `== nil` on a slice or map read as emptiness
+#   - a null (nil, None) list or map read as an empty one
 
 import console
 import seq
