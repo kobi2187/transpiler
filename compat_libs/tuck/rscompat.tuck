@@ -336,6 +336,14 @@ fn char_to_digit({recv: str, radix: int}) -> int?:
   return d
 
 
+# `char::from_digit(num, radix)`: the digit's char, or none
+#: char
+fn char_from_digit({num: int, radix: int}) -> str?:
+  if num < 0 or num >= radix:
+    return none
+  return {n: num, base: radix, upper: false} intRadix
+
+
 # --- Vec, slice ------------------------------------------------------------------
 
 fn Vec_first[T]({recv: Seq[T]}) -> T?:

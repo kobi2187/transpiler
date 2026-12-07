@@ -2961,10 +2961,14 @@ proc rsQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
   of "String::new", "String::with_capacity":
     return some(ex("\"\"", tStr))
   of "Vec::new", "Vec::with_capacity", "HashMap::new", "HashMap::with_capacity",
-     "BTreeMap::new":
+     "BTreeMap::new", "HashSet::new", "HashSet::with_capacity", "BTreeSet::new":
     var t = expected
     if t.isNil or t.kind notin {tkSeq, tkMap}:
-      t = if o == "Vec": seqOf(tUnknown) else: mapOf(tUnknown, tUnknown)
+      t = if o in ["Vec", "HashSet", "BTreeSet"]: seqOf(tUnknown) else: mapOf(tUnknown, tUnknown)
+    if t.kind == tkSeq and o in ["HashSet", "BTreeSet"]:
+      # each value once (a BTreeSet in order): rscompat's HashSet_/BTreeSet_
+      t = seqOf(t.elem)
+      t.name = if o == "HashSet": "set" else: "sortedset"
     return some(e.defaultValue(t))
   of "vec::from_elem":
     if args.len == 2:
