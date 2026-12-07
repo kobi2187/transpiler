@@ -113,6 +113,18 @@ proc flush(e: Emitter) =
   for p in e.pre: e.line(p)
   e.pre.setLen 0
 
+type Mark = tuple[pre: seq[string], lines: int]
+
+proc mark(e: Emitter): Mark =
+  ## Where emission stands, so a probe (evaluating an expression only for its
+  ## type) can take back everything it emitted: hoisted lines, and lines a
+  ## store flushed out (`s.append(x)` used as a receiver).
+  (e.pre, e.lines.len)
+
+proc rewind(e: Emitter, m: Mark) =
+  e.pre = m.pre
+  e.lines.setLen m.lines
+
 proc note(e: Emitter, msg: string) =
   if msg notin e.notes: e.notes.add msg
 
@@ -196,6 +208,7 @@ proc stub(e: Emitter, base: string, params: seq[tuple[name: string, typ: TType]]
       if f.name == key: members = true
     for f in ti.fields:
       if f.name == key: members = true
+  if key in libFieldNames(): members = true   # a helper record's field (Map's `values`)
   if (key in e.m.taken or members) and key notin e.stubs:
     key = e.m.taken.fresh(key & "Stub")
   else:
@@ -238,7 +251,9 @@ proc hoist(e: Emitter, x: Ex): Ex =
   ex(name, x.typ)
 
 proc asPayload(e: Emitter, x: Ex): Ex =
-  if x.form in {fCall, fIf}: e.hoist(x) else: x
+  # an empty Map is a call (`{..} Map`), which a payload cannot hold
+  if x.form in {fCall, fIf} or (x.form == fEmptyList and x.typ.kind == tkMap): e.hoist(x)
+  else: x
 
 proc isIdentCode(c: string): bool =
   c.len > 0 and c[0] in IdentStartChars and c.allCharsInSet(IdentChars)
@@ -366,7 +381,8 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
         parts.add f.name & ": " & d.code
       ex("{" & parts.join(", ") & "} " & ti.name, t, fCall)
 
-proc callMethod(e: Emitter, recv: Ex, f: FnInfo, args: seq[XLangNode]): Ex
+proc callMethod(e: Emitter, recv: Ex, f0: FnInfo, args: seq[XLangNode],
+                expected: TType = nil): Ex
 proc sumVariantOf(e: Emitter, callee: XLangNode, expected: TType): (TypeInfo, int)
 proc sumFor(e: Emitter, ti: TypeInfo, expected: TType): TypeInfo
 proc variantValue(e: Emitter, ti: TypeInfo, vi: int, args: seq[XLangNode]): Ex
@@ -434,7 +450,15 @@ proc charLiteral(e: Emitter, value: string): Ex =
   else:
     ex(tuckString(value), tStr)
 
+proc intLiteralText(raw: string): string
+
 proc intLiteral(raw: string): string =
+  ## Tuck reads `-9223372036854775808` as negating a literal past int64:
+  ## int64's minimum is spelled as an expression (Java's `0x8000000000000000L`)
+  result = intLiteralText(raw)
+  if result == "-9223372036854775808": result = "(-9223372036854775807 - 1)"
+
+proc intLiteralText(raw: string): string =
   var s = raw.replace("_", "")
   while s.len > 0 and s[^1] in {'l', 'L', 'u', 'U', 'n'}: s.setLen s.len - 1
   try:
@@ -520,12 +544,16 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   if e.inMember:
     let f = e.fieldRef(e.cls, ex("self", e.selfType), src)
     if f.isSome: return f.get
-  if e.cls != nil and (e.cls.src & "." & src) in e.m.classConsts:
-    let c = e.m.classConsts[e.cls.src & "." & src]
-    return ex(c.name, c.typ)
-  if e.cls != nil:
-    let s = e.staticTable(e.cls, src)
+  # this class's constants and statics, then those of the classes it is
+  # nested in (Java's `MAX_HASH_LENGTH` inside GeoHash.HashHeights)
+  var c0 = e.cls
+  while c0 != nil:
+    if (c0.src & "." & src) in e.m.classConsts:
+      let c = e.m.classConsts[c0.src & "." & src]
+      return ex(c.name, c.typ)
+    let s = e.staticTable(c0, src)
     if s.isSome: return s.get
+    c0 = c0.outer
   if e.cls != nil and e.cls.kind == tyEnum:
     # a rich enum's own member, named bare in its methods
     for (s, tn) in e.cls.enumMembers:
@@ -659,13 +687,35 @@ proc callThrough(e: Emitter, fnVal: Ex, args: seq[XLangNode]): Ex =
   let target = if fnVal.form in {fAtom, fChain}: fnVal else: e.hoist(fnVal)
   ex(pl & " " & target.code, t.elem, fCall)
 
-proc callFn(e: Emitter, f: FnInfo, args: seq[XLangNode]): Ex =
+proc instanceFor(e: Emitter, f: FnInfo, args: seq[XLangNode], expected: TType): FnInfo =
+  ## The instance of generic fn `f` this call uses: its type parameters
+  ## bound from the arguments' types, then from the type the result goes to.
+  ## The arguments are typed by translating them and dropping what that
+  ## hoisted: the call site translates them again.
+  if f.typeVars.len == 0: return f
+  var bound = initTable[string, TType]()
+  let (ps, ret) = f.srcSignature
+  let saved = e.mark
+  for i, a in args:
+    if i < ps.len and ps[i] != nil:
+      e.m.unify(ps[i], e.expr(a.argOf).typ, f.typeVars, bound)
+  e.rewind saved
+  if ret.isSome and expected != nil: e.m.unify(ret.get, expected, f.typeVars, bound)
+  for v in f.typeVars:
+    if v notin bound:
+      e.note "type parameter `" & v & "` of `" & f.src & "` not inferred: read as int"
+  e.m.instantiate(f, bound)
+
+proc callFn(e: Emitter, f0: FnInfo, args: seq[XLangNode], expected: TType = nil): Ex =
   ## A call to a module-level fn (free, static or constructor).
+  let f = e.instanceFor(f0, args, expected)
   e.calls(f)
   let pl = if f.params.len == 0: "{}" else: e.payload(f.params, args)
   e.writeBack(ex(pl & " " & f.name, f.ret, fCall), f, args)
 
-proc callMethod(e: Emitter, recv: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
+proc callMethod(e: Emitter, recv: Ex, f0: FnInfo, args: seq[XLangNode],
+                expected: TType = nil): Ex =
+  let f = e.instanceFor(f0, args, expected)
   e.calls(f)
   let r = e.asReceiver(recv)
   if f.params.len == 0:
@@ -862,16 +912,72 @@ proc isTypeName(e: Emitter, n: XLangNode): TypeInfo =
     return e.m.typeOfDecl(if n.kind == xnkNamedType: n.typeName else: n.genericTypeName)
   nil
 
+proc pickByTypes(e: Emitter, cands: seq[FnInfo], args: seq[XLangNode]): FnInfo =
+  ## The overload to call: by arity (`pickOverload`), and when several take
+  ## that many arguments, the one whose parameter types the arguments fit
+  ## (Java's `encodeHash(LatLong, int)` and `encodeHash(double, double)`).
+  ## The arguments are typed by translating them and dropping what that
+  ## hoisted: the call site translates them again.
+  var same: seq[FnInfo]
+  for f in cands:
+    if f.params.len == args.len: same.add f
+  if same.len <= 1: return pickOverload(cands, args.len)
+  let saved = e.mark
+  var ts: seq[TType]
+  for a in args: ts.add e.expr(a.argOf).typ
+  e.rewind saved
+  var bestScore = -1
+  for f in same:
+    var score = 0
+    var fits = true
+    for i, p in f.params:
+      let t = ts[i]
+      if not t.isKnown or not p.typ.isKnown: discard
+      elif sameType(p.typ, t): score += 2
+      elif t.kind == tkInt and p.typ.kind == tkFloat: score += 1   # widening
+      else: fits = false
+    if fits and score > bestScore:
+      result = f
+      bestScore = score
+  if result.isNil: result = same[0]
+
+proc fieldValues(e: Emitter, ti: TypeInfo): seq[string] =
+  ## `name: value` for every field of `ti`, from its initializer or its
+  ## type's zero value. An initializer may read a field initialized before
+  ## it (`long[] array = new long[cap]`): such a field's value is bound to a
+  ## local first, in a scope of its own, so a constructor body's `cap` still
+  ## means `self.cap`.
+  var readLater: HashSet[string]
+  for fl in ti.fields:
+    if fl.init != nil:
+      walkAll(fl.init, proc (k: XLangNode) =
+        if k.kind == xnkIdentifier: readLater.incl k.identName)
+  e.scopes.add initTable[string, Local]()
+  for fl in ti.fields:
+    var v = if fl.init != nil: e.coerce(e.expr(fl.init, fl.typ), fl.typ)
+            else: e.defaultValue(fl.typ)
+    v = e.asPayload(v)
+    if fl.src in readLater and fl.init != nil:
+      let nm = e.locals.fresh(fl.name & "Init")
+      e.flush()
+      e.line "let " & nm & " = " & v.code
+      e.scopes[^1][fl.src] = Local(name: nm, typ: fl.typ)
+      v = ex(nm, fl.typ)
+    result.add fl.name & ": " & v.code
+  e.scopes.setLen e.scopes.len - 1
+
 proc construct(e: Emitter, ti: TypeInfo, args: seq[XLangNode], expected: TType): Ex =
   if ti.kind != tyObject:
     return e.hole("construct " & ti.src, named(ti.name))
-  let f = pickOverload(ti.ctors, args.len)
+  let f = e.pickByTypes(ti.ctors, args)
   if f != nil: return e.callFn(f, args)
   if ti.ctors.len == 0:
     # no constructor: the object's own construction, every field named
     var named = false
     for a in args:
       if a.kind == xnkArgument and a.argName.isSome: named = true
+    if args.len == 0 and ti.fields.len > 0:
+      return ex("{" & e.fieldValues(ti).join(", ") & "} " & ti.name, named(ti.name), fCall)
     if args.len == 0 or args.len == ti.fields.len or named:
       var params: seq[ParamInfo]
       for fl in ti.fields:
@@ -1777,6 +1883,21 @@ const JvMutators = ["add", "addAll", "put", "putAll", "remove", "clear", "append
 
 proc isSetType(t: TType): bool = t.kind == tkSeq and t.name in ["set", "sortedset"]
 
+proc mapTarget(e: Emitter, lhs: XLangNode): Option[(Ex, Ex)]
+
+proc jvPlace(e: Emitter, n: XLangNode): XLangNode =
+  ## `xs.get(i)` / `m.get(k)` read as the place `xs[i]` / `m[k]`, so a
+  ## change to what it holds can be written back; any other node as it is.
+  if n.kind != xnkCallExpr or n.args.len != 1 or n.callee.kind != xnkMemberAccessExpr or
+     n.callee.memberName != "get":
+    return n
+  let saved = e.mark
+  let t = e.expr(n.callee.memberExpr).typ
+  e.rewind saved
+  if t.kind notin {tkSeq, tkMap}: return n
+  XLangNode(kind: xnkIndexExpr, indexExpr: e.jvPlace(n.callee.memberExpr),
+            indexArgs: @[n.args[0].argOf])
+
 proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
               args: seq[XLangNode], isStmt: bool): Option[Ex] =
   proc arg(i: int, t: TType = nil): Ex =
@@ -1784,8 +1905,22 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
     if t.isNil: x else: e.coerce(x, t)
   proc store(value: Ex): Option[Ex] =
     ## the receiver assigned `value`; as a value, the call is the receiver
-    ## (StringBuilder's `append` returns it)
-    let place = e.assignTarget(base)
+    ## (StringBuilder's `append` returns it). A receiver read out of a
+    ## collection (`m.get(k).put(..)`) is stored back into it: Java shares
+    ## the inner object, Tuck copies it
+    # `s.append(a).append(b)`: the inner call has already stored into `s`
+    # and its value is `s`, so the place is the chain's root receiver
+    var root = base
+    while root.kind == xnkCallExpr and root.callee.kind == xnkMemberAccessExpr and
+          root.callee.memberName in ["append", "insert", "reverse", "deleteCharAt"]:
+      root = root.callee.memberExpr
+    let b = e.jvPlace(root)
+    let mt = e.mapTarget(b)
+    if mt.isSome:
+      let (m, k) = mt.get
+      e.mapStore(m, k, value)
+      return some(if isStmt: ex("", tVoid) else: value)
+    let place = e.assignTarget(b)
     e.flush()
     e.line place.code & " = " & value.code
     some(if isStmt: ex("", tVoid) else: place)
@@ -1793,6 +1928,11 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
   proc slice(x, lo, hi: Ex): Ex = e.libCall("strSlice", @[x, lo, hi], tStr)
   proc plus(a, b: Ex): Ex =
     ex(e.asOperand(a, 1, false).code & " + " & e.asOperand(b, 1, true).code, tInt, fBin, 1)
+  if name == "getClass" and args.len == 0:
+    # the class as its name: exact while no subclass is involved (`getClass()
+    # != o.getClass()` in an `equals` whose `o` is already the class)
+    let ti = e.m.userType(recv.typ)
+    if ti != nil: return some(ex("\"" & ti.src & "\"", tStr))
   let eti = e.m.userType(recv.typ)
   if eti != nil and eti.kind == tyEnum:
     case name
@@ -1924,15 +2064,14 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
       if args.len == 1:
         if recv.typ.isSetType:
           let other = e.hoist(arg(0, recv.typ))
-          var acc = recv
           let fn = if recv.typ.name == "sortedset": "seqAddSorted" else: "seqAddUnique"
-          let place = e.assignTarget(base)
+          let acc = e.temp("items")
           e.flush()
+          e.line "var " & acc & " = " & e.asPayload(recv).code
           let it = e.temp("item")
           e.line "for " & it & " in " & other.code & ":"
-          e.line "  " & place.code & " = " & e.libCall(fn, @[place, ex(it, el)], recv.typ).code
-          discard acc
-          return some(ex("", tVoid))
+          e.line "  " & acc & " = " & e.libCall(fn, @[ex(acc, recv.typ), ex(it, el)], recv.typ).code
+          return store(ex(acc, recv.typ))
         return store(e.libCall("seqConcat", @[recv, arg(0, recv.typ)], recv.typ))
     of "get", "elementAt":
       if args.len == 1:
@@ -1940,9 +2079,17 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
         return some(ex(e.asReceiver(recv).code & "[" & i.code & "]", el, fChain))
     of "set":
       if args.len == 2 and isStmt:
-        let place = e.assignTarget(base)
+        let b = e.jvPlace(base)
         let i = e.asPayload(arg(0, tInt))
         let v = e.asPayload(arg(1, el))
+        if b.kind == xnkIndexExpr:
+          # a list held in a collection: changed in a copy, stored back
+          let acc = e.temp("items")
+          e.flush()
+          e.line "var " & acc & " = " & e.asPayload(recv).code
+          e.line acc & "[" & i.code & "] = " & v.code
+          return store(ex(acc, recv.typ))
+        let place = e.assignTarget(b)
         e.flush()
         e.line place.code & "[" & i.code & "] = " & v.code
         return some(ex("", tVoid))
@@ -1991,7 +2138,11 @@ proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
     case name
     of "put":
       if args.len == 2 and isStmt:
-        e.mapStore(e.assignTarget(base), arg(0, recv.typ.key), arg(1, recv.typ.elem))
+        let b = e.jvPlace(base)
+        if b.kind == xnkIndexExpr:   # a map held in a collection: stored back
+          return store(e.libCall("mapSet", @[recv, arg(0, recv.typ.key),
+                                             arg(1, recv.typ.elem)], recv.typ))
+        e.mapStore(e.assignTarget(b), arg(0, recv.typ.key), arg(1, recv.typ.elem))
         return some(ex("", tVoid))
     of "get":
       if args.len == 1: return some(e.mapRead(recv, args[0].argOf, "mapGet", recv.typ.elem))
@@ -2085,6 +2236,7 @@ proc jvQualifiedCall(e: Emitter, owner, name: string, args: seq[XLangNode],
       if args.len == 1:
         let x = arg(0)
         if x.typ.kind == tkSeq and x.typ.elem.kind == tkStr:   # a char[]
+          e.useImport "str"
           return some(ex("{parts: " & e.asPayload(x).code & ", sep: \"\"} joinStr", tStr, fCall))
         return some(e.toStr(x))
     of "join":
@@ -2368,7 +2520,7 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
     let (mn, kn, dn) = rsEntry(XLangNode(kind: xnkCallExpr, args: args,
       callee: XLangNode(kind: xnkMemberAccessExpr, memberExpr: base, memberName: name)))
     if mn != nil:
-      let saved = e.pre.len
+      let saved = e.mark
       let m = e.assignTarget(mn)
       if m.typ.kind == tkMap:
         let k = e.hoist(e.coerce(e.expr(kn, m.typ.key), m.typ.key))
@@ -2376,7 +2528,7 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
                                   m.typ.elem))
         e.mapStore(m, k, v)
         return some(v)
-      e.pre.setLen saved
+      e.rewind saved
   let recv = e.expr(base)
   let res = e.rsResult(recv.typ)
   if res != nil:
@@ -2664,6 +2816,15 @@ proc ctorName(callee: XLangNode): string =
 proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   let callee = n.callee
   let args = n.args
+  if e.m.sourceLang == "java" and args.len == 0 and callee.kind == xnkMemberAccessExpr and
+     callee.memberName == "next" and callee.memberExpr.kind == xnkCallExpr and
+     callee.memberExpr.args.len == 0 and
+     callee.memberExpr.callee.kind == xnkMemberAccessExpr and
+     callee.memberExpr.callee.memberName == "iterator":
+    # `xs.iterator().next()`: a fresh iterator's first step is the first element
+    let xs = e.expr(callee.memberExpr.callee.memberExpr)
+    if xs.typ.kind == tkSeq:
+      return ex(e.asReceiver(xs).code & "[0]", xs.typ.elem, fChain)
   # a sum's variant: `Shape::Circle(r)`, `Shape::Rect { w, h }`
   let (sumTi, vi) = e.sumVariantOf(callee, expected)
   if sumTi != nil:
@@ -2679,6 +2840,22 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if inner != nil and inner.isKnown: x = e.coerce(x, inner)
     x.typ = optOf(x.typ)
     return x
+  # `new T[n][m]` (Java, C#): n lists of m zero values; a dimension left
+  # out (`new T[n][]`) is an empty list
+  if n.isConstructor and callee.kind == xnkArrayType and args.len >= 1:
+    let t = e.m.mapType(callee)
+    var levels: seq[TType]   # the list type at each dimension, outermost first
+    var cur = t
+    for _ in args:
+      if cur.isNil or cur.kind != tkSeq: break
+      levels.add cur
+      cur = cur.elem
+    if levels.len == args.len:
+      var v = e.defaultValue(levels[^1].elem)
+      for i in countdown(args.high, 0):
+        let d = e.coerce(e.expr(args[i].argOf, tInt), tInt)
+        v = e.libCall("seqFilled", @[v, d], levels[i])
+      return v
   # constructors
   if n.isConstructor or e.isTypeName(callee) != nil:
     let ti = e.isTypeName(callee)
@@ -2686,18 +2863,36 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if callee.kind == xnkMemberAccessExpr:
       let t2 = e.m.typeOfDecl(callee.memberName)
       if t2 != nil: return e.construct(t2, args, expected)
-    let built = e.m.mapType(callee)
+    var built = e.m.mapType(callee)
+    if built.kind in {tkSeq, tkMap} and expected != nil and expected.kind == built.kind and
+       not built.isKnown:
+      built = expected   # `new HashMap<>()`: the diamond's types are its target's
     if built.kind in {tkStr, tkSeq, tkMap}:
       # a library collection or a StringBuilder: empty, a copy of its one
       # collection argument, or (an int argument) empty with a capacity
       if args.len == 1:
         let x = e.expr(args[0].argOf)
         if built.kind == tkStr and x.typ.kind == tkStr: return x
+        if built.kind == tkStr and x.typ.kind == tkSeq and x.typ.elem.kind == tkStr:
+          e.useImport "str"   # `new String(char[])`
+          return ex("{parts: " & e.asPayload(x).code & ", sep: \"\"} joinStr", tStr, fCall)
         if built.kind != tkStr and x.typ.kind == built.kind: return x
         if x.typ.kind != tkInt: return e.stubCall("new" & typeName(ctorName(callee)),
                                                   none(Ex), args, expected,
                                                   "new " & ctorName(callee))
         discard x   # a capacity: Tuck sizes its lists itself
+      elif args.len == 3 and built.kind == tkStr:
+        let x = e.expr(args[0].argOf)
+        if x.typ.kind == tkSeq and x.typ.elem.kind == tkStr:
+          # `new String(char[], offset, count)`
+          let off = e.hoist(e.coerce(e.expr(args[1].argOf, tInt), tInt))
+          let cnt = e.coerce(e.expr(args[2].argOf, tInt), tInt)
+          let hi = ex(off.code & " + " & e.asOperand(cnt, 1, true).code, tInt, fBin, 1)
+          let part = e.libCall("seqSlice", @[x, off, hi], x.typ)
+          e.useImport "str"
+          return ex("{parts: " & e.asPayload(part).code & ", sep: \"\"} joinStr", tStr, fCall)
+        return e.stubCall("new" & typeName(ctorName(callee)), none(Ex), args,
+                          expected, "new " & ctorName(callee))
       elif args.len > 1:
         return e.stubCall("new" & typeName(ctorName(callee)), none(Ex), args,
                           expected, "new " & ctorName(callee))
@@ -2726,16 +2921,22 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if local.isSome and local.get.typ.kind == tkFn:
       return e.callThrough(ex(local.get.name, local.get.typ), args)
     if e.lookup(name).isNone:
+      if e.m.sourceLang == "java" and name == "getClass" and args.len == 0 and
+         e.cls != nil and e.cls.findMethods(name).len == 0:
+        return ex("\"" & e.cls.src & "\"", tStr)   # as `x.getClass()` (jvMethod)
       # an implicit-`this` method or a static of the enclosing class
       if e.cls != nil:
         if e.inMember:
-          let f = pickOverload(e.cls.findMethods(name), args.len)
-          if f != nil: return e.callMethod(ex("self", e.selfType), f, args)
-        let s = pickOverload(e.cls.findStatics(name), args.len)
-        if s != nil: return e.callFn(s, args)
+          let f = e.pickByTypes(e.cls.findMethods(name), args)
+          if f != nil: return e.callMethod(ex("self", e.selfType), f, args, expected)
+        var c0 = e.cls   # its statics, then the enclosing classes'
+        while c0 != nil:
+          let s = e.pickByTypes(c0.findStatics(name), args)
+          if s != nil: return e.callFn(s, args, expected)
+          c0 = c0.outer
       if name in e.m.fns:
-        let f = pickOverload(e.m.fns[name], args.len)
-        if f != nil: return e.callFn(f, args)
+        let f = e.pickByTypes(e.m.fns[name], args)
+        if f != nil: return e.callFn(f, args, expected)
       let b = e.builtinCall(name, args, expected, isStmt)
       if b.isSome: return b.get
     return e.stubCall(name, none(Ex), args, expected, name & "(...)")
@@ -2744,15 +2945,15 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     let name = callee.memberName
     # base(...).m / super.m: the base class's member, flattened into ours
     if base.kind == xnkBaseExpr and e.inMember:
-      let f = pickOverload(e.cls.findMethods(name), args.len)
+      let f = e.pickByTypes(e.cls.findMethods(name), args)
       if f != nil:
         e.note "call to base `" & name & "` resolved to " & e.cls.src & "'s own"
-        return e.callMethod(ex("self", e.selfType), f, args)
+        return e.callMethod(ex("self", e.selfType), f, args, expected)
     # a static, or a library call through a class or package name
     let ti = e.isTypeName(base)
     if ti != nil:
-      let s = pickOverload(ti.findStatics(name), args.len)
-      if s != nil: return e.callFn(s, args)
+      let s = e.pickByTypes(ti.findStatics(name), args)
+      if s != nil: return e.callFn(s, args, expected)
       if ti.kind == tyEnum and name == "values" and args.len == 0:
         var vs: seq[string]
         for (_, tn) in ti.enumMembers: vs.add ti.name & "." & tn
@@ -2768,16 +2969,16 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
         return e.stubCall(valueName(dn.replace(".", "_")) & typeName(name), none(Ex),
                           args, expected, dn & "." & name & "(...)")
     if e.m.sourceLang == "rust":
-      let saved = e.pre.len
+      let saved = e.mark
       let r = e.rsMethod(base, name, args, expected, isStmt)
       if r.isSome: return r.get
-      e.pre.setLen saved   # not one of std's: the receiver is read again below
+      e.rewind saved   # not one of std's: the receiver is read again below
     # a method of a known receiver
     let recv = e.expr(base)
     let rti = e.m.userType(recv.typ)
     if rti != nil:
-      let f = pickOverload(rti.findMethods(name), args.len)
-      if f != nil: return e.callMethod(recv, f, args)
+      let f = e.pickByTypes(rti.findMethods(name), args)
+      if f != nil: return e.callMethod(recv, f, args, expected)
       let fi = rti.findField(name)
       if fi >= 0 and rti.fields[fi].typ.kind == tkFn:
         # a fn stored in a field: `{..} obj.field`
@@ -3268,10 +3469,10 @@ proc mapRead(e: Emitter, m: Ex, key: XLangNode, fn: string, ret: TType): Ex =
 proc mapTarget(e: Emitter, lhs: XLangNode): Option[(Ex, Ex)] =
   ## For `m[k]` with `m` a map: the map, as an assignable place, and the key.
   if lhs.kind != xnkIndexExpr or lhs.indexArgs.len != 1: return
-  let saved = e.pre.len
+  let saved = e.mark
   let m = e.assignTarget(lhs.indexExpr)
   if m.typ.kind != tkMap:
-    e.pre.setLen saved
+    e.rewind saved
     return
   some((m, e.coerce(e.expr(lhs.indexArgs[0], m.typ.key), m.typ.key)))
 
@@ -3322,7 +3523,16 @@ proc captures(e: Emitter, n: XLangNode): seq[string] =
       captured.add k.identName)
   captured
 
-proc isInPlaceCall(callee: XLangNode): bool
+proc inPlaceArg(callee: XLangNode): int
+proc heldIn(n: XLangNode): XLangNode =
+  ## What `n` is read out of when it is `c.get(k)` (Java's collections): a
+  ## change to it is stored back into `c` (`jvPlace`), so `c` is written.
+  ## Syntactic, so over-approximate on a user `get`: the safe side.
+  result = n
+  while result.kind == xnkCallExpr and result.args.len == 1 and
+        result.callee.kind == xnkMemberAccessExpr and result.callee.memberName == "get":
+    result = result.callee.memberExpr
+proc inPlaceTarget(call: XLangNode): XLangNode
 
 proc writesAny(e: Emitter, n: XLangNode, names: seq[string]): bool =
   ## Whether `n` may change any of `names`: assigns to, steps, takes the
@@ -3344,8 +3554,8 @@ proc writesAny(e: Emitter, n: XLangNode, names: seq[string]): bool =
     of xnkRefExpr: hit(k.refExpr)
     of xnkCallExpr:
       if k.callee.kind == xnkMemberAccessExpr and k.callee.memberName in e.mutators:
-        hit(k.callee.memberExpr)
-      if k.callee.isInPlaceCall and k.args.len > 0: hit(k.args[0].argOf)
+        hit(k.callee.memberExpr.heldIn)
+      if k.inPlaceTarget != nil: hit(k.inPlaceTarget)
     else: discard)
   found
 
@@ -3722,11 +3932,11 @@ proc setterFor(e: Emitter, lhs: XLangNode): (Option[Ex], FnInfo) =
       ti = e.cls
     else:
       if e.isTypeName(lhs.memberExpr) != nil: return (none(Ex), nil)
-      let saved = e.pre.len
+      let saved = e.mark
       recv = e.expr(lhs.memberExpr)
       ti = e.m.userType(recv.typ)
       if ti.isNil or ti.findField(name) >= 0:
-        e.pre.setLen saved
+        e.rewind saved
         return (none(Ex), nil)
   if ti.findField(name) >= 0: return (none(Ex), nil)
   let f = pickOverload(ti.findMethods("set" & name), 1)
@@ -3761,6 +3971,12 @@ proc assign(e: Emitter, lhs, rhs: XLangNode) =
   let target = e.assignTarget(lhs)
   var v = e.coerce(e.expr(rhs, target.typ), target.typ)
   if v.form == fEmptyList: v.form = fAtom
+  if lhs.kind == xnkIndexExpr and v.typ.kind == tkStr and v.form == fChain and
+     v.code.endsWith("]"):
+    # `xs[i] = ys[j]`: Tuck's Nim backend stores the element of `ys` without a
+    # copy, so it dangles once `ys` is dropped (a Tuck compiler bug). A
+    # concatenation is a fresh string.
+    v = ex(v.code & " + \"\"", tStr, fBin, 1)
   e.flush()
   e.line target.code & " = " & v.code
 
@@ -3785,7 +4001,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
     # `*m.entry(k).or_insert(v) += x`: m[k], v when absent, updated
     let (mn, kn, dn) = rsEntry(n.binaryLeft)
     if mn != nil:
-      let saved = e.pre.len
+      let saved = e.mark
       let m = e.assignTarget(mn)
       if m.typ.kind == tkMap:
         let k = e.hoist(e.coerce(e.expr(kn, m.typ.key), m.typ.key))
@@ -3802,11 +4018,11 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
                      m.typ.elem, fBin, prec)
           e.mapStore(m, k, v)
           return
-      e.pre.setLen saved
+      e.rewind saved
   if n.binaryLeft.kind == xnkIndexExpr:
-    let saved = e.pre.len
+    let saved = e.mark
     let b = e.expr(n.binaryLeft.indexExpr)
-    e.pre.setLen saved
+    e.rewind saved
     if b.typ.kind == tkMap:
       # `m[k] += v` → `m[k] = m[k] + v`, through mapGet and mapSet, the key
       # read once
@@ -3825,7 +4041,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
       e.assign(lhs, XLangNode(kind: xnkBinaryExpr, binaryOp: baseOp,
                               binaryLeft: lhs, binaryRight: n.binaryRight))
       return
-  let saved = e.pre.len
+  let saved = e.mark
   let target = e.assignTarget(n.binaryLeft)
   if e.m.sourceLang == "go" and target.typ.kind == tkInt and target.typ.name.len > 0 and
      op in {opAddAssign, opSubAssign, opMulAssign, opShiftLeftAssign, opDivAssign,
@@ -3840,7 +4056,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
       else: opShiftLeft
     if target.typ.wraps(baseOp) or target.typ.u64Op(baseOp).len > 0 or
        (baseOp == opMul and target.typ.intWidth.bits == 32):
-      e.pre.setLen saved
+      e.rewind saved
       e.assign(n.binaryLeft, XLangNode(kind: xnkBinaryExpr, binaryOp: baseOp,
                                        binaryLeft: n.binaryLeft, binaryRight: n.binaryRight))
       return
@@ -3930,7 +4146,7 @@ proc mentions(n: XLangNode, names: HashSet[string]): bool =
 proc fieldsOf(e: Emitter, rhs: XLangNode, count: int): seq[XLangNode] =
   ## The `count` values of a tuple-valued `rhs` (a call returning several
   ## results), each a read of a temp's field; empty when `rhs` is not one.
-  let saved = e.pre.len
+  let saved = e.mark
   var v: Ex
   if count == 2 and rhs.kind == xnkIndexExpr and rhs.indexArgs.len == 1:
     let m = e.expr(rhs.indexExpr)
@@ -3938,10 +4154,10 @@ proc fieldsOf(e: Emitter, rhs: XLangNode, count: int): seq[XLangNode] =
       v = e.mapRead(m, rhs.indexArgs[0], "mapLookup",
                     recordOf(@[(name: "v0", typ: m.typ.elem), (name: "v1", typ: tBool)]))
     else:
-      e.pre.setLen saved
+      e.rewind saved
   if v.typ.isNil: v = e.expr(rhs)
   if v.typ.kind != tkRecord or v.typ.fields.len != count:
-    e.pre.setLen saved
+    e.rewind saved
     return
   let t = e.bindTemp(v)
   for f in v.typ.fields:
@@ -4016,9 +4232,9 @@ proc exprStmt(e: Emitter, n: XLangNode) =
   of xnkUnaryExpr:
     if n.unaryOp in {opPreIncrement, opPostIncrement, opPreDecrement, opPostDecrement}:
       if n.unaryOperand.kind == xnkIndexExpr:
-        let saved = e.pre.len
+        let saved = e.mark
         let b = e.expr(n.unaryOperand.indexExpr)
-        e.pre.setLen saved
+        e.rewind saved
         if b.typ.kind == tkMap:
           e.compoundAssign(XLangNode(kind: xnkBinaryExpr,
             binaryOp: if n.unaryOp in {opPreIncrement, opPostIncrement}: opAddAssign
@@ -4026,12 +4242,12 @@ proc exprStmt(e: Emitter, n: XLangNode) =
             binaryLeft: n.unaryOperand,
             binaryRight: XLangNode(kind: xnkIntLit, literalValue: "1")))
           return
-      let saved = e.pre.len
+      let saved = e.mark
       let x = e.assignTarget(n.unaryOperand)
       if e.m.sourceLang == "go" and x.typ.kind == tkInt and
          (x.typ.wraps(opAdd) or x.typ.u64Op(opAdd).len > 0):
         # `b++` on a byte wraps at 256
-        e.pre.setLen saved
+        e.rewind saved
         e.compoundAssign(XLangNode(kind: xnkBinaryExpr,
           binaryOp: if n.unaryOp in {opPreIncrement, opPostIncrement}: opAddAssign
                     else: opSubAssign,
@@ -4052,8 +4268,11 @@ proc exprStmt(e: Emitter, n: XLangNode) =
       return   # a lowered `pass`
     # list append: `xs.add(v)` → `xs = xs.push {v}`
     if c.kind == xnkMemberAccessExpr and c.memberName in SeqAppendNames and n.args.len == 1:
+      let saved = e.mark
       let recv = e.expr(c.memberExpr)
-      if recv.typ.kind == tkSeq:
+      if recv.typ.kind != tkSeq or recv.typ.name in ["set", "sortedset"]:
+        e.rewind saved   # not a list: the call below reads the receiver again
+      else:
         e.useImport "seq"
         let v = e.pushValue(e.coerce(e.expr(n.args[0].argOf, recv.typ.elem), recv.typ.elem))
         e.flush()
@@ -5068,6 +5287,12 @@ proc stmt(e: Emitter, n: XLangNode) =
   of xnkFuncDecl, xnkClassDecl, xnkStructDecl, xnkInterfaceDecl, xnkEnumDecl:
     e.note "local declaration of " & $n.kind & " not translated"
     e.line "# untranslated: local " & $n.kind
+  of xnkBaseCall:
+    if n.arguments.len == 0 and (e.cls == nil or e.cls.parent == nil):
+      return   # `super()` with no base class: Object's constructor does nothing
+    e.note "constructor chaining (`base(...)`/`super(...)`) not translated"
+    e.flush()
+    e.line "# untranslated: constructor chaining"
   else:
     e.note "statement " & $n.kind & " not translated"
     e.flush()
@@ -5161,12 +5386,24 @@ proc computeMutators(m: Model): HashSet[string] =
           changed = true
   muts
 
-proc isInPlaceCall(callee: XLangNode): bool =
-  ## Go library calls that change their first argument: the translation
-  ## assigns it (`delete(m, k)` → `m = {...} mapDelete`).
-  let d = dottedName(callee)
-  d in ["delete", "copy", "sort.Strings", "sort.Ints", "sort.Float64s", "sort.Slice",
-        "sort.SliceStable"]
+proc inPlaceArg(callee: XLangNode): int =
+  ## Which argument a library call changes in place (-1: none): the
+  ## translation assigns it (`delete(m, k)` → `m = {...} mapDelete`).
+  ## Over-approximate on a same-named user fn, which is the safe side: the
+  ## argument is then only declared `var`.
+  case dottedName(callee)
+  of "delete", "copy", "sort.Strings", "sort.Ints", "sort.Float64s", "sort.Slice",
+     "sort.SliceStable",                                         # Go
+     "Arrays.fill", "Arrays.sort", "Collections.sort", "Collections.reverse",
+     "Collections.swap", "Collections.shuffle":                  # Java
+    0
+  of "System.arraycopy": 2   # (src, srcPos, dest, destPos, length)
+  else: -1
+
+proc inPlaceTarget(call: XLangNode): XLangNode =
+  ## The argument `call` changes in place, or nil.
+  let i = inPlaceArg(call.callee)
+  if i >= 0 and i < call.args.len: call.args[i].argOf else: nil
 
 proc callees(e: Emitter, call: XLangNode): seq[FnInfo] =
   ## The fns a call may reach, read off its callee's name: a free fn or
@@ -5209,9 +5446,9 @@ proc writesThrough(e: Emitter, body: XLangNode, name: string): bool =
         if through(x): found = true
     if k.kind == xnkCallExpr:
       if k.callee.kind == xnkMemberAccessExpr and k.callee.memberName in e.mutators and
-         rootName(k.callee.memberExpr) == name:
+         rootName(k.callee.memberExpr.heldIn) == name:
         found = true
-      if k.args.len > 0 and isInPlaceCall(k.callee) and rootName(k.args[0].argOf) == name:
+      if k.inPlaceTarget != nil and rootName(k.inPlaceTarget) == name:
         found = true
       for a in e.writtenArgs(k):
         if rootName(a) == name: found = true)
@@ -5260,8 +5497,8 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
     if t != nil:
       let n = rootName(t)
       if n.len > 0: r.incl n
-    if k.kind == xnkCallExpr and k.args.len > 0 and isInPlaceCall(k.callee):
-      let n = rootName(k.args[0].argOf)
+    if k.kind == xnkCallExpr and k.inPlaceTarget != nil:
+      let n = rootName(k.inPlaceTarget)
       if n.len > 0: r.incl n
     if k.kind == xnkCallExpr:
       for a in e.writtenArgs(k):
@@ -5277,7 +5514,7 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
         if n.len > 0: r.incl n
     if k.kind == xnkCallExpr and k.callee.kind == xnkMemberAccessExpr and
        k.callee.memberName in mutators:
-      let n = rootName(k.callee.memberExpr)
+      let n = rootName(k.callee.memberExpr.heldIn)
       if n.len > 0: r.incl n
     if rust and k.kind == xnkCallExpr and k.callee.kind == xnkMemberAccessExpr and
        k.callee.memberName == "entry":
@@ -5290,7 +5527,17 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
 # Functions
 # =============================================================================
 
+proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut
+
 proc emitFnBody(e: Emitter, f: FnInfo): FnOut =
+  ## A generic fn's instance is emitted with its type parameters bound, so
+  ## the types inside its body are concrete.
+  let saved = e.m.typeParams
+  for k, v in f.bound: e.m.typeParams[k] = v
+  result = e.emitFnBodyInner(f)
+  e.m.typeParams = saved
+
+proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
   result = FnOut(fn: f)
   e.cur = result
   e.fn = f
@@ -5324,12 +5571,7 @@ proc emitFnBody(e: Emitter, f: FnInfo): FnOut =
       e.scopes[0][p.src] = Local(name: copy, typ: p.typ)
   if f.kind == fkCtor:
     let ti = f.owner
-    var parts: seq[string]
-    for fl in ti.fields:
-      var v = if fl.init != nil: e.coerce(e.expr(fl.init, fl.typ), fl.typ)
-              else: e.defaultValue(fl.typ)
-      v = e.asPayload(v)
-      parts.add fl.name & ": " & v.code
+    let parts = e.fieldValues(ti)
     e.flush()
     e.line "var self = {" & parts.join(", ") & "} " & ti.name
     for init in f.initializers:
@@ -5447,6 +5689,15 @@ proc writtenAnywhere(e: Emitter): HashSet[string] =
         if r.len > 0: written.incl r)
   written
 
+proc holdsStaticsOnly(ti: TypeInfo): bool =
+  ## A class with no fields and no method bodies (a Java/C# utility class):
+  ## Tuck has no empty object, so neither it nor its constructor is emitted;
+  ## its statics are module fns.
+  if ti.kind != tyObject or ti.fields.len > 0: return false
+  for f in ti.methods:
+    if f.body != nil: return false
+  true
+
 proc emitModule*(e: Emitter, header: seq[string]): string =
   let m = e.m
   let written = e.writtenAnywhere
@@ -5470,24 +5721,34 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
     mf.params = @[]
   # bodies
   for fs in m.fns.values:
-    for f in fs: e.outs.add e.emitFnBody(f)
+    for f in fs:
+      if f.typeVars.len == 0: e.outs.add e.emitFnBody(f)
   for ti in m.types.values:
     if ti.kind notin {tyObject, tyEnum}: continue
-    for f in ti.ctors: e.outs.add e.emitFnBody(f)
-    for f in ti.statics: e.outs.add e.emitFnBody(f)
+    if not ti.holdsStaticsOnly:
+      for f in ti.ctors: e.outs.add e.emitFnBody(f)
+    for f in ti.statics:
+      if f.typeVars.len == 0: e.outs.add e.emitFnBody(f)
     for f in ti.methods:
-      if f.body != nil: e.outs.add e.emitFnBody(f)
+      if f.typeVars.len > 0: discard   # a generic template: its instances are emitted
+      elif f.body != nil: e.outs.add e.emitFnBody(f)
       else:
         e.note "abstract method " & ti.src & "." & f.src & " left pending"
     for s in ti.staticVars:
       e.note "static variable " & ti.src & "." & s & " not translated"
   # lambdas lifted while emitting (which may lift more)
+  # and generic fns' instances, made by the calls emitted so far (which may
+  # make more)
   var nLifted = 0
-  while nLifted < e.lifted.len:
-    let f = e.lifted[nLifted]
-    inc nLifted
-    e.outs.add e.emitFnBody(f)
-    m.fns[f.src & $nLifted] = @[f]
+  while nLifted < e.lifted.len or m.newInstances.len > 0:
+    while nLifted < e.lifted.len:
+      let f = e.lifted[nLifted]
+      inc nLifted
+      e.outs.add e.emitFnBody(f)
+      m.fns[f.src & $nLifted] = @[f]
+    let batch = m.newInstances
+    m.placeInstances()
+    for f in batch: e.outs.add e.emitFnBody(f)
   e.settleEffects()
   var byFn = initTable[FnInfo, FnOut]()
   for o in e.outs: byFn[o.fn] = o
@@ -5538,10 +5799,12 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       # its methods: fns taking it as `self` (called `{self: d} f` or `d.f`)
       for f in ti.methods:
         if f.body.isNil: continue
+        if f notin byFn: continue   # a generic template
         o.add e.signature(f, f.name, ti.name) & ":"
         for l in byFn[f].lines: o.add "  " & l
         o.add ""
       for f in ti.statics:
+        if f notin byFn: continue   # a generic template
         o.add e.signature(f, f.name, "") & ":"
         for l in byFn[f].lines: o.add "  " & l
         o.add ""
@@ -5570,31 +5833,28 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
   # objects with their member fns
   for ti in m.types.values:
     if ti.kind != tyObject: continue
-    var hasMembers = ti.fields.len > 0
-    for f in ti.methods:
-      if f.body != nil: hasMembers = true
-    if not hasMembers:
-      # a holder of statics only (a Java/C# utility class): its fns are
-      # module-level already, and Tuck has no empty object
-      continue
+    if ti.holdsStaticsOnly: continue
     o.add "object " & ti.name & ":"
     for i in ti.ifaces: o.add "  satisfies " & i.name
     for f in ti.fields: o.add "  " & f.name & ": " & $concrete(f.typ)
     for f in ti.methods:
       if f.body.isNil: continue
       o.add ""
+      if f notin byFn: continue   # a generic template
       o.add "  " & e.signature(f, f.name, ti.name) & ":"
       for l in byFn[f].lines: o.add "    " & l
     o.add ""
   # module-level fns: constructors, statics, free fns
   for ti in m.types.values:
     if ti.kind != tyObject: continue
-    for f in ti.ctors & ti.statics:
+    for f in (if ti.holdsStaticsOnly: ti.statics else: ti.ctors & ti.statics):
+      if f notin byFn: continue   # a generic template
       o.add e.signature(f, f.name, "") & ":"
       for l in byFn[f].lines: o.add "  " & l
       o.add ""
   for fs in m.fns.values:
     for f in fs:
+      if f notin byFn: continue   # a generic template
       o.add e.signature(f, f.name, "") & ":"
       for l in byFn[f].lines: o.add "  " & l
       o.add ""

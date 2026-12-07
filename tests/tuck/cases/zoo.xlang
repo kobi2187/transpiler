@@ -1,6 +1,7 @@
 # Java-style classes: inheritance, a ctor chain, statics, nested loops with
 # `break`, list growth. `bump` mutates the Inventory it is given; Tuck objects
-# are values, so main's `inv` does not see that `add` (total 16; Java: 17).
+# are values, so `bump` returns it and the call assigns it back (total 17, as
+# in Java).
 module zoo
 | source: java
 | body:

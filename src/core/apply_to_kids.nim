@@ -26,12 +26,14 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     if node.returnType.isSome(): 
       visit node.returnType.get, p
     visit node.body, p
+    for item in node.funcGenericParams.mitems: visit item, p
   of xnkMethodDecl:
     if node.receiver.isSome():
       visit node.receiver.get, p
     for item in node.mparams.mitems: visit item, p
     if node.mreturnType.isSome(): visit node.mreturnType.get, p
     visit node.mbody, p
+    for item in node.methodGenericParams.mitems: visit item, p
 
   of xnkIteratorDecl:
     for item in node.iteratorParams.mitems: visit item, p

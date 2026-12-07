@@ -429,9 +429,6 @@ public class JavaToXLangParser {
         if (member instanceof MethodDeclaration) {
             return convertMethodDeclaration((MethodDeclaration) member);
         } else if (member instanceof FieldDeclaration) {
-            // Note: convertFieldDeclaration now returns only the first variable declarator
-            // To handle multiple declarators, we would need to return an array
-            // For now, keeping it simple with first declarator only
             return convertFieldDeclaration((FieldDeclaration) member);
         } else if (member instanceof ConstructorDeclaration) {
             return convertConstructorDeclaration((ConstructorDeclaration) member);
@@ -478,6 +475,9 @@ public class JavaToXLangParser {
 
         node.set("mparams", convertParameters(method.getParameters()));
         node.set("mreturnType", convertType(method.getType()));
+        if (method.getTypeParameters().isNonEmpty()) {
+            node.set("methodGenericParams", convertTypeParameters(method.getTypeParameters()));
+        }
         // mbody is required by xlangtypes - use empty block for abstract methods
         if (method.getBody().isPresent()) {
             node.set("mbody", convertBlockStmt(method.getBody().get()));
@@ -503,23 +503,25 @@ public class JavaToXLangParser {
 
     private static ObjectNode convertFieldDeclaration(FieldDeclaration field) {
         incrementStat("FieldDeclaration");
-
-        // Handle case where there are multiple variable declarators
+        // `int a = 1, b;`: one field each, in a block (the model flattens a
+        // block of members)
         if (field.getVariables().size() > 1) {
-            System.err.println("WARNING: Field has multiple declarators, only first will be captured: " +
-                              field.getVariables().stream()
-                                  .map(v -> v.getNameAsString())
-                                  .reduce((a, b) -> a + ", " + b).orElse(""));
+            ObjectNode block = mapper.createObjectNode();
+            block.put("kind", "xnkBlockStmt");
+            ArrayNode fields = mapper.createArrayNode();
+            for (VariableDeclarator v : field.getVariables()) fields.add(convertFieldDeclarator(field, v));
+            block.set("blockBody", fields);
+            return block;
         }
+        return convertFieldDeclarator(field, field.getVariables().get(0));
+    }
 
+    private static ObjectNode convertFieldDeclarator(FieldDeclaration field, VariableDeclarator var) {
         ObjectNode node = mapper.createObjectNode();
         node.put("kind", "xnkFieldDecl");
-
-        // Field data
-        VariableDeclarator firstVar = field.getVariables().get(0);
-        node.put("fieldName", firstVar.getNameAsString());
-        node.set("fieldType", convertType(firstVar.getType()));
-        firstVar.getInitializer().ifPresent(init ->
+        node.put("fieldName", var.getNameAsString());
+        node.set("fieldType", convertType(var.getType()));
+        var.getInitializer().ifPresent(init ->
             node.set("fieldInitializer", convertExpression(init)));
 
         // Inline modifier fields
@@ -1306,11 +1308,27 @@ public class JavaToXLangParser {
 
     private static ObjectNode convertVariableDeclarationExpr(VariableDeclarationExpr expr) {
         incrementStat("VariableDeclarationExpr");
+        // `double a = 1, b = 2;`: one declaration each, in a block (as the C#
+        // parser writes it; a block that only declares adds no scope)
+        if (expr.getVariables().size() > 1) {
+            ObjectNode block = mapper.createObjectNode();
+            block.put("kind", "xnkBlockStmt");
+            ArrayNode decls = mapper.createArrayNode();
+            for (VariableDeclarator v : expr.getVariables()) {
+                ObjectNode d = mapper.createObjectNode();
+                d.put("kind", "xnkVarDecl");
+                d.put("declName", v.getNameAsString());
+                d.set("declType", convertType(v.getType()));
+                v.getInitializer().ifPresent(init -> d.set("initializer", convertExpression(init)));
+                decls.add(d);
+            }
+            block.set("blockBody", decls);
+            return block;
+        }
         ObjectNode node = mapper.createObjectNode();
         node.put("kind", "xnkVarDecl");
 
         // xlangtypes expects: declName, declType, initializer
-        // Java can have multiple vars, but xlang expects one per node - use first
         if (expr.getVariables().isNonEmpty()) {
             VariableDeclarator firstVar = expr.getVariables().get(0);
             node.put("declName", firstVar.getNameAsString());
@@ -1416,7 +1434,7 @@ public class JavaToXLangParser {
             if (tp.getTypeBound().isNonEmpty()) {
                 ArrayNode bounds = mapper.createArrayNode();
                 tp.getTypeBound().forEach(bound -> bounds.add(convertType(bound)));
-                param.set("genericBounds", bounds);
+                param.set("bounds", bounds);
             }
             params.add(param);
         });

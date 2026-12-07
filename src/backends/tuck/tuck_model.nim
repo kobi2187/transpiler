@@ -21,6 +21,9 @@ import tuck_names, tuck_lib
 # Types
 # =============================================================================
 
+const RefLangs* = ["java", "csharp", "kotlin", "scala", "typescript", "python", "php"]
+  ## languages whose class instances and collections are passed by reference
+
 type
   TKind* = enum
     tkUnknown   ## not inferable; the emitter falls back to holes
@@ -192,6 +195,10 @@ type
     origRet*: TType         ## `ret` before write-back params were added to it
     isGlobal*: bool         ## a module variable nothing writes, read by calling
                             ## this fn (`promoteGlobals`)
+    typeVars*: seq[string]  ## a generic fn's type parameters: it is a template,
+                            ## never emitted; each use calls an instance
+    bound*: Table[string, TType]   ## an instance: its type parameters' types
+    instances*: OrderedTable[string, FnInfo]   ## a template's, by bound types
 
   FieldInfo* = object
     src*: string
@@ -226,6 +233,8 @@ type
     ifaces*: seq[TypeInfo]        ## interfaces satisfied (declared, inherited or structural)
     enumMembers*: seq[tuple[src, name: string]]
     variants*: seq[VariantInfo]   ## tySum: in declaration order
+    outer*: TypeInfo              ## the class a nested class is declared in: its
+                                  ## statics are in scope unqualified (Java)
     genericParams*: seq[string]   ## tySum: type parameters, as written. Such a
                                   ## sum is a template, never emitted itself:
                                   ## each use with known arguments is an instance
@@ -251,7 +260,8 @@ type
     aliasParams*: Table[string, seq[string]]      ## a generic alias's parameters
     instances*: OrderedTable[string, TypeInfo]    ## generic sums made concrete, by
                                                   ## template and arguments
-    typeParams: Table[string, TType]   ## while instantiating: parameter → argument
+    typeParams*: Table[string, TType]  ## while instantiating: parameter → argument
+    newInstances*: seq[FnInfo]          ## generic fn instances not yet placed
     named: bool                        ## assignNames has run
     fns*: OrderedTable[string, seq[FnInfo]]       ## free fns by source name, overloads in order
     consts*: OrderedTable[string, ConstInfo]      ## module consts by source name
@@ -353,6 +363,8 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     return
   if short in MapNames and args.len == 2:
     return mapOf(m.mapType(args[0]), m.mapType(args[1]))
+  if short in MapNames and args.len == 0:
+    return mapOf(tUnknown, tUnknown)   # Java's diamond `new HashMap<>()`: from its use
   if short in OptNames and args.len > 0:
     # Rust's Option is a value that may be absent, read only through a
     # match, `?` or its methods: Tuck's `T?`. Elsewhere nullability is not
@@ -546,6 +558,18 @@ proc pickOverload*(cands: seq[FnInfo], argc: int): FnInfo =
 # Collection
 # =============================================================================
 
+proc isRefType(m: Model, t: TType): bool =
+  ## Whether a value of `t` is shared, not copied, when passed in a language
+  ## where classes and collections are references.
+  case t.kind
+  of tkSeq, tkMap: true
+  of tkNamed:
+    for ti in m.types.values:
+      if ti.name == t.name:
+        return ti.kind == tyObject and ti.node != nil and ti.node.kind == xnkClassDecl
+    false
+  else: false
+
 proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
   var names: NameSet
   names.incl "self"
@@ -563,6 +587,9 @@ proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
     elif m.sourceLang == "rust" and p.paramType.isSome:
       # `&mut T`, the one Rust parameter whose writes the caller sees
       byRef = p.paramType.get.kind == xnkPointerType
+    elif m.sourceLang in RefLangs:
+      # every array, collection and class instance is passed by reference
+      byRef = m.isRefType(t)
     result.add ParamInfo(src: p.paramName,
                          name: names.fresh(base),
                          typ: t,
@@ -667,11 +694,120 @@ proc addConst(m: Model, src: string, typ: Option[XLangNode], value: XLangNode,
   if owner.isNil: m.consts[src] = ci
   else: m.classConsts[owner.src & "." & src] = ci
 
+proc genericParamsOf(node: XLangNode): seq[XLangNode] =
+  if node.isNil: return
+  case node.kind
+  of xnkFuncDecl: node.funcGenericParams
+  of xnkMethodDecl: node.methodGenericParams
+  else: @[]
+
 proc newFn(m: Model, kind: FnKind, owner: TypeInfo, src: string,
            params: seq[ParamInfo], ret: TType, body: XLangNode,
            node: XLangNode): FnInfo =
-  FnInfo(src: src, kind: kind, owner: owner, params: params, ret: ret,
-         body: body, node: node)
+  result = FnInfo(src: src, kind: kind, owner: owner, params: params, ret: ret,
+                  body: body, node: node)
+  for g in genericParamsOf(node):
+    if g.kind == xnkGenericParameter: result.typeVars.add g.genericParamName
+  if m.sourceLang == "java" and src != "equals" and node != nil and
+     node.kind in {xnkFuncDecl, xnkMethodDecl}:
+    # a parameter typed `Object` takes any value: an implicit type parameter
+    # of its own, bound at each use (`checkArgument(boolean, Object)`)
+    let ps = if node.kind == xnkFuncDecl: node.params else: node.mparams
+    for i, p in ps:
+      if p.kind == xnkParameter and p.paramType.isSome and
+         p.paramType.get.kind == xnkNamedType and
+         p.paramType.get.typeName in ["Object", "java.lang.Object"]:
+        let v = "Object " & $i   # no source type has a space
+        p.paramType = some(XLangNode(kind: xnkNamedType, typeName: v))
+        result.typeVars.add v
+
+proc srcSignature*(f: FnInfo): (seq[XLangNode], Option[XLangNode]) =
+  ## The parameter type nodes (`nil` where untyped) and the result type node
+  ## a fn was declared with, the receiver left out.
+  var ps: seq[XLangNode]
+  var ret: Option[XLangNode]
+  case f.node.kind
+  of xnkFuncDecl:
+    ps = f.node.params
+    ret = f.node.returnType
+  of xnkMethodDecl:
+    ps = f.node.mparams
+    ret = f.node.mreturnType
+  else: discard
+  var types: seq[XLangNode]
+  for i, p in ps:
+    if p.kind != xnkParameter: continue
+    if f.kind == fkMethod and i == 0 and p.paramName in ["self", "cls", "this"]: continue
+    types.add(if p.paramType.isSome: p.paramType.get else: nil)
+  (types, ret)
+
+proc unify*(m: Model, node: XLangNode, t: TType, vars: seq[string],
+            bound: var Table[string, TType]) =
+  ## Bind the type variables `node` (a declared type) mentions from `t`,
+  ## the type a value in its place has: `List<T>` against `Seq[str]` binds
+  ## `T` to `str`. A binding already made stands.
+  if node.isNil or t.isNil or not t.isKnown: return
+  case node.kind
+  of xnkNamedType:
+    if node.typeName in vars and node.typeName notin bound: bound[node.typeName] = t
+  of xnkGenericType:
+    let g = node.genericArgs
+    let shape = m.mapType(node)
+    if shape.kind == tkSeq and t.kind == tkSeq and g.len >= 1:
+      m.unify(g[0], t.elem, vars, bound)
+    elif shape.kind == tkMap and t.kind == tkMap and g.len >= 2:
+      m.unify(g[0], t.key, vars, bound)
+      m.unify(g[1], t.elem, vars, bound)
+    elif shape.kind == tkOpt and t.kind == tkOpt and g.len >= 1:
+      m.unify(g[0], t.elem, vars, bound)
+  of xnkArrayType:
+    if t.kind == tkSeq: m.unify(node.elementType, t.elem, vars, bound)
+  else: discard
+
+proc typeLabel(t: TType): string =
+  ## A type as a name part: `Map[Parity, str]` → `MapParityStr`.
+  var part = ""
+  for c in $t:
+    if c in {'a'..'z', 'A'..'Z', '0'..'9'}: part.add c
+    else:
+      if part.len > 0: result.add typeName(part)
+      part = ""
+  if part.len > 0: result.add typeName(part)
+
+proc instantiate*(m: Model, f: FnInfo, bound: Table[string, TType]): FnInfo =
+  ## Generic fn `f` with its type parameters bound: Tuck cannot infer a type
+  ## parameter that only the result mentions (`newHashMap<T, D>()`), so each
+  ## use calls a copy of its own. The copy's body is emitted with `bound`
+  ## in force (`typeParams`), so the types inside it are concrete too.
+  var key = ""
+  for v in f.typeVars: key.add "|" & $bound.getOrDefault(v, tUnknown)
+  if key in f.instances: return f.instances[key]
+  let saved = m.typeParams
+  for k, v in bound: m.typeParams[k] = v
+  let (ps, ret) = f.srcSignature
+  var params = f.params
+  for i in 0 ..< min(params.len, ps.len):
+    if ps[i] != nil: params[i].typ = m.mapType(ps[i])
+  let rt = if ret.isSome: m.mapType(ret.get) else: f.ret
+  m.typeParams = saved
+  result = FnInfo(src: f.src, kind: f.kind, owner: f.owner, params: params, ret: rt,
+                  body: f.body, node: f.node, selfName: f.selfName,
+                  selfByValue: f.selfByValue, bound: bound)
+  var suffix = ""
+  for v in f.typeVars: suffix.add typeLabel(bound.getOrDefault(v, tUnknown))
+  result.name = m.taken.fresh(f.name & suffix)
+  f.instances[key] = result
+  m.newInstances.add result   # emitted, then placed, by the emitter
+
+proc placeInstances*(m: Model) =
+  ## Put the instances made so far where their template was declared.
+  for f in m.newInstances:
+    if f.owner != nil:
+      if f.kind == fkMethod: f.owner.methods.add f
+      else: f.owner.statics.add f
+    else:
+      m.fns.mgetOrPut(f.src & " " & f.name, @[]).add f
+  m.newInstances = @[]
 
 proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode)
 
@@ -711,6 +847,16 @@ proc collectProperty(m: Model, ti: TypeInfo, p: XLangNode) =
       body = XLangNode(kind: xnkBlockStmt, blockBody: @[body])
     let prm = ParamInfo(src: "value", name: "value", typ: t)
     ti.methods.add m.newFn(fkMethod, ti, "set" & p.extPropName, @[prm], tVoid, body, p)
+
+proc typeEquals(m: Model, ti: TypeInfo, f: FnInfo, params: seq[XLangNode]) =
+  ## Java's `equals(Object o)` compares like with like (its body tests
+  ## `getClass()` or `instanceof` first): its parameter is the class itself.
+  if m.sourceLang != "java" or f.src != "equals" or params.len != 1 or f.kind != fkMethod:
+    return
+  let p = params[0]
+  if p.kind == xnkParameter and p.paramType.isSome and
+     p.paramType.get.kind == xnkNamedType and p.paramType.get.typeName in ["Object", "java.lang.Object"]:
+    f.params[0].typ = named(ti.name)
 
 proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
   case mem.kind
@@ -752,11 +898,13 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
     let f = m.newFn(kind, ti, mem.funcName,
                     m.paramsOf(mem.params, dropSelf = kind == fkMethod),
                     m.retOf(mem.returnType), mem.body, mem)
+    m.typeEquals(ti, f, mem.params)
     if kind == fkStatic: ti.statics.add f else: ti.methods.add f
   of xnkMethodDecl:
     let f = m.newFn(if mem.methodIsStatic: fkStatic else: fkMethod, ti,
                     mem.methodName, m.paramsOf(mem.mparams, dropSelf = true),
                     m.retOf(mem.mreturnType), mem.mbody, mem)
+    m.typeEquals(ti, f, mem.mparams)
     if f.kind == fkStatic: ti.statics.add f else: ti.methods.add f
   of xnkConstructorDecl:
     ti.ctors.add m.newFn(fkCtor, ti, "new", m.paramsOf(mem.constructorParams, false),
@@ -835,6 +983,23 @@ proc rustResult(): XLangNode =
             sumGenericParams: @[param("T"), param("E")],
             sumVariants: @[variant("Ok", "T"), variant("Err", "E")])
 
+proc sortedSetFields(m: Model, ti: TypeInfo, d: XLangNode) =
+  ## A field declared a `Set` that the class assigns a `new TreeSet` is a
+  ## sorted set: Java's object is the TreeSet, whatever the declared type.
+  walkAll(d, proc(k: XLangNode) =
+    if k.kind != xnkAsgn or k.asgnRight.kind != xnkCallExpr: return
+    let l = k.asgnLeft
+    let name = if l.kind == xnkIdentifier: l.identName
+               elif l.kind == xnkMemberAccessExpr and l.memberExpr.kind == xnkThisExpr: l.memberName
+               else: ""
+    if name.len == 0: return
+    let t = m.mapType(k.asgnRight.callee)
+    if t.kind != tkSeq or t.name != "sortedset": return
+    for f in ti.fields.mitems:
+      if f.src == name and f.typ.kind == tkSeq and f.typ.name == "set":
+        f.typ = seqOf(f.typ.elem)
+        f.typ.name = "sortedset")
+
 proc collectType(m: Model, d: XLangNode, src: string) =
   let ti = m.types.getOrDefault(src, nil)
   if ti.isNil: return
@@ -844,6 +1009,7 @@ proc collectType(m: Model, d: XLangNode, src: string) =
       let n = baseNameOf(b)
       if n.len > 0: ti.baseNames.add n
     for mem in d.members: m.collectMember(ti, mem)
+    m.sortedSetFields(ti, d)
     # nested types are lifted to module level; nothing else is
     var nested: seq[XLangNode]
     for mem in d.members:
@@ -851,6 +1017,13 @@ proc collectType(m: Model, d: XLangNode, src: string) =
                       xnkExternal_Interface}:
         nested.add mem
     m.collectDecls(nested)
+    for mem in nested:
+      let n = case mem.kind
+              of xnkEnumDecl: mem.enumName
+              of xnkExternal_Interface: mem.extInterfaceName
+              else: mem.typeNameDecl
+      let inner = m.types.getOrDefault(n, nil)
+      if inner != nil and inner != ti and inner.outer.isNil: inner.outer = ti
   of xnkInterfaceDecl:
     for b in d.baseTypes:
       let n = baseNameOf(b)
@@ -1230,7 +1403,8 @@ proc promoteStatics*(m: Model, written: HashSet[string]) =
       f.isGlobal = true
       # named as assignNames names a static
       let plain = valueName(tname)
-      f.name = if plain notin m.taken and not m.fns.hasKey(tname): m.taken.fresh(plain)
+      f.name = if plain notin m.taken and plain notin libFieldNames() and
+                  not m.fns.hasKey(tname): m.taken.fresh(plain)
                else: m.taken.fresh(valueName(ti.name) & typeName(tname))
       ti.statics.add f
     ti.staticVars = keep

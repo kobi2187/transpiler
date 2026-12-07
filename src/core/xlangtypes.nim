@@ -328,6 +328,7 @@ type
       isAsync*: bool
       funcIsStatic*: bool  # Static functions don't get self parameter
       funcVisibility*: string  # "public", "private", "internal", "protected", etc.
+      funcGenericParams*: seq[XLangNode]  # xnkGenericParameter: `fn f<T>(...)`
 
     of xnkMethodDecl:
       receiver*: Option[XLangNode]       # <- method-specific field
@@ -335,6 +336,7 @@ type
       mparams*: seq[XLangNode]
       mreturnType*: Option[XLangNode]
       mbody*: XLangNode
+      methodGenericParams*: seq[XLangNode]  # xnkGenericParameter: `<T> T m(...)`
       methodIsAsync*: bool
       methodIsStatic*: bool
       methodIsAbstract*: bool
