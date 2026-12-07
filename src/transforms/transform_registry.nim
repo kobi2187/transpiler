@@ -54,6 +54,7 @@ import passes/normalize_operators
 import passes/record_to_struct
 import passes/record_with_to_block
 import passes/to_tuck/tuck_for_loop
+import passes/to_tuck/tuck_labels
 import passes/to_tuck/tuck_dowhile
 import passes/to_tuck/tuck_interface
 import passes/to_tuck/tuck_property
@@ -154,6 +155,7 @@ proc loadExternalTransforms*() =
 proc loadTuckTransforms*() =
   ## Lowerings shaped for the Tuck target, where a shared pass's output does
   ## not fit Tuck (see each pass's header).
+  globalTransformRegistry[tpTuckLabels] = newTransformPass(tpTuckLabels, toClosure(transformTuckLabels), @[xnkLabeledStmt])
   globalTransformRegistry[tpTuckForLoop] = newTransformPass(tpTuckForLoop, toClosure(transformTuckForLoop), @[xnkExternal_ForStmt])
   globalTransformRegistry[tpTuckDoWhile] = newTransformPass(tpTuckDoWhile, toClosure(transformTuckDoWhile), @[xnkExternal_DoWhile, xnkDoWhileStmt])
   globalTransformRegistry[tpTuckInterface] = newTransformPass(tpTuckInterface, toClosure(transformTuckInterface), @[xnkExternal_Interface])

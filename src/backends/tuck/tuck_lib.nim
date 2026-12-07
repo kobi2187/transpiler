@@ -63,13 +63,13 @@ fn strFromRune({code: int}) -> str:
     bytes = bytes.push {value: (128 + code % 64) ~u8}
   return {bytes: bytes} fromBytes"""),
   "strDecodeRune": lib("""
-fn strDecodeRune({s: str, at: int}) -> {code: int, size: int}:
+fn strDecodeRune({s: str, at: int}) -> {runeCode: int, runeLen: int}:
   let n = s.len - at
   let b0 = {t: s, index: at} byteAt ^int
   if b0 < 128:
-    return {code: b0, size: 1}
+    return {runeCode: b0, runeLen: 1}
   if b0 < 194 or b0 > 244:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   var lo = 128
   var hi = 191
   if b0 == 224:
@@ -81,33 +81,33 @@ fn strDecodeRune({s: str, at: int}) -> {code: int, size: int}:
   elif b0 == 244:
     hi = 143
   if n < 2:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   let b1 = {t: s, index: at + 1} byteAt ^int
   if b1 < lo or b1 > hi:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   if b0 < 224:
-    return {code: (b0 % 32) * 64 + b1 % 64, size: 2}
+    return {runeCode: (b0 % 32) * 64 + b1 % 64, runeLen: 2}
   if n < 3:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   let b2 = {t: s, index: at + 2} byteAt ^int
   if b2 < 128 or b2 > 191:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   if b0 < 240:
-    return {code: (b0 % 16) * 4096 + (b1 % 64) * 64 + b2 % 64, size: 3}
+    return {runeCode: (b0 % 16) * 4096 + (b1 % 64) * 64 + b2 % 64, runeLen: 3}
   if n < 4:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   let b3 = {t: s, index: at + 3} byteAt ^int
   if b3 < 128 or b3 > 191:
-    return {code: 65533, size: 1}
-  return {code: (b0 % 8) * 262144 + (b1 % 64) * 4096 + (b2 % 64) * 64 + b3 % 64, size: 4}"""),
+    return {runeCode: 65533, runeLen: 1}
+  return {runeCode: (b0 % 8) * 262144 + (b1 % 64) * 4096 + (b2 % 64) * 64 + b3 % 64, runeLen: 4}"""),
   "strRunes": lib("""
-fn strRunes({s: str}) -> Seq[{offset: int, code: int}]:
-  var out: Seq[{offset: int, code: int}] = []
+fn strRunes({s: str}) -> Seq[{runeAt: int, runeCode: int}]:
+  var out: Seq[{runeAt: int, runeCode: int}] = []
   var i = 0
   for i < s.len:
     let r = {s: s, at: i} strDecodeRune
-    out = out.push {value: {offset: i, code: r.code}}
-    i += r.size
+    out = out.push {value: {runeAt: i, runeCode: r.runeCode}}
+    i += r.runeLen
   return out""", ["strDecodeRune"]),
   "strBytes": lib("""
 fn strBytes({s: str}) -> Seq[int]:
@@ -127,7 +127,7 @@ fn strRuneCodes({s: str}) -> Seq[int]:
   var out: Seq[int] = []
   let runes = {s: s} strRunes
   for r in runes:
-    out = out.push {value: r.code}
+    out = out.push {value: r.runeCode}
   return out""", ["strRunes"]),
   "strFromRunes": lib("""
 fn strFromRunes({codes: Seq[int]}) -> str:
@@ -542,7 +542,7 @@ fn u64Float({a: int}) -> f64:
   # another language does. `floatParts` reads them: the digits without
   # leading or trailing zeros, and how many of them precede the point.
   "floatParts": lib("""
-fn floatParts({x: f64}) -> {neg: bool, ds: str, p: int}:
+fn floatParts({x: f64}) -> {fpNeg: bool, fpDigits: str, fpPoint: int}:
   let s = x.toStr
   var neg = false
   var digits = ""
@@ -578,7 +578,7 @@ fn floatParts({x: f64}) -> {neg: bool, ds: str, p: int}:
   for n > 0 and ({t: digits, index: n - 1} charAt) == "0":
     n -= 1
   let ds = {s: digits, lo: 0, hi: n} strSlice
-  return {neg: neg, ds: ds, p: before + exp}""", ["strSlice"]),
+  return {fpNeg: neg, fpDigits: ds, fpPoint: before + exp}""", ["strSlice"]),
   "strZeros": lib("""
 fn strZeros({n: int}) -> str:
   var z = ""
@@ -597,29 +597,34 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
     var word = "inf"
     if style == 0:
       word = "Infinity"
+    if style == 3:
+      word = "Inf"
     if s == "-inf":
       return "-" + word
+    if style == 3:
+      return "+" + word
     return word
   let f = {x: x} floatParts
-  let sign = if f.neg: "-" else: ""
-  let ds = f.ds
+  let sign = if f.fpNeg: "-" else: ""
+  let ds = f.fpDigits
   let n = ds.len
   if n == 0:
     if style == 2:
       return sign + "0.0"
     return sign + "0"
-  let e = f.p - 1
+  let e = f.fpPoint - 1
   if e < lo or e >= hi:
     var m = {t: ds, index: 0} charAt
     if n > 1:
       m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
     let ea = if e < 0: 0 - e else: e
-    if style == 0:
+    if style == 0 or style == 3:
       let pad = if ea < 10: "0" else: ""
       let es = if e < 0: "-" else: "+"
-      return sign + m + "E" + es + pad + ea.toStr
+      let mark = if style == 0: "E" else: "e"
+      return sign + m + mark + es + pad + ea.toStr
     return sign + m + "e" + e.toStr
-  let p = f.p
+  let p = f.fpPoint
   if p <= 0:
     return sign + "0." + ({n: 0 - p} strZeros) + ds
   if p >= n:
@@ -632,6 +637,10 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
   "csFloatStr": lib("""
 fn csFloatStr({x: f64}) -> str:
   return {x: x, lo: -4, hi: 17, style: 0} floatLayout""", ["floatLayout"], []),
+  # Go's `%v` and `%g` of a float64 (and `fmt.Println`'s)
+  "goFloatStr": lib("""
+fn goFloatStr({x: f64}) -> str:
+  return {x: x, lo: -4, hi: 6, style: 3} floatLayout""", ["floatLayout"], []),
   # Rust's `{}` and `{:?}` of an f64
   "rsFloatStr": lib("""
 fn rsFloatStr({x: f64}) -> str:
@@ -663,7 +672,7 @@ fn digitsTimes({ds: Seq[int], k: int}) -> Seq[int]:
   # them after the point. Halving at or above 2^53 and doubling a fraction
   # are both exact.
   "floatExact": lib("""
-fn floatExact({x: f64}) -> {ds: str, point: int}:
+fn floatExact({x: f64}) -> {fxDigits: str, fxPoint: int}:
   var m = x
   var k = 0
   for m >= 9007199254740992.0:
@@ -698,7 +707,7 @@ fn floatExact({x: f64}) -> {ds: str, point: int}:
   for i >= 0:
     out = out + ds[i].toStr
     i -= 1
-  return {ds: out, point: point}""", ["digitsTimes"], ["seq", "str"]),
+  return {fxDigits: out, fxPoint: point}""", ["digitsTimes"], ["seq", "str"]),
   # Rust's `{:.N}`: the exact binary value, rounded half to even
   "rsFloatFixed": lib("""
 fn rsFloatFixed({x: f64, prec: int}) -> str:
@@ -720,8 +729,8 @@ fn rsFloatFixed({x: f64, prec: int}) -> str:
       return sign + "0"
     return sign + "0." + ({n: prec} strZeros)
   let v = {x: y} floatExact
-  var ds = v.ds
-  var point = v.point
+  var ds = v.fxDigits
+  var point = v.fxPoint
   if ds.len <= point:
     ds = ({n: point - ds.len + 1} strZeros) + ds
   if point < prec:
@@ -924,6 +933,23 @@ fn intMin({a: int, b: int}) -> int:
 
 proc libNames*(): seq[string] =
   for k in LibFns.keys: result.add k
+
+proc libFieldNames*(): seq[string] =
+  ## Every name a helper reads as a field (`f.neg`). Tuck fields and fns
+  ## share one call namespace, so no fn may take one of these names.
+  result.add "runeAt"   # read by emitted code only (Go's `range` over a string)
+  for k in LibFns.keys:
+    let src = LibFns[k].src
+    var i = 0
+    while i < src.len:
+      if src[i] == '.' and i + 1 < src.len and src[i + 1] in {'a'..'z'} and
+         i > 0 and src[i - 1] in IdentChars:
+        var j = i + 1
+        while j < src.len and src[j] in IdentChars: inc j
+        let name = src[i + 1 ..< j]
+        if name notin result: result.add name
+        i = j
+      else: inc i
 
 proc paramNames*(name: string): seq[string] =
   ## The parameter names of helper `name`, read off its signature line.

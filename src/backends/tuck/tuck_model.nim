@@ -1260,6 +1260,13 @@ proc assignNames(m: Model) =
     for f in ti.statics:
       if f.src in ["main", "Main"] and "main" notin m.taken:
         f.name = m.taken.fresh("main")
+  # a fn steps around the names the helpers read as fields; a local or a
+  # member may still take one
+  var fieldOnly: seq[string]
+  for n in libFieldNames():
+    if n notin m.taken:
+      fieldOnly.add n
+      m.taken.incl n
   for src, fs in m.fns:
     for i, f in fs:
       if f.name.len > 0: continue
@@ -1279,6 +1286,7 @@ proc assignNames(m: Model) =
                  m.taken.fresh(plain)
                else:
                  m.taken.fresh(valueName(ti.name) & typeName(f.src))
+  for n in fieldOnly: m.taken.excl n
   # members, once every module-level name is settled: a field shares the
   # call namespace with module fns, so it steps around them
   for ti in m.types.values:
@@ -1288,6 +1296,7 @@ proc assignNames(m: Model) =
       if base in m.taken: base = base & "Value"
       fld.name = members.fresh(base)
     m.nameVariants(ti)
+    for n in fieldOnly: members.incl n   # a method is a fn: as above
     var counts: CountTable[string]
     for f in ti.methods:
       counts.inc f.src

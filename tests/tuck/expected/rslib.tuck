@@ -398,8 +398,8 @@ fn rsFloatFixed({x: f64, prec: int}) -> str:
       return sign + "0"
     return sign + "0." + ({n: prec} strZeros)
   let v = {x: y} floatExact
-  var ds = v.ds
-  var point = v.point
+  var ds = v.fxDigits
+  var point = v.fxPoint
   if ds.len <= point:
     ds = ({n: point - ds.len + 1} strZeros) + ds
   if point < prec:
@@ -438,7 +438,7 @@ fn rsFloatFixed({x: f64, prec: int}) -> str:
     return sign + ipart
   return sign + ipart + "." + ({s: digits, lo: il, hi: digits.len} strSlice)
 
-fn floatExact({x: f64}) -> {ds: str, point: int}:
+fn floatExact({x: f64}) -> {fxDigits: str, fxPoint: int}:
   var m = x
   var k = 0
   for m >= 9007199254740992.0:
@@ -473,7 +473,7 @@ fn floatExact({x: f64}) -> {ds: str, point: int}:
   for i >= 0:
     out = out + ds[i].toStr
     i -= 1
-  return {ds: out, point: point}
+  return {fxDigits: out, fxPoint: point}
 
 fn digitsTimes({ds: Seq[int], k: int}) -> Seq[int]:
   var out: Seq[int] = []

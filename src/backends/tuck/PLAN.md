@@ -23,7 +23,7 @@ transpiler checkouts. The rest is design.
 
 | Source | Parser | State (measured) | Types? |
 |---|---|---|---|
-| Go | `go/ast`, Go | Loads and runs end to end (tests/tuck, 13 cases). Tuple assignment, `x, err := f()`, `range` values, typed composite literals, named results, `iota`, `fallthrough` and `f(xs...)` were fixed. | **No**: `go/ast` only; `go/types` is not used |
+| Go | `go/ast`, Go | Loads and runs end to end (tests/tuck, 16 cases). Tuple assignment, `x, err := f()`, `range` values, typed composite literals, named results, `iota`, `fallthrough`, `f(xs...)`, the labels of `break`/`continue` and the bound name of a type switch were fixed. | **No**: `go/ast` only; `go/types` is not used |
 | Rust | `syn`, Rust | Rewritten to the schema; `xljs_check` passes on its whole test file. Impls fold into their struct, tail values become returns, `match` becomes `switch`, macros arrive as calls with parsed arguments. Not translated: `?`, `if let`, data-carrying enums, match guards (each an `xnkUnknown`). Three cases run end to end, output equal to rustc's. | **No**: syntax only; Rust has no cheap type oracle |
 | C# | Roslyn, .NET 8 | Builds and runs here; written types are now type nodes, `var` gets its type from the semantic model. Three cases run end to end, output equal to `dotnet run`'s. | **Yes**: Roslyn's semantic model |
 
@@ -157,9 +157,9 @@ most.
   code (proved by the analysis or declared) maps to bytes. Otherwise the
   pass refuses, or emits through a UTF-16 view (`Seq[u16]`).
 - Formatting (`fmt.Sprintf`, `format!`, interpolation): per-verb lowering to
-  `toStr` and padding helpers. Float text follows Tuck's repr rule, not Go's
-  `%v`, so a test comparing float text needs the source's format reproduced
-  (a `formatFloat` helper per verb).
+  `toStr` and padding helpers. Float text follows Tuck's repr rule, not the
+  source's, so each source's layout is reproduced by a helper over the
+  shortest digits (done: Go `%v`, Rust `{}`/`{:?}`, C# `ToString()`).
 
 ### P5. Collections
 
@@ -200,7 +200,8 @@ case 3 again), and goroutines/async (out of scope for libraries).
   patterns → arm splitting and `if` chains.
 - A Go interface whose implementers are all in the package and which is not
   exported for implementation → a sum (exact, faster). Otherwise →
-  `interface`. A type switch → `match` or a tag test.
+  `interface`. A type switch → `match` or a tag test (done: an interface
+  `match`, an arm per case type).
 - Rust traits → `interface` (dynamic) or a generic bound (static `T: Trait`).
   `dyn Trait` → an interface value: Tuck interface values *own* their data,
   which is right for `Box<dyn Trait>`. Associated types are refused until

@@ -698,6 +698,8 @@ proc toStr(e: Emitter, x: Ex): Ex =
     return e.libCall("fmtSeq", @[x], tStr)   # `[1 2 3]`, as fmt prints a slice
   if e.m.sourceLang == "rust" and x.typ.kind == tkFloat:
     return e.libCall("rsFloatStr", @[x], tStr)   # Display: `7`, never `1e20`
+  if e.m.sourceLang == "go" and x.typ.kind == tkFloat:
+    return e.libCall("goFloatStr", @[x], tStr)   # `%v`: `7`, `1e+06`, `+Inf`
   if e.m.sourceLang == "csharp":
     # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
     if x.typ.kind == tkFloat: return e.libCall("csFloatStr", @[x], tStr)
@@ -710,9 +712,19 @@ proc joinedText(e: Emitter, args: seq[XLangNode]): Ex =
   ## The text a print-like call writes: its arguments, stringified, joined by
   ## spaces (Python `print(a, b)`, Go `fmt.Println(a, b)`).
   if args.len == 0: return ex("\"\"", tStr)
-  var acc = e.toStr(e.expr(args[0].argOf))
-  for a in args[1 .. ^1]:
-    let r = e.asOperand(e.toStr(e.expr(a.argOf)), 1, true)
+  var texts: seq[Ex]   # each stringified as it is read, so their effects keep their order
+  for a in args:
+    let v = e.expr(a.argOf)
+    if e.m.sourceLang == "go" and args.len == 1 and v.typ.kind == tkRecord and
+       a.argOf.kind == xnkCallExpr:
+      # `fmt.Println(f())` with `f` returning several results prints each
+      let r = e.hoist(v)
+      for f in r.typ.fields: texts.add e.toStr(ex(r.code & "." & f.name, f.typ, fChain))
+    else:
+      texts.add e.toStr(v)
+  var acc = texts[0]
+  for t in texts[1 .. ^1]:
+    let r = e.asOperand(t, 1, true)
     acc = ex(e.asOperand(acc, 1, false).code & " + \" \" + " & r.code, tStr, fBin, 1)
   acc
 
@@ -725,6 +737,18 @@ proc printCall(e: Emitter, fnName: string, args: seq[XLangNode]): Ex =
 proc mathCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType): Option[Ex] =
   ## `Math.Sqrt`, `math.Pow`, `abs`, `min`, `max` and friends.
   let lname = name.toLowerAscii
+  if e.m.sourceLang == "go" and name in ["Inf", "NaN"]:
+    # Go's `math.Inf(sign)` (+Inf for sign >= 0) and `math.NaN()`
+    if name == "NaN":
+      return (if args.len == 0: some(e.libCall("f64Nan", @[], tFloat)) else: none(Ex))
+    if args.len != 1: return none(Ex)
+    let inf = e.asPayload(e.libCall("f64Inf", @[], tFloat))
+    let sign = e.foldInt(args[0].argOf)
+    if sign.isSome:
+      return some(if sign.get >= 0: inf else: ex("0.0 - " & inf.code, tFloat, fBin, 1))
+    let sg = e.asPayload(e.coerce(e.expr(args[0].argOf, tInt), tInt))
+    return some(e.hoist(ex("if " & sg.code & " >= 0: " & inf.code & " else: 0.0 - " & inf.code,
+                           tFloat, fIf)))
   case lname
   of "sqrt", "sin", "cos", "log":
     if args.len != 1: return none(Ex)
@@ -2541,6 +2565,9 @@ proc unary(e: Emitter, n: XLangNode, expected: TType): Ex =
   of opNegate:
     if n.unaryOperand.kind in {xnkIntLit, xnkFloatLit}:
       let x = e.expr(n.unaryOperand, expected)
+      if e.m.sourceLang == "go" and x.typ.kind == tkFloat and
+         x.code.allCharsInSet({'0', '.'}):
+        return x   # Go's `-0.0` is a constant, and constants are exact: zero
       return ex("-" & x.code, x.typ)
     let x = e.expr(n.unaryOperand, expected)
     let o = if x.form in {fAtom, fChain}: x
@@ -2938,8 +2965,8 @@ proc castExpr(e: Emitter, n: XLangNode): Ex =
       return e.libCall("strFromRune", @[x], tStr)
     if target.kind == tkInt and x.typ.kind == tkStr:
       let d = e.hoist(e.libCall("strDecodeRune", @[x, ex("0", tInt)],
-                                recordOf(@[(name: "code", typ: tInt), (name: "size", typ: tInt)])))
-      return ex(d.code & ".code", tInt, fChain)
+                                recordOf(@[(name: "runeCode", typ: tInt), (name: "runeLen", typ: tInt)])))
+      return ex(d.code & ".runeCode", tInt, fChain)
   case target.kind
   of tkInt:
     if x.typ.kind == tkFloat:
@@ -3564,11 +3591,11 @@ proc rangeString(e: Emitter, n: XLangNode, src: Ex) =
   let v = n.foreachVar
   if v.kind == xnkTupleExpr:
     if v.elements.len >= 1 and not v.elements[0].isBlank:
-      names.add (v.elements[0].identName, "offset")
+      names.add (v.elements[0].identName, "runeAt")
     if v.elements.len >= 2 and not v.elements[1].isBlank:
-      names.add (v.elements[1].identName, "code")
+      names.add (v.elements[1].identName, "runeCode")
   elif v.kind == xnkIdentifier and not v.isBlank:
-    names.add (v.identName, "offset")
+    names.add (v.identName, "runeAt")
   let item = e.temp("rune")
   e.line "for " & item & " in " & it.code & ":"
   e.ind += 2
@@ -3697,6 +3724,19 @@ proc leavesSwitch(n: XLangNode, kind: XLangNodeKind): bool =
               elif c.kind == xnkDefaultClause: c.defaultBody
               else: nil
       if leavesSwitch(b, kind): return true
+    false
+  of xnkExternal_GoTaglessSwitch:
+    if kind == xnkBreakStmt: return false
+    for c in n.extGoTaglessSwitchCases:
+      let b = if c.kind == xnkCaseClause: c.caseBody
+              elif c.kind == xnkDefaultClause: c.defaultBody
+              else: nil
+      if leavesSwitch(b, kind): return true
+    false
+  of xnkExternal_GoTypeSwitch:
+    if kind == xnkBreakStmt: return false
+    for c in n.extGoTypeSwitchCases:
+      if c.kind == xnkExternal_GoTypeCase and leavesSwitch(c.extTypeCaseBody, kind): return true
     false
   of xnkBlockStmt:
     for s in n.blockBody:
@@ -3869,6 +3909,116 @@ proc switchStmt(e: Emitter, n: XLangNode) =
     subjNode = XLangNode(kind: xnkIdentifier, identName: key)
   e.ifChain(arms, proc (v: XLangNode): XLangNode =
     XLangNode(kind: xnkBinaryExpr, binaryOp: opEqual, binaryLeft: subjNode, binaryRight: v))
+
+proc bindLocal(e: Emitter, src: string, v: Ex)
+proc armScope(e: Emitter, bindings: proc (), body: XLangNode)
+
+proc hasReturn(n: XLangNode): bool =
+  if n.isNil: return false
+  var found = false
+  walkAll(n, proc (k: XLangNode) =
+    if k.kind == xnkReturnStmt: found = true)
+  found
+
+proc goDefer(e: Emitter, n: XLangNode) =
+  ## Go's `defer f(a, b)`: Tuck's `defer:` block, when the `defer` is in the
+  ## fn's own block (Tuck's runs when its block ends, Go's when the fn
+  ## returns: the same only there; both after the result is taken, last
+  ## first). Go reads `f`'s arguments at the `defer`, so each is bound then.
+  ## `defer func() { ... }()` is its body, which reads the fn's locals when it
+  ## runs, as Go's closure does.
+  let c = n.extGoDeferCall
+  if e.ind != 0:
+    e.note "`defer` inside a block: Tuck's runs when the block ends, Go's when the fn returns"
+    e.flush()
+    e.line "# untranslated: defer inside a block"
+    return
+  if c.isNil or c.kind != xnkCallExpr:
+    e.note "`defer` of something other than a call"
+    e.line "# untranslated: defer"
+    return
+  if c.callee.kind == xnkLambdaExpr:
+    let lam = c.callee
+    if lam.lambdaParams.len > 0 or c.args.len > 0 or lam.lambdaBody.hasReturn:
+      e.note "`defer func(...)` with parameters or a `return` not translated"
+      e.flush()
+      e.line "# untranslated: defer of a closure"
+      return
+    e.flush()
+    e.line "defer:"
+    e.emitBlock(lam.lambdaBody)
+    return
+  var call = XLangNode(kind: xnkCallExpr, callee: c.callee, isConstructor: c.isConstructor)
+  for a in c.args:
+    let v = a.argOf
+    if v.kind in {xnkIntLit, xnkFloatLit, xnkStringLit, xnkCharLit, xnkBoolLit, xnkNilLit}:
+      call.args.add a
+    else:
+      call.args.add e.bindTemp(e.expr(v))
+  e.flush()
+  e.line "defer:"
+  e.ind += 2
+  e.exprStmt(call)
+  e.flush()
+  e.ind -= 2
+
+proc typeSwitchStmt(e: Emitter, n: XLangNode) =
+  ## Go's `switch v := x.(type)` over a user interface: Tuck's `match x:` with
+  ## an arm per object (`| Circle v ->`), which is all Tuck can ask an
+  ## interface value. A case listing several types binds `v` as the
+  ## interface, its body written once per object. A type that no object of
+  ## this file is (`int`, `nil`: a Tuck value is never nil) can never be held,
+  ## so its case is left out.
+  let subj0 = e.expr(n.extGoTypeSwitchExpr)
+  let iface = e.m.userType(subj0.typ)
+  if iface.isNil or iface.kind != tyInterface:
+    e.note "type switch over " & $subj0.typ & ": Tuck can ask only an interface value which object it holds"
+    e.flush()
+    e.line "# untranslated: type switch"
+    return
+  var satisfiers: seq[TypeInfo]
+  for ti in e.m.types.values:
+    if ti.kind == tyObject and iface in ti.ifaces: satisfiers.add ti
+  let subj = e.named(subj0)
+  e.flush()
+  let bindSrc = n.extGoTypeSwitchBind
+  var covered: HashSet[string]
+  var hasDefault = false
+  var arms: seq[(string, TType, XLangNode)]   # label, the bound name's type, body
+  for c in n.extGoTypeSwitchCases:
+    if c.kind != xnkExternal_GoTypeCase or hasDefault: continue
+    let body = e.armBody(c.extTypeCaseBody)
+    var objs: seq[TypeInfo]
+    var always = c.extTypeCaseIsDefault
+    for t in c.extTypeCaseTypes:
+      let ti = e.m.userType(e.m.mapType(t))
+      if ti == iface: always = true   # `case Shape:` holds every non-nil value
+      elif ti != nil and ti in satisfiers:
+        if ti.name notin covered: objs.add ti
+      elif t.baseNameOf != "nil":
+        e.note "type switch case `" & t.baseNameOf & "` left out: no object of this file is one"
+    if always:
+      hasDefault = true
+      arms.add ("_", subj0.typ, body)
+      continue
+    for o in objs:
+      covered.incl o.name
+      arms.add (o.name, (if objs.len == 1: named(o.name) else: subj0.typ), body)
+  if arms.len == 0: return
+  e.line "match " & subj.code & ":"
+  e.ind += 2
+  for (label, t, body) in arms:
+    e.pushScope()
+    let own = bindSrc.len > 0 and label != "_" and t.kind == tkNamed and t.name == label
+    let nm = if own: e.declare(bindSrc, t) else: ""
+    e.line "| " & label & (if label == "_": "" elif own: " " & nm else: " _") & " ->"
+    e.armScope(proc () =
+      if bindSrc.len > 0 and not own: e.bindLocal(bindSrc, subj), body)
+    e.popScope()
+  if not hasDefault and covered.len < satisfiers.len:
+    e.line "| _ ->"
+    e.line "  discard"
+  e.ind -= 2
 
 # --- sums and `match` ----------------------------------------------------------
 
@@ -4327,14 +4477,16 @@ proc stmt(e: Emitter, n: XLangNode) =
   of xnkWhileStmt: e.whileStmt(n)
   of xnkForeachStmt: e.foreachStmt(n)
   of xnkSwitchStmt: e.switchStmt(n)
+  of xnkExternal_GoTypeSwitch: e.typeSwitchStmt(n)
+  of xnkExternal_GoDefer: e.goDefer(n)
   of xnkMatchStmt: e.matchStmt(n)
   of xnkExternal_GoTaglessSwitch: e.taglessSwitchStmt(n)
   of xnkReturnStmt: e.returnStmt(n)
   of xnkBreakStmt:
-    if n.label.isSome: e.note "labelled break treated as plain `break`"
+    if n.label.isSome: e.note "`break " & n.label.get & "` treated as plain `break`: no loop or switch of that label encloses it here"
     e.line "break"
   of xnkContinueStmt:
-    if n.label.isSome: e.note "labelled continue treated as plain `continue`"
+    if n.label.isSome: e.note "`continue " & n.label.get & "` treated as plain `continue`: no loop of that label encloses it here"
     e.line "continue"
   of xnkThrowStmt: e.throwStmt(n.throwExpr)
   of xnkRaiseStmt: e.throwStmt(if n.raiseExpr.isSome: n.raiseExpr.get else: nil)

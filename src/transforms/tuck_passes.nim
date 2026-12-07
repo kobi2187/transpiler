@@ -23,6 +23,7 @@ const tuckDefaultPassIDs* = @[
   tpNormalizeOperators,     # `??` → xnkExternal_NullCoalesce
   tpNormalizeSimple,        # pass/unless/until → common kinds
 
+  tpTuckLabels,             # labeled break/continue → flags (before the for lowering)
   tpTuckForLoop,            # C-style for → range loop, or while with a continue-safe step
   tpTuckDoWhile,            # do-while → flagged while (continue-safe)
   tpTernaryToIf,            # ?: → if-expression (Tuck's value `if`)

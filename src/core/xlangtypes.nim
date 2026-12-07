@@ -1142,6 +1142,7 @@ type
     # Go type switch: switch x.(type) { }
     of xnkExternal_GoTypeSwitch:
       extGoTypeSwitchExpr*: XLangNode    # the expression being switched on
+      extGoTypeSwitchBind*: string       # `v` of `switch v := x.(type)`; "" if none
       extGoTypeSwitchCases*: seq[XLangNode]  # type cases
 
     # Go type case clause

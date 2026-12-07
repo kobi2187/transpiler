@@ -169,6 +169,7 @@ type
 
 proc contains*(s: NameSet, name: string): bool = fold(name) in s.folded
 proc incl*(s: var NameSet, name: string) = s.folded.incl fold(name)
+proc excl*(s: var NameSet, name: string) = s.folded.excl fold(name)
 
 proc fresh*(s: var NameSet, base: string): string =
   ## `base`, or `base2`, `base3`, ... — the first one not yet in `s`; taken.

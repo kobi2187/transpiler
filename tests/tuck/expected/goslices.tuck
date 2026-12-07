@@ -121,25 +121,25 @@ fn strRuneCodes({s: str}) -> Seq[int]:
   var out: Seq[int] = []
   let runes = {s: s} strRunes
   for r in runes:
-    out = out.push {value: r.code}
+    out = out.push {value: r.runeCode}
   return out
 
-fn strRunes({s: str}) -> Seq[{offset: int, code: int}]:
-  var out: Seq[{offset: int, code: int}] = []
+fn strRunes({s: str}) -> Seq[{runeAt: int, runeCode: int}]:
+  var out: Seq[{runeAt: int, runeCode: int}] = []
   var i = 0
   for i < s.len:
     let r = {s: s, at: i} strDecodeRune
-    out = out.push {value: {offset: i, code: r.code}}
-    i += r.size
+    out = out.push {value: {runeAt: i, runeCode: r.runeCode}}
+    i += r.runeLen
   return out
 
-fn strDecodeRune({s: str, at: int}) -> {code: int, size: int}:
+fn strDecodeRune({s: str, at: int}) -> {runeCode: int, runeLen: int}:
   let n = s.len - at
   let b0 = {t: s, index: at} byteAt ^int
   if b0 < 128:
-    return {code: b0, size: 1}
+    return {runeCode: b0, runeLen: 1}
   if b0 < 194 or b0 > 244:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   var lo = 128
   var hi = 191
   if b0 == 224:
@@ -151,25 +151,25 @@ fn strDecodeRune({s: str, at: int}) -> {code: int, size: int}:
   elif b0 == 244:
     hi = 143
   if n < 2:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   let b1 = {t: s, index: at + 1} byteAt ^int
   if b1 < lo or b1 > hi:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   if b0 < 224:
-    return {code: (b0 % 32) * 64 + b1 % 64, size: 2}
+    return {runeCode: (b0 % 32) * 64 + b1 % 64, runeLen: 2}
   if n < 3:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   let b2 = {t: s, index: at + 2} byteAt ^int
   if b2 < 128 or b2 > 191:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   if b0 < 240:
-    return {code: (b0 % 16) * 4096 + (b1 % 64) * 64 + b2 % 64, size: 3}
+    return {runeCode: (b0 % 16) * 4096 + (b1 % 64) * 64 + b2 % 64, runeLen: 3}
   if n < 4:
-    return {code: 65533, size: 1}
+    return {runeCode: 65533, runeLen: 1}
   let b3 = {t: s, index: at + 3} byteAt ^int
   if b3 < 128 or b3 > 191:
-    return {code: 65533, size: 1}
-  return {code: (b0 % 8) * 262144 + (b1 % 64) * 4096 + (b2 % 64) * 64 + b3 % 64, size: 4}
+    return {runeCode: 65533, runeLen: 1}
+  return {runeCode: (b0 % 8) * 262144 + (b1 % 64) * 4096 + (b2 % 64) * 64 + b3 % 64, runeLen: 4}
 
 fn strFromRunes({codes: Seq[int]}) -> str:
   var parts: Seq[str] = []

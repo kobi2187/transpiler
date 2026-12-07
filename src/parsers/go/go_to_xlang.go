@@ -549,18 +549,23 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		return convertToXLang(n.X, stats)
 
 	case *ast.BranchStmt:
+		// `break Outer` / `continue Outer` name the statement they leave
+		var label interface{} = nil
+		if n.Label != nil {
+			label = n.Label.Name
+		}
 		switch n.Tok {
 		case token.BREAK:
 			stats.Constructs["xnkBreakStmt"]++
 			return map[string]interface{}{
 				"kind":  "xnkBreakStmt",
-				"label": nil,
+				"label": label,
 			}
 		case token.CONTINUE:
 			stats.Constructs["xnkContinueStmt"]++
 			return map[string]interface{}{
 				"kind":  "xnkContinueStmt",
-				"label": nil,
+				"label": label,
 			}
 		case token.GOTO:
 			stats.Constructs["xnkGotoStmt"]++
@@ -857,6 +862,7 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 		}
 		// Extract the expression being switched on
 		var switchExpr interface{} = nil
+		bind := ""
 		if n.Assign != nil {
 			if exprStmt, ok := n.Assign.(*ast.ExprStmt); ok {
 				if typeAssert, ok := exprStmt.X.(*ast.TypeAssertExpr); ok {
@@ -868,13 +874,20 @@ func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {
 						switchExpr = convertToXLang(typeAssert.X, stats)
 					}
 				}
+				// `switch v := x.(type)`: v is x as each case's type
+				if len(assignStmt.Lhs) == 1 {
+					if id, ok := assignStmt.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+						bind = id.Name
+					}
+				}
 			}
 		}
-		return map[string]interface{}{
+		return withInit(n.Init, map[string]interface{}{
 			"kind":                 "xnkExternal_GoTypeSwitch",
 			"extGoTypeSwitchExpr":  switchExpr,
+			"extGoTypeSwitchBind":  bind,
 			"extGoTypeSwitchCases": cases,
-		}
+		}, stats)
 
 	case *ast.ChanType:
 		// Channel type: chan T, <-chan T, chan<- T

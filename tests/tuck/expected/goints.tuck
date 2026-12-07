@@ -96,7 +96,7 @@ fn unsigned() [io]:
   var w = -1
   w = {a: w, b: 2} wrapAdd
   let tmp12 = {a: a} u64Float
-  {text: {a: w} u64Str + " " + tmp12.toStr} printLine
+  {text: {a: w} u64Str + " " + {x: tmp12} goFloatStr} printLine
 
 fn main() [io]:
   let tmp = {s: ""} fnv32
@@ -175,3 +175,101 @@ fn wrapNeg({a: int}) -> int:
 fn u64Float({a: int}) -> f64:
   let u = a ~u64
   return u ~f64
+
+fn goFloatStr({x: f64}) -> str:
+  return {x: x, lo: -4, hi: 6, style: 3} floatLayout
+
+fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
+  let s = x.toStr
+  if s == "nan" or s == "-nan":
+    return "NaN"
+  if s == "inf" or s == "-inf":
+    var word = "inf"
+    if style == 0:
+      word = "Infinity"
+    if style == 3:
+      word = "Inf"
+    if s == "-inf":
+      return "-" + word
+    if style == 3:
+      return "+" + word
+    return word
+  let f = {x: x} floatParts
+  let sign = if f.fpNeg: "-" else: ""
+  let ds = f.fpDigits
+  let n = ds.len
+  if n == 0:
+    if style == 2:
+      return sign + "0.0"
+    return sign + "0"
+  let e = f.fpPoint - 1
+  if e < lo or e >= hi:
+    var m = {t: ds, index: 0} charAt
+    if n > 1:
+      m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
+    let ea = if e < 0: 0 - e else: e
+    if style == 0 or style == 3:
+      let pad = if ea < 10: "0" else: ""
+      let es = if e < 0: "-" else: "+"
+      let mark = if style == 0: "E" else: "e"
+      return sign + m + mark + es + pad + ea.toStr
+    return sign + m + "e" + e.toStr
+  let p = f.fpPoint
+  if p <= 0:
+    return sign + "0." + ({n: 0 - p} strZeros) + ds
+  if p >= n:
+    if style == 2:
+      return sign + ds + ({n: p - n} strZeros) + ".0"
+    return sign + ds + ({n: p - n} strZeros)
+  return sign + ({s: ds, lo: 0, hi: p} strSlice) + "." + ({s: ds, lo: p, hi: n} strSlice)
+
+fn floatParts({x: f64}) -> {fpNeg: bool, fpDigits: str, fpPoint: int}:
+  let s = x.toStr
+  var neg = false
+  var digits = ""
+  var before = 0
+  var point = false
+  var exp = 0
+  var expNeg = false
+  var inExp = false
+  for i in 0 .. (s.len - 1):
+    let c = {t: s, index: i} charAt
+    let b = {t: s, index: i} byteAt ^int
+    if inExp:
+      if c == "-":
+        expNeg = true
+      elif b >= 48 and b <= 57:
+        exp = exp * 10 + (b - 48)
+    elif c == "-":
+      neg = true
+    elif c == ".":
+      point = true
+    elif c == "e":
+      inExp = true
+    elif digits == "" and c == "0":
+      if point:
+        before -= 1
+    else:
+      digits = digits + c
+      if not point:
+        before += 1
+  if expNeg:
+    exp = 0 - exp
+  var n = digits.len
+  for n > 0 and ({t: digits, index: n - 1} charAt) == "0":
+    n -= 1
+  let ds = {s: digits, lo: 0, hi: n} strSlice
+  return {fpNeg: neg, fpDigits: ds, fpPoint: before + exp}
+
+fn strSlice({s: str, lo: int, hi: int}) -> str:
+  var bytes: Seq[u8] = []
+  for i in lo .. (hi - 1):
+    let b = {t: s, index: i} byteAt
+    bytes = bytes.push {value: b}
+  return {bytes: bytes} fromBytes
+
+fn strZeros({n: int}) -> str:
+  var z = ""
+  for k in 0 .. (n - 1):
+    z = z + "0"
+  return z
