@@ -33,7 +33,9 @@
 #               compiler's parser and type checker, run with tsx; skipped
 #               when `npm` is absent). The expected output is what
 #               `tsx NAME.ts` prints
-#   NAME.nim    Nim, read by src/parsers/nim (the Nim compiler's parser)
+#   NAME.nim    Nim, read by src/parsers/nim (the Nim compiler's own parser, from
+#               the installed compiler's sources). The expected output is
+#               what Nim's build of NAME.nim prints
 #   NAME.cr     Crystal, read by src/parsers/crystal (skipped when `crystal`
 #               is absent)
 #   NAME.d      D, read by src/parsers/d (libdparse; skipped when `ldc2` or
@@ -195,10 +197,11 @@ scala_parser() {
 }
 
 nim_tool() {
-  # builds Nim program SRC into $WORK/NAME once; prints its path
-  local name="$1" src="$2"
+  # builds Nim program SRC into $WORK/NAME once (with any further nim
+  # options); prints its path
+  local name="$1" src="$2"; shift 2
   if [ ! -x "$WORK/$name" ]; then
-    nim c --hints:off --warnings:off -o:"$WORK/$name" "$src" \
+    nim c --hints:off --warnings:off "$@" -o:"$WORK/$name" "$src" \
       > "$WORK/$name.build.log" 2>&1 || return 1
   fi
   echo "$WORK/$name"
@@ -376,7 +379,8 @@ to_xljs() {
           "$ROOT/src/parsers/typescript/node_modules/.bin/tsx" \
             "$ROOT/src/parsers/typescript/typescript_to_xlang.ts" "$src" > "$dir/$name.xljs" \
             2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "TypeScript parse failed"; return 1; } ;;
-    *.nim) local np; np="$(nim_tool nimparse "$ROOT/src/parsers/nim/nim_to_xlang.nim")" \
+    *.nim) local np; np="$(nim_tool nimparse "$ROOT/src/parsers/nim/nim_to_xlang.nim" \
+                            -p:"$(dirname "$(dirname "$(command -v nim)")")")" \
             || { echo "Nim parser build failed"; return 1; }
           "$np" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \
             || { echo "Nim parse failed"; return 1; } ;;
