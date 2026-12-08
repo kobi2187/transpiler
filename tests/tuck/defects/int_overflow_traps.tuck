@@ -1,0 +1,12 @@
+# Tuck defect: `int` overflow traps, where LANGUAGE-OVERVIEW §7 says `int` is unchecked
+#
+# Expected: the docs and the compiler agree (decision D6: which is meant?)
+# Actual:   the Nim build traps at run time: "over- or underflow [OverflowDefect]", exit 1
+# Met:      Java's wrapping `int` arithmetic and Python's big integers (tests/tuck/cases/gap_overflow.java, gap_bigint.py)
+#
+# reproduces: run-traps
+
+fn main() -> int:
+  let big = 9223372036854775807
+  let more = big + 1
+  return more % 7

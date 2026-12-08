@@ -81,6 +81,9 @@ class KotlinToXLangParser {
                 System.exit(parser.convertDirectory(input, File(if (args.size > 1) args[1] else args[0])))
             }
             var failed = false
+            // UTF-8 whatever the platform's charset: a source's non-ASCII text
+            // must reach the JSON as written
+            System.setOut(java.io.PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"))
             parser.convertAll(listOf(input)) { _, result ->
                 result.fold({ println(it) }, {
                     System.err.println("${args[0]}: ${reason(it)}")

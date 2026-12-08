@@ -1,0 +1,5 @@
+found "": true
+found "z": false
+zero present: true
+missing present: false
+exit=0

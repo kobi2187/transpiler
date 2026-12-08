@@ -1,0 +1,14 @@
+# Tuck defect: an assignment to a call's result checks
+#
+# Expected: `tuck ch` refuses it: a call is no place to assign to
+# Actual:   it checks, and the Nim build fails ("'tuckˑfnˑnext()' cannot be assigned to"); `= v` the same
+# Met:      a Java static counter `next++` whose static became a stub fn (tests/tuck/cases/gap_statics.java)
+#
+# reproduces: check-accepts-build-fails
+
+fn next() -> int:
+  return 1
+
+fn main() -> int:
+  {} next += 1
+  return 0

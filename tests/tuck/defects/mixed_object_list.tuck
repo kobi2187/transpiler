@@ -1,0 +1,31 @@
+# Tuck defect: a list literal of two object types checks
+#
+# Expected: `tuck ch` refuses it, or types the list as the interface both satisfy
+# Actual:   it checks, and the Nim build fails ("got 'Rect' ... but expected 'Sq'")
+# Met:      every translated list of objects sharing an interface (`[new Rect(2, 3), new Circle(1)]`, tests/tuck/cases/tsconstructs.ts); the emitter binds each element to a `let` of the interface type first
+#
+# reproduces: check-accepts-build-fails
+
+interface Shape:
+  fn area({self: Self}) -> int
+
+object Sq:
+  satisfies Shape
+  side: int
+
+  fn area({self: Sq}) -> int:
+    return self.side * self.side
+
+object Rect:
+  satisfies Shape
+  w: int
+  h: int
+
+  fn area({self: Rect}) -> int:
+    return self.w * self.h
+
+fn main() -> int:
+  let a = {side: 3} Sq
+  let b = {w: 2, h: 5} Rect
+  let shapes = [a, b]
+  return shapes.len

@@ -178,7 +178,7 @@ The header of each file lists the ones it hit.
 |---|---|
 | object references, aliasing | Tuck objects are values. Outside Go's pointer, slice and map parameters (below), a callee that mutates an object it was passed changes its own copy; the caller does not see it (`tests/tuck/cases/zoo.xlang` shows this). Two variables never alias one object. |
 | `null`, `x == null`, `a ?? b` | Values are never absent. `null` is read as the expected type's zero value, so for an int, string, float or bool, `x == null` tests for that zero value and `a ?? b` is `if a == zero: b else: a`. For an object, a comparison folds to `false`/`true` and `a ?? b` is `a`. `a?.b` is `a.b`. |
-| exceptions | `throw` → `printError` + `{code: 1} exit`. `try` runs its body inline; `catch` blocks are dropped; `finally` runs after. |
+| exceptions | `throw` → `printError` + `{code: 1} exit`. `try` runs its body inline; `catch` blocks are dropped; `finally` runs after it, and before a `return` inside it. (GAPS.md 4) |
 | constructor chaining (`base(...)`, `this(...)`) | not translated (reported) |
 | module-level variables | one that nothing writes is not state: with a literal value it becomes a `const`, with any other a fn of no parameters returning the value (`var primes = []int{2, 3}` → `fn primes() -> Seq[int]`, read as `{} primes`). One that is written is not translated: Tuck has no global mutable state. Static class variables likewise. |
 | labelled `break` / `continue` (Go, Rust) | Tuck loops take no labels. The `tuck-labels` pass lowers a jump that names an enclosing loop or switch from inside a nested one: it sets a flag (`leave_Outer` / `again_Outer`) and leaves the innermost level, and each level out checks the flag after the statement it left, until the labelled body, which does what the jump asked. A jump straight in the labelled body is plain. A label only a `goto` names is not translated. |
@@ -217,7 +217,7 @@ The header of each file lists the ones it hit.
 | Rust `match`, `if let`, `while let`, `let ... else`, `let Point { x, y } = p` | XLang's `match` (below). A Tuck `match` when every arm names one variant, member or literal and only binds its payload; otherwise each arm is tried in turn under a `matched` flag, with its guard tested inside the pattern's tests. Patterns: `_`, a name, `name @ p`, a variant with positional or named sub-patterns and `..`, an enum member, a constant, a literal, a range `a..=b`, a tuple, a struct, and `p \| q` (whose arm body is written once per alternative, since each binds its own names). A slice pattern is a `pending` stub. |
 | Rust `Option<T>` | a Tuck `T?`. `Some(x)` is `x` where a `T?` is wanted, `None` is `none`; a `Some(p)` pattern tests `.ok` on a local and matches `p` against `.value`. `is_some`, `is_none`; `unwrap` and `expect` panic as Rust does (message to stderr, exit 101); `unwrap_or(d)`, `unwrap_or_default()`; `{:?}` writes `Some(...)` / `None`. `x?` returns `none` early from a fn returning an `Option`. Closures (`map`, `and_then`, `unwrap_or_else`) are not translated. Every other source's nullable types are still read as `T`. |
 | Rust `Result<T, E>` | Rust's `enum Result<T, E> { Ok(T), Err(E) }` as a generic enum (above): `Result<i64, String>` is `ResultIntStr` with `Ok({v0: int})` and `Err({v0Str: str})`; `Ok(())` has no payload. `Ok(x)` and `Err(e)` take their instance from the type expected there (a return, a typed `let`, an argument). Generic aliases (`type Res<T> = Result<T, MyError>`) are expanded. `x?` matches: Ok's value, or `return` of the Err as the fn's own Result (the same error type only; Rust's `From` conversion is a `pending` stub). `is_ok`, `is_err`, `ok`, `err`, `unwrap`, `expect`, `unwrap_err`, `expect_err` (panicking with Rust's message and the other payload's Debug), `unwrap_or`, `unwrap_or_default`. |
-| Rust `#[derive(Debug)]` (`{:?}` of a user type) | a helper fn per type, `debugShape`, writing what Rust's derived Debug writes: `Circle { center: Point { x: 1, y: -2 }, radius: 1.0 }`, `Poly([...])`, `Label("a", 'b')`, `Nil`, nested and recursive types, lists of them, `Some(...)`. A field declared `char` is single-quoted. `{:#?}` (pretty) is not. A unit struct (`struct Unit;`) has no Tuck form (an object needs a field) and is a `pending` stub. |
+| Rust `#[derive(Debug)]` (`{:?}` of a user type) | a helper fn per type, `debugShape`, writing what Rust's derived Debug writes: `Circle { center: Point { x: 1, y: -2 }, radius: 1.0 }`, `Poly([...])`, `Label("a", 'b')`, `Nil`, nested and recursive types, lists of them, `Some(...)`. A field declared `char` is single-quoted. `{:#?}` (pretty) is not. A unit struct (`struct Unit;`) is an object with no fields, its value `{} Unit`. |
 | Rust `&mut T` parameters | as Go's pointer parameters: a fn that writes through one returns it, and each call assigns it back (`take_last(&mut v)`). |
 | Rust `panic!`, `assert!`, `assert_eq!` | the message to stderr and exit 101, Rust's panic status; `unreachable!`, `todo!`, `unimplemented!` the same. |
 | numeric limits and IEEE values | `f64::NAN`, `f64::INFINITY`, `i32::MAX`, `u8::MAX`, ... (Rust), `double.NaN`, `int.MaxValue`, `double.Epsilon` (C#), `Integer.MAX_VALUE`, `Double.MIN_VALUE` (Java), `math.MaxInt64`, `math.SmallestNonzeroFloat64` (Go): literals, each with its own language's meaning (Rust's `f64::MIN` is the most negative double, Java's `MIN_VALUE` the smallest positive one; Rust's `EPSILON` is the gap above 1, C#'s the smallest subnormal). NaN and infinity have no Tuck literal and are computed (`f64Nan`, `f64Inf`). `u64::MAX` does not fit Tuck's `int` and stays a stub. |
@@ -261,12 +261,16 @@ lines of random doubles (random bit patterns, binary ties, precisions 0 to
 ## Tuck compiler defects worked around
 
 Found while testing; each is avoided in what the emitter writes, and each
-reproduces with a few lines of hand-written Tuck.
+reproduces with a few lines of hand-written Tuck, kept in
+`tests/tuck/defects/` and listed in `GAPS.md` part 2 (`tests/tuck/run.sh
+--defects` says which still reproduce). What Tuck handles differently by
+design (references, exceptions, closures, ...) is `GAPS.md` part 1, each
+with a runnable sample.
 
 - A call inside an operator in a `push` payload (`xs.push {value: {s: a} f + b}`)
-  makes the Nim lowering fail `assertTreeIds` ("id ... is held by two
-  nodes"). The emitter binds a pushed value to a `let` unless it is a name or
-  a field read.
+  made the Nim lowering fail `assertTreeIds` ("id ... is held by two
+  nodes"). Fixed in Tuck since; the emitter still binds a pushed value to a
+  `let` unless it is a name or a field read, which is harmless.
 - The same failure follows a list literal anywhere in a method call's payload
   (`st.peek {vs: [5]}`), for any method; a free fn's payload is fine. The
   emitter binds a method argument to a `let` unless it is a name or a field

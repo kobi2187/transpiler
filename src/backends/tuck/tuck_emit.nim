@@ -79,6 +79,7 @@ type
     fn: FnInfo
     cls: TypeInfo
     inCtor: bool
+    finallies: seq[XLangNode]   ## the finally blocks a `return` here leaves, outermost first
     cur: FnOut
     outs: seq[FnOut]
     imports: seq[string]
@@ -1057,6 +1058,11 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   if owner != nil:
     for (s, tn) in owner.enumMembers:
       if s == src: return ex(owner.name & "." & tn, named(owner.name), fChain)
+  # a unit struct named as a value (Rust's `Celsius`): its one value
+  if e.m.sourceLang == "rust" and e.m.types.hasKey(src):
+    let ti = e.m.types[src]
+    if ti.kind == tyObject and ti.fields.len == 0 and ti.genericParams.len == 0:
+      return ex("{} " & ti.name, named(ti.name), fCall)
   # module state Tuck cannot hold, or a name from outside the file
   e.note "unresolved name `" & src & "`"
   let ret = concrete(expected)
@@ -1542,7 +1548,7 @@ proc strMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option
     e.useImport "str"
     let r = e.asPayload(recv)
     let i = e.asPayload(e.expr(args[0].argOf, tInt))
-    return some(ex("{s: " & r.code & ", index: " & i.code & "} charAt", tStr, fCall))
+    return some(ex("{s: " & r.code & ", index: " & i.code & "} charAt", tChar, fCall))
   if name in ["equals", "Equals"] and args.len == 1:
     let r = e.asOperand(recv, 0, false)
     let a = e.asOperand(e.expr(args[0].argOf, tStr), 0, true)
@@ -3506,6 +3512,19 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     return e.stubCall(name, some(recv), @[], expected, "." & name)
   e.hole("member " & name & " of " & $recv.typ, expected)
 
+proc isCharEx(x: Ex): bool = x.typ.kind == tkStr and x.typ.name == "char"
+
+proc charPromotes(e: Emitter): bool =
+  ## A char in arithmetic is promoted to its code (Java, C#, Scala; not
+  ## Kotlin, whose `Char + Int` is a Char).
+  e.m.sourceLang in ["java", "csharp", "scala"]
+
+proc charCode(e: Emitter, x: Ex): Ex =
+  ## The code point of a one-char `str`.
+  let d = e.hoist(e.libCall("strDecodeRune", @[x, ex("0", tInt)],
+                            recordOf(@[(name: "runeCode", typ: tInt), (name: "runeLen", typ: tInt)])))
+  ex(d.code & ".runeCode", tInt, fChain)
+
 proc operands(e: Emitter, n: XLangNode, expected: TType): (Ex, Ex) =
   ## Both sides of an arithmetic operator. In Go a float constant beside an
   ## int is an int constant (`q*1e9`), so it is read with the other side's
@@ -3613,6 +3632,13 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       # Python's `s * n`: `s` repeated, none for n <= 0
       let (s, k) = if l.typ.kind == tkStr: (l, r) else: (r, l)
       return e.libCall("strRepeat", @[s, k], tStr)
+    if e.charPromotes and op != opConcat and (l.isCharEx or r.isCharEx):
+      # Java's, C#'s and Scala's char in arithmetic is its code: `'a' + 1`
+      # is 98, `c - '0'` a digit's value. Beside a string it stays text.
+      let numeric = proc (x: Ex): bool = x.typ.kind in {tkInt, tkFloat} or x.isCharEx
+      if numeric(l) and numeric(r):
+        if l.isCharEx: l = e.charCode(l)
+        if r.isCharEx: r = e.charCode(r)
     if op in {opAdd, opConcat} and (l.typ.kind == tkStr or r.typ.kind == tkStr or op == opConcat):
       l = e.toStr(l)
       r = e.toStr(r)
@@ -3763,6 +3789,12 @@ proc unary(e: Emitter, n: XLangNode, expected: TType): Ex =
     # in expression position: the update becomes a statement of its own
     let x = e.expr(n.unaryOperand)
     let delta = if n.unaryOp in {opPreIncrement, opPostIncrement}: " += 1" else: " -= 1"
+    if x.form == fCall:
+      # no place to update (a stub for a mutable static): its value, the
+      # write said and left out, as a statement's write is
+      let what = dottedName(n.unaryOperand)
+      e.note "a write to `" & (if what.len > 0: what else: "a value") & "`, which is no place in Tuck, left out"
+      return x
     if n.unaryOp in {opPostIncrement, opPostDecrement}:
       let t = e.temp("old")
       e.pre.add "let " & t & " = " & x.code
@@ -4250,9 +4282,7 @@ proc castExpr(e: Emitter, n: XLangNode): Ex =
     if n.castType.isCharType and x.typ.kind == tkInt:
       return e.libCall("strFromRune", @[x], tStr)
     if target.kind == tkInt and x.typ.kind == tkStr:
-      let d = e.hoist(e.libCall("strDecodeRune", @[x, ex("0", tInt)],
-                                recordOf(@[(name: "runeCode", typ: tInt), (name: "runeLen", typ: tInt)])))
-      return ex(d.code & ".runeCode", tInt, fChain)
+      return e.charCode(x)
   case target.kind
   of tkInt:
     if x.typ.kind == tkFloat:
@@ -5896,7 +5926,32 @@ proc writeBackResult(e: Emitter, value: Option[XLangNode]): string =
   e.flush()
   "{" & parts.join(", ") & "}"
 
+proc returnStmt(e: Emitter, n: XLangNode)
+
+proc returnThroughFinally(e: Emitter, n: XLangNode): bool =
+  ## A `return` inside `try ... finally`: the value is taken first, then
+  ## every finally it leaves runs (innermost first), then it returns.
+  if e.finallies.len == 0: return false
+  let fs = e.finallies
+  e.finallies = @[]
+  let ret = if e.fn.isNil: tUnknown else: e.fn.ret
+  var tmp = ""
+  if n.returnExpr.isSome and ret.kind != tkVoid and not e.inCtor and
+     (e.fn.isNil or e.fn.writeBack.len == 0):
+    let v = e.coerce(e.expr(n.returnExpr.get, ret), ret)
+    tmp = e.temp("result")
+    e.flush()
+    e.line "let " & tmp & ": " & $concrete(ret) & " = " & v.code
+  for i in countdown(fs.high, 0):
+    e.line "# finally:"
+    e.emitStmts(fs[i])
+  if tmp.len > 0: e.line "return " & tmp
+  else: e.returnStmt(n)
+  e.finallies = fs
+  true
+
 proc returnStmt(e: Emitter, n: XLangNode) =
+  if e.returnThroughFinally(n): return
   if e.inCtor:
     e.line "return self"
     return
@@ -5939,18 +5994,23 @@ proc throwStmt(e: Emitter, x: XLangNode) =
   e.line "{code: 1} exit"
   e.note "throw lowered to printError + exit (Tuck has no exceptions)"
 
+proc finallyBody(f: XLangNode): XLangNode =
+  if f.kind == xnkFinallyStmt: f.finallyBody else: f
+
 proc tryStmt(e: Emitter, n: XLangNode) =
+  ## The try body runs inline; a throw exits, so a catch is never reached.
+  ## `finally` runs after the body, and before any `return` in it leaves
+  ## (returnStmt), as the source runs it.
   e.note "try/catch: the try body runs inline and a throw exits; catch blocks dropped"
   e.line "# try:"
+  if n.finallyClause.isSome: e.finallies.add n.finallyClause.get.finallyBody
   e.emitStmts(n.tryBody)
+  if n.finallyClause.isSome: discard e.finallies.pop
   for c in n.catchClauses:
-    let t = if c.kind == xnkCatchStmt and c.catchType.isSome: " " & $c.catchType.get.kind else: ""
-    discard t
     e.line "# catch: not translated (a throw exits the program)"
-  if n.finallyClause.isSome:
+  if n.finallyClause.isSome and not n.tryBody.isTerminator:
     e.line "# finally:"
-    let f = n.finallyClause.get
-    e.emitStmts(if f.kind == xnkFinallyStmt: f.finallyBody else: f)
+    e.emitStmts(n.finallyClause.get.finallyBody)
 
 proc stmt(e: Emitter, n: XLangNode) =
   if n.isNil: return
@@ -6355,6 +6415,7 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
   e.locals.incl "self"
   e.pushScope()
   let body = if f.body.isNil: XLangNode(kind: xnkBlockStmt) else: f.body
+  e.finallies = @[]
   e.mutated = e.computeMutated(body)
   for init in f.initializers: e.mutated.incl e.computeMutated(init)
   for p in f.params:

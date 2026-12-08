@@ -1,0 +1,27 @@
+# Tuck defect: a zero-parameter interface call used as a receiver
+#
+# Expected: it builds: `s.area.toStr` is `(s.area).toStr`
+# Actual:   the Nim emitter asserts: "an interface call reached the emitter unlowered (lowering_iface)"
+# Met:      every translated `shape.area().toString()`; the emitter binds the call to a `let` first
+#
+# reproduces: check-accepts-build-fails
+
+import console
+import str
+
+interface Shape:
+  fn area({self: Self}) -> int
+
+object Sq:
+  satisfies Shape
+  side: int
+
+  fn area({self: Sq}) -> int:
+    return self.side * self.side
+
+fn show({s: Shape}) [io]:
+  {text: s.area.toStr} printLine
+
+fn main() [io]:
+  let sq = {side: 3} Sq
+  {s: sq} show

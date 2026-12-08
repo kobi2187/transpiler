@@ -1,0 +1,6 @@
+through an alias: 5
+after a call: 6
+through a list: 10
+x == z: false
+x == y: true
+exit=0

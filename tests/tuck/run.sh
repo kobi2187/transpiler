@@ -70,6 +70,10 @@
 # included (then the gap is closed and the file goes). What each gap is, is
 # said in the case's source and in src/parsers/STATUS.md.
 #
+# expected/NAME.refused is the same for a gap `tuck ch` refuses: the first
+# error it gives, while that gap is open. Every gap_* case is one entry of
+# src/backends/tuck/GAPS.md, the catalog of what Tuck handles differently.
+#
 # An expected NAME.out is what the source program prints when its own
 # language runs it, never written by hand and never Tuck's output:
 #   --reference         runs each named case with its own toolchain and
@@ -88,7 +92,13 @@
 # KEEP_WORK=1 keeps the work directory (its path is printed by mktemp's
 # name, /tmp/tuck-e2e.*) for reading what a run wrote.
 #
-# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs] [NAME...]
+# `--defects` runs tests/tuck/defects/*.tuck instead: hand-written Tuck that
+# reproduces a defect in the Tuck compiler (GAPS.md, part 2), each saying
+# how it shows (`# reproduces: check-crash`, `check-accepts-build-fails`,
+# `check-refuses`, `run-traps`). DEFECT while it still does; a failure once
+# it no longer does, so the report and the emitter's workaround are revisited.
+#
+# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs | --defects] [NAME...]
 
 set -u
 
@@ -102,11 +112,13 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/tuck-e2e.XXXXXX")"
 bless=0
 reference=""
 dirs=0
+defects=0
 names=()
 for a in "$@"; do
   case "$a" in
     --bless) bless=1 ;;
     --dirs) dirs=1 ;;
+    --defects) defects=1 ;;
     --reference) reference=write ;;
     --verify-reference) reference=verify ;;
     *) names+=("$a") ;;
@@ -454,11 +466,25 @@ run_case() {
   # it writes; --stdout leaves that to its caller)
   cp "$ROOT"/compat_libs/tuck/*.tuck "$dir/"
 
-  # 2. check
+  # 2. check. expected/NAME.refused, where there is one, is the first error
+  # `tuck ch` gives while a gap Tuck refuses is open (GAPS.md): a ratchet
+  # like .gap, GAP while the refusal is exactly that, failing once it checks.
+  local refused="$EXPECTED/$name.refused"
   if (cd "$dir" && "$TUCK" ch "$name.tuck") > "$dir/check.log" 2>&1; then
+    if [ -f "$refused" ]; then
+      bad "tuck ch passes, and the refusal is gone: remove expected/$name.refused"; return
+    fi
     ok "tuck ch"
   else
-    bad "tuck ch"; grep -v 'TK-CX0' "$dir/check.log" | head -20 | sed 's/^/       /'; return
+    grep -m1 -E 'Error|error' "$dir/check.log" | sed "s|$dir/||g" > "$dir/refused"
+    if [ -f "$refused" ] && [ $bless -eq 1 ]; then cp "$dir/refused" "$refused"; fi
+    if [ -f "$refused" ] && diff -q "$refused" "$dir/refused" > /dev/null 2>&1; then
+      gapped "tuck ch: expected/$name.refused, a known refusal"
+    else
+      bad "tuck ch"; grep -v 'TK-CX0' "$dir/check.log" | head -20 | sed 's/^/       /'
+      [ -f "$refused" ] && echo "       (and not expected/$name.refused either)"
+    fi
+    return
   fi
 
   # 3. build
@@ -591,6 +617,46 @@ dir_case() {
     echo "       got: ${summary:-no count} (exit $rc, stdout $(wc -c < "$t/stdout") bytes)"
   fi
 }
+
+# --- Tuck defects: does each still reproduce? ------------------------------------
+
+defect_case() {
+  local src="$1" name; name="$(basename "${src%.tuck}")"
+  local how; how="$(sed -n 's/^# reproduces: //p' "$src")"
+  local d="$WORK/defects/$name"; mkdir -p "$d"; cp "$src" "$d/"
+  local shows=0 got
+  if ! (cd "$d" && "$TUCK" ch "$name.tuck") > "$d/ch.log" 2>&1; then
+    if grep -q 'unhandled exception\|AssertionDefect' "$d/ch.log"; then got=check-crash; else got=check-refuses; fi
+  elif ! (cd "$d" && "$TUCK" b "$name.tuck") > "$d/b.log" 2>&1 || [ ! -x "$d/$name" ]; then
+    got=check-accepts-build-fails
+  elif ! (cd "$d" && "./$name") > "$d/run.log" 2>&1 && grep -q 'Defect\|overflow' "$d/run.log"; then
+    got=run-traps
+  else
+    got=works
+  fi
+  [ "$got" = "$how" ] && shows=1
+  if [ $shows -eq 1 ]; then
+    defect "$name: $how"
+  else
+    bad "$name: expected $how, got $got; if Tuck fixed it, update GAPS.md part 2 and remove the file"
+  fi
+}
+
+if [ $defects -eq 1 ]; then
+  [ -n "$TUCK" ] || { echo "no Tuck compiler"; exit 1; }
+  echo
+  ndefects=0
+  defect() { echo -e "  ${YELLOW}DEFECT${NC} $1"; ndefects=$((ndefects + 1)); }
+  for src in "$HERE"/defects/*.tuck; do
+    name="$(basename "${src%.tuck}")"
+    if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
+    defect_case "$src"
+  done
+  echo
+  echo "Tuck defects still reproducing: $ndefects; failed $fail"
+  [ $fail -eq 0 ]
+  exit
+fi
 
 if [ $dirs -eq 1 ]; then
   echo

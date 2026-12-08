@@ -500,6 +500,11 @@ class Converter:
         if isinstance(s, ast.Expr):
             if isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
                 return None   # a docstring
+            if isinstance(s.value, ast.Yield):
+                return {"kind": "xnkIteratorYield",
+                        "iteratorYieldValue": self.expr(s.value.value) if s.value.value else None}
+            if isinstance(s.value, ast.YieldFrom):
+                return {"kind": "xnkIteratorDelegate", "iteratorDelegateExpr": self.expr(s.value.value)}
             return self.expr(s.value)
         if isinstance(s, ast.Return):
             return {"kind": "xnkReturnStmt", "returnExpr": self.expr(s.value) if s.value else None}

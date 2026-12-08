@@ -107,6 +107,9 @@ public class JavaToXLangParser {
             System.exit(processDirectory(input.toPath(), Path.of(args.length > 1 ? args[1] : args[0])));
         }
         try {
+            // UTF-8 whatever the platform's charset: a source's non-ASCII text
+            // must reach the JSON as written
+            System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"));
             System.out.println(convertFile(input));
             printStatistics();
         } catch (Throwable e) {

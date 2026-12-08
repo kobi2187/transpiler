@@ -1,0 +1,14 @@
+# Tuck defect: a statement after `return` crashes the checker
+#
+# Expected: a diagnostic (unreachable code), or the statement ignored
+# Actual:   `tuck ch` stops with an internal error: "the SSA mirror is malformed ... the mirror misses 1 final use(s) analysis_liveness proves"
+# Met:      a Python `try: return f() finally: ...` (tests/tuck/cases/gap_exceptions.py), before the emitter ran finally ahead of the return
+#
+# reproduces: check-crash
+
+fn g({n: int}) -> int:
+  return n
+  let m = n + 1
+
+fn main() -> int:
+  return {n: 3} g

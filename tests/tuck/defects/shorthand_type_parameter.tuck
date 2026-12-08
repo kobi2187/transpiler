@@ -1,0 +1,18 @@
+# Tuck defect: the field shorthand `{v}` binds by type for `Seq[int]`, not for `Seq[T]`
+#
+# Expected: `out.push {v}` binds `v` to `value` by type in a generic fn, as it does when the element is `int`
+# Actual:   "call to 'push' is missing required field 'value: T'"; the same fn over `Seq[int]` checks and runs
+# Met:      generic helpers the emitter writes; it always writes `{value: v}`
+#
+# reproduces: check-refuses
+
+import seq
+
+fn addAll[T]({xs: Seq[T], v: T}) -> Seq[T]:
+  var out = xs
+  out = out.push {v}
+  return out
+
+fn main() -> int:
+  let ys = {xs: [1, 2], v: 3} addAll
+  return ys.len

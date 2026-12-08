@@ -103,7 +103,10 @@ object ScalaToXLangParser {
       sys.exit(processDirectory(input, new File(if (args.length > 1) args(1) else args(0))))
     }
     try {
-      println(convertFile(input))
+      // UTF-8 whatever the platform's charset: a source's non-ASCII text
+      // must reach the JSON as written
+      System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"))
+      System.out.println(convertFile(input))
       printStatistics()
     } catch {
       case e: Throwable =>
