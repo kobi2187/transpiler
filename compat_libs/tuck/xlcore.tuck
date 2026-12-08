@@ -829,3 +829,17 @@ fn intRadix({n: int, base: int, upper: bool}) -> str:
       out = ({t: lowerDigits, index: d} charAt) + out
     v = v /i base
   return out
+
+# `a // b` and `a % b` floored, toward negative infinity (Python's, Crystal's,
+# Ruby's): `-7 // 2` is -4, `-7 % 3` is 2. Tuck's `/i` and `%` truncate.
+fn intFloorDiv({a: int, b: int}) -> int:
+  let q = a /i b
+  if (a % b != 0) and ((a < 0) != (b < 0)):
+    return q - 1
+  return q
+
+fn intFloorMod({a: int, b: int}) -> int:
+  let r = a % b
+  if r != 0 and ((r < 0) != (b < 0)):
+    return r + b
+  return r

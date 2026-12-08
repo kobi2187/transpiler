@@ -3301,6 +3301,8 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
         let r = e.asReceiver(recv)
         return e.callThrough(ex(r.code & "." & rti.fields[fi].name, rti.fields[fi].typ, fChain),
                              args)
+    if e.m.sourceLang == "crystal" and name == "to_s" and args.len == 0:
+      return e.toStr(recv)   # Crystal's text of a value
     if e.m.sourceLang == "nim" and name in e.m.fns:
       # Nim's method-call syntax: `x.f(a)` is `f(x, a)`
       let f = e.pickByTypes(e.m.fns[name], @[base] & args)
@@ -3471,9 +3473,10 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     # Nim's method-call syntax: `r.area` is `area(r)`
     e.rewind beforeRecv
     return e.call(XLangNode(kind: xnkCallExpr, callee: n, args: @[]), expected)
-  if e.m.sourceLang == "scala" and n.memberName.len > 0 and n.memberName[0] notin {'0'..'9'}:
-    # Scala's uniform access: what is not a field is a method called with
-    # no arguments (`s.area`, `xs.length`)
+  if e.m.sourceLang in ["scala", "crystal"] and n.memberName.len > 0 and
+     n.memberName[0] notin {'0'..'9'}:
+    # Scala's and Crystal's uniform access: what is not a field is a method
+    # called with no arguments (`s.area`, `xs.length`, `c.n`)
     e.rewind beforeRecv
     return e.call(XLangNode(kind: xnkCallExpr, callee: n, args: @[]), expected)
   if name in LenNames and recv.typ.kind in {tkSeq, tkStr}:
@@ -3605,7 +3608,7 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       return ex(e.asOperand(l, 1, false).code & " + " & e.asOperand(r, 1, true).code,
                 tStr, fBin, 1)
     let trueDiv = op == opDiv and e.m.sourceLang in ["python", "javascript",
-                                                      "typescript", "js", "ts", "nim"]
+                                                      "typescript", "js", "ts", "nim", "crystal"]
     let isF = trueDiv or l.typ.kind == tkFloat or r.typ.kind == tkFloat or
               (expected != nil and expected.kind == tkFloat and op == opDiv and
                (l.typ.kind == tkUnknown or r.typ.kind == tkUnknown))
@@ -3623,6 +3626,9 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       else: ((if isF: " /f " else: " /i "), 2)
     if op == opIntDiv and isF:
       return e.hole("floor division of floats", tFloat)
+    if t.kind == tkInt and op in {opIntDiv, opMod} and e.m.sourceLang in ["python", "crystal", "ruby"]:
+      # floored, toward negative infinity: `-7 // 2` is -4, `-7 % 3` is 2
+      return e.libCall(if op == opIntDiv: "intFloorDiv" else: "intFloorMod", @[l, r], tInt)
     if t.kind == tkInt and e.m.sourceLang == "go":
       let it = intResult(l, r)
       let helper = it.u64Op(op)
@@ -4635,7 +4641,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
     e.flush()
     e.line target.code & sym & r.code
   of opDivAssign:
-    let trueDiv = e.m.sourceLang in ["python", "javascript", "typescript", "nim"]
+    let trueDiv = e.m.sourceLang in ["python", "javascript", "typescript", "nim", "crystal"]
     if trueDiv and not isF:
       e.note "`/=` on an int with true-division semantics kept as integer division"
     r = e.asPayload(r)
@@ -4850,6 +4856,17 @@ proc exprStmt(e: Emitter, n: XLangNode) =
                       opConcatAssign, opNullCoalesceAssign}:
       e.compoundAssign(n)
       return
+    if n.binaryOp == opShiftLeft and e.m.sourceLang == "crystal":
+      # an array's `xs << v` appends to it
+      let saved = e.mark
+      let xs = e.assignTarget(n.binaryLeft)
+      if xs.typ.kind == tkSeq and not e.unwritable(xs, n.binaryLeft):
+        let v = e.pushValue(e.coerce(e.expr(n.binaryRight, xs.typ.elem), xs.typ.elem))
+        e.useImport "seq"
+        e.flush()
+        e.line xs.code & " = " & xs.code & ".push {value: " & v.code & "}"
+        return
+      e.rewind saved
   of xnkCallExpr:
     let c = n.callee
     if c.kind == xnkIdentifier and c.identName == "discard" and n.args.len == 0:
@@ -6222,6 +6239,7 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
   var r: HashSet[string]
   let mutators = e.mutators
   let rust = e.m.sourceLang == "rust"
+  let crystal = e.m.sourceLang == "crystal"
   walk(body, proc(k: XLangNode) =
     let t = isUpdate(k)
     if t != nil:
@@ -6246,6 +6264,12 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
        k.callee.memberName in mutators:
       let n = rootName(k.callee.memberExpr.heldIn)
       if n.len > 0: r.incl n
+    if crystal and k.kind == xnkBlockStmt:
+      # `xs << v` as a statement appends to xs (exprStmt)
+      for st in k.blockBody:
+        if st.kind == xnkBinaryExpr and st.binaryOp == opShiftLeft:
+          let n = rootName(st.binaryLeft)
+          if n.len > 0: r.incl n
     if rust and k.kind == xnkCallExpr and k.callee.kind == xnkMemberAccessExpr and
        k.callee.memberName == "entry":
       # `m.entry(k)` hands out a place in `m`: whatever is done to it writes `m`

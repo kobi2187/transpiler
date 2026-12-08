@@ -43,8 +43,8 @@ fn digits({n: int, base: int}) -> Seq[int]:
   var d = 0
   var xOut: Seq[int] = []
   for nVar != 0:
-    let tmp = nVar /i base
-    let tmp2 = nVar % base
+    let tmp = {a: nVar, b: base} intFloorDiv
+    let tmp2 = {a: nVar, b: base} intFloorMod
     nVar = tmp
     d = tmp2
     xOut = xOut.push {value: d}
@@ -53,7 +53,7 @@ fn digits({n: int, base: int}) -> Seq[int]:
 fn squares({xs: Seq[int]}) -> Seq[int]:
   var items: Seq[int] = []
   for x in xs:
-    if x % 2 == 1:
+    if {a: x, b: 2} intFloorMod == 1:
       let tmp = x * x
       items = items.push {value: tmp}
   return items

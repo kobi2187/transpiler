@@ -109,6 +109,9 @@ EFFECT_CALLS = ["puts", "print", "p", "pp", "raise", "exit"]
 class Converter
   @temp = 0
   @locals = [Set(String).new]
+  @in_init = false
+  @method_name = ""
+  @method_params = [] of String
 
   def fresh(base : String) : String
     @temp += 1
@@ -176,8 +179,13 @@ class Converter
         main.concat stmt(s)
       end
     end
-    if main.size > 0
-      decls << X.node("xnkFuncDecl", funcName: X.str("main"), params: X.arr([] of J),
+    # `main` beside the file's own `def main` is only its entry
+    has_main = stmts_of(ast).any? { |s| s.is_a?(Crystal::Def) && s.name == "main" }
+    only_main = main.size == 1 && has_main &&
+                stmts_of(ast).count { |s| !s.is_a?(Crystal::Def | Crystal::ClassDef | Crystal::ModuleDef | Crystal::EnumDef | Crystal::Alias | Crystal::Require) } == 1 &&
+                stmts_of(ast).any? { |s| s.is_a?(Crystal::Call) && s.name == "main" && s.obj.nil? && s.args.empty? }
+    if main.size > 0 && !only_main
+      decls << X.node("xnkFuncDecl", funcName: X.str(has_main ? "programMain" : "main"), params: X.arr([] of J),
                       returnType: X.named("void"), body: X.block(main), isAsync: X.bool(false),
                       funcIsStatic: X.bool(false), funcVisibility: X.str("public"),
                       funcGenericParams: X.arr([] of J))
@@ -290,6 +298,9 @@ class Converter
   def def_body(d : Crystal::Def) : J
     rt = d.return_type
     returns_nil = rt.is_a?(Crystal::Path) && rt.names.last == "Nil"
+    @in_init = d.name == "initialize"
+    @method_name = d.name
+    @method_params = d.args.map(&.name)
     with_scope(d.args.map(&.name)) do
       if returns_nil || d.name == "initialize"
         X.block(stmts_of(d.body).flat_map { |s| stmt(s) })
@@ -308,8 +319,15 @@ class Converter
            methodIsProtected: X.bool(false), methodIsPublic: X.bool(true))
   end
 
+  # `initialize`: a `super(...)` statement in it is its base call.
   def constructor(d : Crystal::Def) : J
-    X.node("xnkConstructorDecl", constructorParams: X.arr(params(d)), constructorInitializers: X.arr([] of J),
+    inits = [] of J
+    stmts_of(d.body).each do |s|
+      if s.is_a?(Crystal::Call) && s.name == "super" && s.obj.nil?
+        inits << X.node("xnkBaseCall", arguments: X.arr(s.args.map { |a| expr(a) }))
+      end
+    end
+    X.node("xnkConstructorDecl", constructorParams: X.arr(params(d)), constructorInitializers: X.arr(inits),
            constructorBody: def_body(d), constructorIsPrivate: X.bool(false),
            constructorIsProtected: X.bool(false), constructorIsPublic: X.bool(true))
   end
@@ -377,6 +395,11 @@ class Converter
   def stmt(n : Crystal::ASTNode) : Array(J)
     case n
     when Crystal::Nop then [] of J
+    when Crystal::Call
+      if n.name == "super" && n.obj.nil? && @in_init
+        return [] of J   # the constructor's base call
+      end
+      call_stmt(n)
     when Crystal::Expressions then n.expressions.flat_map { |s| stmt(s) }
     when Crystal::Assign then assign(n)
     when Crystal::OpAssign
@@ -403,7 +426,6 @@ class Converter
     when Crystal::Break then [X.node("xnkBreakStmt", label: X.null)]
     when Crystal::Next then [X.node("xnkContinueStmt", label: X.null)]
     when Crystal::ExceptionHandler then [try_stmt(n, nil)]
-    when Crystal::Call then call_stmt(n)
     when Crystal::TypeDeclaration
       v = n.var
       if v.is_a?(Crystal::Var)
@@ -695,6 +717,12 @@ class Converter
     end
     if obj && name == "not_nil!" && n.args.empty?
       return expr(obj)
+    end
+    if obj.nil? && name == "super"
+      # a method's `super`: the parent's method of the same name; bare,
+      # with this method's own arguments
+      args = n.args.empty? && !n.has_parentheses? ? @method_params.map { |p| X.ident(p) } : args_of(n)
+      return X.call(X.member(X.node("xnkBaseExpr"), @method_name), args)
     end
     if obj.nil?
       return X.call(X.ident(name), args_of(n))

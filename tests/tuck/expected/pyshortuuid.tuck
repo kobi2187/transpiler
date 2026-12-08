@@ -142,8 +142,8 @@ fn intToString({number: int, alphabet: Seq[str], padding: int}) -> str:
   var output = ""
   let alphaLen = alphabet.len
   for numberVar != 0:
-    let tmp = numberVar /i alphaLen
-    let tmp2 = numberVar % alphaLen
+    let tmp = {a: numberVar, b: alphaLen} intFloorDiv
+    let tmp2 = {a: numberVar, b: alphaLen} intFloorMod
     numberVar = tmp
     digit = tmp2
     output = output + alphabet[digit]

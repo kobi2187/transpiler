@@ -116,6 +116,14 @@ Filled in at stage C, per language: the std calls left pending.
   reference, true division for `/`, an enum member named bare, an enum's
   text its member's name, `let (a, b) = t` declaring.
 
+- **Crystal**: `to_s` is the emitter's (as Nim's `$` and Java's
+  `toString` are), and `xs << v` appends; everything else in the probes is
+  mapped. Language-level parts written at stage C: uniform access (as
+  Scala's), floored `//` and `%` (shared with Python, whose `//` and `%`
+  were truncating before), true `/`, `super(...)` in `initialize` as the
+  base call and `super` in a method as the parent's method. Tuck's gap
+  met: exceptions (`raise` cannot reach a `rescue`).
+
 ## How a known gap is kept honest
 
 `expected/NAME.gap` holds what a translation prints while a gap is open;
@@ -131,6 +139,6 @@ own output.
 | Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | done: `scprobe` matches Scala's output; `scconstructs` checks, builds, and differs by two known gaps (`.gap`) | | |
 | TypeScript | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on the front end's own source, unknown nodes only for regex literals and call spreads | done: `tsprobe` matches tsx's output; `tsconstructs` differs only by the mutable static (`.gap`) | | |
 | Nim | done: the compiler's runtime parser (the old file used `macros`, which only exists at compile time) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, `tuck_names.nim`); on its own source, only proc types as values | done: `nimprobe` and `nimconstructs` match Nim's output | | |
-| Crystal | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on its own source and std's `levenshtein.cr`, `base64.cr`, unknown nodes only for `yield` and raw pointers | | | |
+| Crystal | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on its own source and std's `levenshtein.cr`, `base64.cr`, unknown nodes only for `yield` and raw pointers | done: `crprobe` matches Crystal's output; `crconstructs` differs only where a `raise` meets a `rescue` (`.gap`) | | |
 | Haxe | | | | | |
 | D | | | | | |
