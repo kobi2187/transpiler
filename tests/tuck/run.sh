@@ -30,8 +30,8 @@
 #               fetch-libs.sh). The expected output is what the Scala 2.13
 #               build of NAME.scala prints
 #   NAME.ts     TypeScript, read by src/parsers/typescript (the TypeScript
-#               compiler's AST, run with tsx, then typescript_json_to_xlang;
-#               skipped when `npm` is absent). The expected output is what
+#               compiler's parser and type checker, run with tsx; skipped
+#               when `npm` is absent). The expected output is what
 #               `tsx NAME.ts` prints
 #   NAME.nim    Nim, read by src/parsers/nim (the Nim compiler's parser)
 #   NAME.cr     Crystal, read by src/parsers/crystal (skipped when `crystal`
@@ -373,12 +373,9 @@ to_xljs() {
           java -cp "$scp" ScalaToXLangParser "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" \
             && [ -s "$dir/$name.xljs" ] || { echo "Scala parse failed"; return 1; } ;;
     *.ts) ts_ready || { echo "no npm, or the TypeScript packages could not be installed"; return 2; }
-          local tsconv; tsconv="$(nim_tool tsconv "$ROOT/src/parsers/typescript/typescript_json_to_xlang.nim")" \
-            || { echo "TypeScript converter build failed"; return 1; }
-          json_front "$dir" "$name" "$tsconv" \
-            "$ROOT/src/parsers/typescript/node_modules/.bin/tsx" \
-            "$ROOT/src/parsers/typescript/typescript_to_xlang.ts" "$src" \
-            || { echo "TypeScript parse failed"; return 1; } ;;
+          "$ROOT/src/parsers/typescript/node_modules/.bin/tsx" \
+            "$ROOT/src/parsers/typescript/typescript_to_xlang.ts" "$src" > "$dir/$name.xljs" \
+            2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] || { echo "TypeScript parse failed"; return 1; } ;;
     *.nim) local np; np="$(nim_tool nimparse "$ROOT/src/parsers/nim/nim_to_xlang.nim")" \
             || { echo "Nim parser build failed"; return 1; }
           "$np" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \

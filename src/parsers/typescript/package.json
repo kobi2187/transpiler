@@ -4,6 +4,6 @@
   "description": "The TypeScript front end: typescript_to_xlang.ts, run with tsx",
   "dependencies": {
     "tsx": "4.23.15",
-    "typescript": "7.0.2"
+    "typescript": "6.0.2"
   }
 }

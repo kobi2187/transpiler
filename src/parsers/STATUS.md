@@ -13,7 +13,7 @@ classes, loops, a list, a map and string building):
 | Lang | Pipeline | First break | Cause |
 |---|---|---|---|
 | Scala | `ScalaToXLangParser.scala` (scalameta) → XLang | schema: 16 violations | old enum spellings (`opAdd`, not `add`), old field names (`mbody`, `blockBody`), `xnkExternal_ScalaForComp` |
-| TypeScript | `typescript_to_xlang.ts` (tsx) → JSON → `typescript_json_to_xlang.nim` | converter does not compile | `convertTypeParameter` used before it is declared |
+| TypeScript | `typescript_to_xlang.ts` (tsx) → JSON → `typescript_json_to_xlang.nim` | converter does not compile | `convertTypeParameter` used before it is declared; past that, the two halves disagreed on kinds and fields, and TypeScript 7's npm package has no `createProgram` (pinned to 6.0.2) |
 | Nim | `nim_to_xlang.nim` (compiler's own parser) | does not compile | `strVal` returns string where the code expects `BinaryOp` (API drift) |
 | Crystal | `crystal_to_xlang.cr` → JSON → `crystal_json_to_xlang.nim` | front end does not compile | Crystal 1.11 cannot infer a block's type |
 | D | `d_to_xlang.d` (libdparse) → JSON → `d_json_to_xlang.nim` | neither half compiles | libdparse API drift (`Type2`, `baseInterfaceList`, `ExpressionNode`); a type mismatch in the converter |
@@ -116,7 +116,7 @@ own output.
 | Lang | A Build | B Schema | C Probe | D Library mapping | E Library |
 |---|---|---|---|---|---|
 | Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | done: `scprobe` matches Scala's output; `scconstructs` checks, builds, and differs by two known gaps (`.gap`) | | |
-| TypeScript | front end done | | | | |
+| TypeScript | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on the front end's own source, unknown nodes only for regex literals and call spreads | | | |
 | Nim | | | | | |
 | Crystal | | | | | |
 | Haxe | | | | | |
