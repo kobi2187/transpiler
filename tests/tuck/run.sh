@@ -41,9 +41,11 @@
 #               output is what Crystal's build of NAME.cr prints
 #   NAME.d      D, read by src/parsers/d (libdparse; skipped when `ldc2` or
 #               src/parsers/d/libdparse is absent)
-#   NAME.hx     Haxe, read by src/parsers/haxe (its macro API; skipped when
+#   NAME.hx     Haxe, read by src/parsers/haxe (a typing macro: Haxe types the
+#               module and the macro converts its typed AST; skipped when
 #               `haxe` is absent). A Haxe module's name starts with a capital,
-#               so its case does too (`HxProbe.hx`)
+#               so its case does too (`HxProbe.hx`). The expected output is
+#               what `haxe --interp` prints
 #   NAME.xljs   XLang JSON as-is, for the source-specific (xnkExternal_*) kinds
 #               no parser that builds here produces; make_lowering_xljs.py
 #               writes lowering.xljs
@@ -397,10 +399,10 @@ to_xljs() {
             || { echo "D converter build failed"; return 1; }
           json_front "$dir" "$name" "$dconv" "$dp" "$src" || { echo "D parse failed"; return 1; } ;;
     *.hx) command -v haxe >/dev/null 2>&1 || { echo "no haxe"; return 2; }
-          local hxconv; hxconv="$(nim_tool hxconv "$ROOT/src/parsers/haxe/haxe_json_to_xlang.nim")" \
-            || { echo "Haxe converter build failed"; return 1; }
-          json_front "$dir" "$name" "$hxconv" haxe -cp "$ROOT/src/parsers/haxe" --run HaxeToXLang "$src" \
-            || { echo "Haxe parse failed"; return 1; } ;;
+          # a typing macro: Haxe types the module, the macro writes its XLang
+          (cd "$(dirname "$src")" && haxe -cp . -cp "$ROOT/src/parsers/haxe" --main "$name" --no-output \
+             --macro "HaxeToXLang.run('$name')") > "$dir/$name.xljs" 2> "$dir/parse.log" \
+            && [ -s "$dir/$name.xljs" ] || { echo "Haxe parse failed"; return 1; } ;;
     *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }
           local rsp; rsp="$(rs_parser)" || { echo "Rust parser build failed"; return 1; }
           cp "$src" "$dir/$name.rs"
