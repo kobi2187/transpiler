@@ -47,21 +47,49 @@ class HaxeToXLang {
         });
     }
 
-    /** Every module whose file is under `root`, each to `outDir/<module>.xljs`,
-     *  in one typing pass (a library's whole source). A module the converter
-     *  cannot finish is listed in `outDir/failures.txt`, not fatal. */
-    public static function runAll(outDir:String, root:String) {
+    static var SKIPPED_DIRS = ["node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"];
+
+    /** Every module whose file is under `root` (outside hidden, dependency and
+     *  build directories), each to `outDir/REL.xljs`, REL the file's path
+     *  under `root`: a library's whole source in one typing pass. With
+     *  `only`, that one file (REL) alone. A module the converter cannot
+     *  finish is logged and counted (src/parsers/README.md); haxe_to_xlang.sh
+     *  is the command line around this. */
+    public static function runAll(outDir:String, root:String, ?only:String) {
         Context.onAfterTyping(function(types:Array<ModuleType>) {
-            var full = sys.FileSystem.fullPath(root);
-            var failures:Array<String> = [];
-            var mods = convertModules(types, null, function(file:String) {
+            var full = haxe.io.Path.addTrailingSlash(sys.FileSystem.fullPath(root));
+            function relOf(file:String):Null<String> {
                 var f = sys.FileSystem.fullPath(file);
-                return f != null && StringTools.startsWith(f, full);
-            }, failures);
-            sys.FileSystem.createDirectory(outDir);
-            for (m in mods.keys()) sys.io.File.saveContent(outDir + "/" + m + ".xljs", Json.stringify(mods.get(m)));
-            sys.io.File.saveContent(outDir + "/failures.txt", failures.join("\n"));
-            Sys.println(Lambda.count(mods) + " modules converted, " + failures.length + " failed");
+                if (f == null || !StringTools.startsWith(f, full)) return null;
+                var rel = f.substr(full.length);
+                for (part in rel.split("/").slice(0, -1))
+                    if (StringTools.startsWith(part, ".") || SKIPPED_DIRS.indexOf(part) >= 0) return null;
+                return only == null || rel == only ? rel : null;
+            }
+            var failures = new Map<String, String>();
+            var mods = convertModules(types, null, f -> relOf(f) != null, failures);
+            var relOfModule = new Map<String, String>();
+            for (t in types) {
+                var mf = moduleOf(t);
+                var rel = relOf(mf.file);
+                if (rel != null) relOfModule.set(mf.module, rel);
+            }
+            var rels = [for (m in relOfModule.keys()) relOfModule.get(m)];
+            rels.sort((a, b) -> a < b ? -1 : a > b ? 1 : 0);
+            var failed:Array<String> = [];
+            for (m in mods.keys()) {
+                var dest = outDir + "/" + haxe.io.Path.withoutExtension(relOfModule.get(m)) + ".xljs";
+                sys.FileSystem.createDirectory(haxe.io.Path.directory(dest));
+                sys.io.File.saveContent(dest, Json.stringify(mods.get(m)));
+            }
+            for (m in failures.keys()) {
+                failed.push(relOfModule.get(m) + ": " + failures.get(m));
+                Sys.stderr().writeString("FAIL " + failed[failed.length - 1] + "\n");
+            }
+            failed.sort((a, b) -> a < b ? -1 : a > b ? 1 : 0);
+            Sys.stderr().writeString(rels.length + " files: " + (rels.length - failed.length) + " converted, "
+                                     + failed.length + " failed\n");
+            for (f in failed) Sys.stderr().writeString("  " + f + "\n");
         });
     }
 
@@ -76,7 +104,7 @@ class HaxeToXLang {
     }
 
     static function convertModules(types:Array<ModuleType>, ?wantModule:String->Bool, ?wantFile:String->Bool,
-                                   ?failures:Array<String>):Map<String, Dynamic> {
+                                   ?failures:Map<String, String>):Map<String, Dynamic> {
         var byModule = new Map<String, Array<ModuleType>>();
         var files = new Map<String, String>();
         // a structure literal is typed by its fields, not by the typedef it
@@ -123,7 +151,7 @@ class HaxeToXLang {
             } catch (e:Dynamic) {
                 var st = haxe.CallStack.exceptionStack();
                 var where = [for (c in st.slice(st.length - 14)) Std.string(c)].join(" < ");
-                if (failures != null) failures.push(m + ": " + Std.string(e) + " at " + where);
+                if (failures != null) failures.set(m, "converter crashed: " + Std.string(e) + " at " + where);
                 else throw e;
             }
         }

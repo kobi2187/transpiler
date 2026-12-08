@@ -27,7 +27,6 @@ use PhpParser\NodeDumper;
 // ---------------------------------------------------------------------------
 $constructStats  = [];
 $constructErrors = [];
-$errorLog        = [];
 $currentFilePath = '';
 
 function trackUnknown(string $context, Node $node): array
@@ -63,130 +62,115 @@ function trackUnknown(string $context, Node $node): array
 // ---------------------------------------------------------------------------
 function main(array $argv): void
 {
-    if (count($argv) < 2) {
-        fwrite(STDERR, "Usage:\n");
-        fwrite(STDERR, "  Single file: php php_to_xlang.php <file.php>\n");
-        fwrite(STDERR, "  Directory:   php php_to_xlang.php <directory>\n");
-        exit(1);
+    if (count($argv) < 2 || count($argv) > 3) {
+        fwrite(STDERR, "Usage: php php_to_xlang.php FILE.php | DIR [OUTDIR]\n");
+        exit(2);
     }
-
     $path = $argv[1];
-
     if (is_dir($path)) {
-        batchProcessDirectory($path);
-    } elseif (is_file($path)) {
-        processSingleFile($path, outputToConsole: true);
-    } else {
-        fwrite(STDERR, "Error: Path not found: $path\n");
+        exit(batchProcessDirectory($path, $argv[2] ?? $path));
+    }
+    if (!is_file($path)) {
+        fwrite(STDERR, "$path: no such file or directory\n");
+        exit(2);
+    }
+    try {
+        echo convertPath($path) . "\n";
+    } catch (\Throwable $e) {
+        fwrite(STDERR, "$path: " . failureReason($e) . "\n");
         exit(1);
     }
 }
 
-function batchProcessDirectory(string $dir): void
+/** A hidden, dependency or build output directory: not entered (src/parsers/README.md). */
+function skippedDir(string $name): bool
 {
-    global $constructStats, $constructErrors, $errorLog;
+    return ($name !== '.' && $name !== '..' && str_starts_with($name, '.'))
+        || in_array($name, ['node_modules', 'vendor', 'target', 'build', 'obj', 'bin', 'out', '__pycache__'], true);
+}
 
-    $files        = glob("$dir/**/*.php") ?: [];
-    // Also get files in the root
-    $rootFiles    = glob("$dir/*.php") ?: [];
-    $files        = array_unique(array_merge($rootFiles, $files));
-    // Use recursive iterator for deep nesting
-    $iter         = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS)
-    );
+function failureReason(\Throwable $e): string
+{
+    $m = $e->getMessage();
+    return str_replace("\n", ' ', $m === '' ? get_class($e) : $m);
+}
+
+/** Every .php file under $dir, each to $out/REL.xljs. A file that fails is
+ *  logged and counted; the run goes on. Returns the exit status. */
+function batchProcessDirectory(string $dir, string $out): int
+{
+    global $constructStats, $constructErrors;
+    $dir = rtrim($dir, '/');
+    $iter = new RecursiveIteratorIterator(new RecursiveCallbackFilterIterator(
+        new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS),
+        fn ($f) => !($f->isDir() && skippedDir($f->getFilename()))
+    ));
     $files = [];
     foreach ($iter as $file) {
         if ($file->isFile() && $file->getExtension() === 'php') {
-            $files[] = $file->getPathname();
+            $files[] = substr($file->getPathname(), strlen($dir) + 1);
         }
     }
+    sort($files, SORT_STRING);
 
-    echo "Found " . count($files) . " PHP files to process in: $dir\n\n";
-
-    $successCount = 0;
-    $errorCount   = 0;
-
-    foreach ($files as $phpFile) {
+    $failures = [];
+    foreach ($files as $rel) {
         try {
-            echo "Processing: $phpFile\n";
-            processSingleFile($phpFile, outputToConsole: false);
-            $successCount++;
+            $json = convertPath("$dir/$rel");
+            $dest = rtrim($out, '/') . '/' . preg_replace('/\.php$/', '.xljs', $rel);
+            if (!is_dir(dirname($dest)) && !mkdir(dirname($dest), 0777, true) && !is_dir(dirname($dest))) {
+                throw new \RuntimeException('cannot create ' . dirname($dest));
+            }
+            if (file_put_contents($dest, $json) === false) {
+                throw new \RuntimeException("cannot write $dest");
+            }
         } catch (\Throwable $e) {
-            $errorCount++;
-            $msg       = "Error processing $phpFile: " . $e->getMessage();
-            $errorLog[] = $msg;
-            fwrite(STDERR, "$msg\n");
+            $msg = "$rel: " . failureReason($e);
+            fwrite(STDERR, "FAIL $msg\n");
+            $failures[] = $msg;
         }
     }
-
-    echo "\n=== BATCH PROCESSING SUMMARY ===\n";
-    echo "Total files: " . count($files) . "\n";
-    echo "Successfully processed: $successCount\n";
-    echo "Errors: $errorCount\n\n";
 
     if (!empty($constructStats)) {
         arsort($constructStats);
-        echo "=== MISSING/UNKNOWN CONSTRUCTS ===\n";
+        fwrite(STDERR, "Constructs not converted:\n");
         foreach ($constructStats as $key => $count) {
-            echo "$key: $count occurrences\n";
-        }
-        echo "\n=== DETAILED ERROR SAMPLES ===\n";
-        $i = 0;
-        foreach ($constructStats as $key => $count) {
-            if (++$i > 10) break;
-            echo "\n--- $key ($count total occurrences) ---\n";
-            if (isset($constructErrors[$key])) {
-                $sampleNum = 1;
-                foreach (array_slice($constructErrors[$key], 0, 3) as $err) {
-                    echo "\nSample #$sampleNum:\n";
-                    echo "  File: {$err['file']}:{$err['line']}\n";
-                    echo "  Source:\n";
-                    foreach (explode("\n", $err['source']) as $line) {
-                        echo "    $line\n";
-                    }
-                    $sampleNum++;
-                }
-            }
-        }
-        echo "\n";
-    }
-
-    if (!empty($errorLog)) {
-        echo "=== ERROR LOG ===\n";
-        foreach ($errorLog as $e) {
-            echo "$e\n";
+            $first = $constructErrors[$key][0] ?? null;
+            $at = $first ? " (first at {$first['file']}:{$first['line']})" : '';
+            fwrite(STDERR, "  $key: $count$at\n");
         }
     }
+    $n = count($files);
+    $f = count($failures);
+    fwrite(STDERR, "$n files: " . ($n - $f) . " converted, $f failed\n");
+    foreach ($failures as $m) {
+        fwrite(STDERR, "  $m\n");
+    }
+    return $f > 0 ? 1 : 0;
 }
 
-function processSingleFile(string $filePath, bool $outputToConsole): void
+/** One file's XLang text; a parse error is thrown as the file's failure. */
+function convertPath(string $filePath): string
 {
     global $currentFilePath;
     $currentFilePath = $filePath;
 
     $sourceCode = file_get_contents($filePath);
-    $parser     = (new ParserFactory())->createForNewestSupportedVersion();
-
+    if ($sourceCode === false) {
+        throw new \RuntimeException('cannot read');
+    }
+    $parser = (new ParserFactory())->createForNewestSupportedVersion();
     try {
         $ast = $parser->parse($sourceCode);
     } catch (Error $error) {
-        throw new \RuntimeException("Parse error in $filePath: " . $error->getMessage());
+        throw new \RuntimeException('parse error: ' . $error->getMessage());
     }
-
     if ($ast === null) {
-        throw new \RuntimeException("Parser returned null for $filePath");
+        throw new \RuntimeException('the parser returned nothing');
     }
-
     $xlangNode = convertFile($ast, $filePath);
-    $json      = json_encode($xlangNode, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-
-    if ($outputToConsole) {
-        echo $json . "\n";
-    } else {
-        $outputPath = preg_replace('/\.php$/', '.xljs', $filePath);
-        file_put_contents($outputPath, $json);
-        echo "  -> Written to: $outputPath\n";
-    }
+    return json_encode($xlangNode, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+                                   | JSON_THROW_ON_ERROR);
 }
 
 // ===========================================================================

@@ -67,26 +67,64 @@ class KotlinToXLangParser {
     companion object {
         @JvmStatic
         fun main(args: Array<String>) {
-            if (args.isEmpty()) {
-                System.err.println("Usage: kotlin KotlinToXLangParser <kotlin_file_path>")
-                System.exit(1)
+            if (args.isEmpty() || args.size > 2) {
+                System.err.println("Usage: kotlin KotlinToXLangParser FILE.kt | DIR [OUTDIR]")
+                System.exit(2)
             }
-
-            val filePath = args[0]
-            val file = File(filePath)
-
-            if (!file.exists()) {
-                System.err.println("Error: File not found: $filePath")
-                System.exit(1)
+            val input = File(args[0])
+            if (!input.exists()) {
+                System.err.println("${args[0]}: no such file or directory")
+                System.exit(2)
             }
-
             val parser = KotlinToXLangParser()
-            val json = parser.parseFile(file)
-            println(json)
-
-            // Print statistics to stderr
+            if (input.isDirectory) {
+                System.exit(parser.convertDirectory(input, File(if (args.size > 1) args[1] else args[0])))
+            }
+            var failed = false
+            parser.convertAll(listOf(input)) { _, result ->
+                result.fold({ println(it) }, {
+                    System.err.println("${args[0]}: ${reason(it)}")
+                    failed = true
+                })
+            }
             parser.printStatistics()
+            if (failed) System.exit(1)
         }
+
+        /** A hidden, dependency or build output directory: not entered (src/parsers/README.md). */
+        private fun skippedDir(name: String) =
+            (name.startsWith(".") && name != "." && name != "..") ||
+                name in setOf("node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__")
+
+        private fun reason(e: Throwable) =
+            (e.message?.takeIf { it.isNotEmpty() } ?: e.javaClass.simpleName).replace('\n', ' ')
+    }
+
+    /** Every .kt file under dir, each to out/REL.xljs. A file that fails is
+     *  logged and counted; the run goes on. Returns the exit status. */
+    fun convertDirectory(dir: File, out: File): Int {
+        val files = dir.walkTopDown()
+            .onEnter { it == dir || !skippedDir(it.name) }
+            .filter { it.isFile && it.name.endsWith(".kt") }
+            .sortedBy { it.relativeTo(dir).path }
+            .toList()
+        val failures = mutableListOf<String>()
+        convertAll(files) { f, result ->
+            val rel = f.relativeTo(dir).path
+            try {
+                val json = result.getOrThrow()
+                val dest = File(out, rel.removeSuffix(".kt") + ".xljs")
+                dest.parentFile?.mkdirs()
+                dest.writeText(json)
+            } catch (e: Throwable) {
+                val msg = "$rel: ${reason(e)}"
+                System.err.println("FAIL $msg")
+                failures.add(msg)
+            }
+        }
+        System.err.println("${files.size} files: ${files.size - failures.size} converted, ${failures.size} failed")
+        failures.forEach { System.err.println("  $it") }
+        return if (failures.isEmpty()) 0 else 1
     }
 
     private fun incrementStat(key: String) {
@@ -105,7 +143,11 @@ class KotlinToXLangParser {
         }
     }
 
-    fun parseFile(file: File): String {
+    /** Converts `files`, handing each its XLang text or its failure. One
+     *  compiler environment for all of them, analysed together, so a type
+     *  from another file resolves. A file with a syntax error fails alone:
+     *  the PSI parses past errors, and what it recovered is not the program. */
+    fun convertAll(files: List<File>, each: (File, Result<String>) -> Unit) {
         val disposable = Disposer.newDisposable()
         try {
             val configuration = CompilerConfiguration().apply {
@@ -116,19 +158,32 @@ class KotlinToXLangParser {
                 val stdlib = kotlin.Unit::class.java.protectionDomain?.codeSource?.location
                 if (stdlib != null) addJvmClasspathRoots(listOf(File(stdlib.toURI())))
             }
-
             val environment = KotlinCoreEnvironment.createForProduction(
                 disposable,
                 configuration,
                 EnvironmentConfigFiles.JVM_CONFIG_FILES
             )
-
             val psiFactory = KtPsiFactory(environment.project)
-            val ktFile = psiFactory.createFile(file.name, file.readText())
             psi = psiFactory
+            val parsed = files.map { f ->
+                f to runCatching {
+                    val text = f.readText()
+                    val ktFile = psiFactory.createFile(f.name, text)
+                    val err = org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil.findChildOfType(
+                        ktFile, org.jetbrains.kotlin.com.intellij.psi.PsiErrorElement::class.java)
+                    if (err != null) {
+                        val before = text.substring(0, err.textOffset)
+                        val line = before.count { it == '\n' } + 1
+                        val col = err.textOffset - before.lastIndexOf('\n')
+                        throw Exception("syntax error at $line:$col: ${err.errorDescription}")
+                    }
+                    ktFile
+                }
+            }
+            val good = parsed.mapNotNull { it.second.getOrNull() }
             bindings = try {
                 TopDownAnalyzerFacadeForJVM.analyzeFilesWithJavaIntegration(
-                    environment.project, listOf(ktFile), NoScopeRecordCliBindingTrace(),
+                    environment.project, good, NoScopeRecordCliBindingTrace(),
                     configuration, environment::createPackagePartProvider
                 ).bindingContext
             } catch (e: Throwable) {
@@ -136,9 +191,12 @@ class KotlinToXLangParser {
                                    "inferred types are left out")
                 null
             }
-
-            val xlangAst = convertFile(ktFile, file.name)
-            return Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), xlangAst)
+            val pretty = Json { prettyPrint = true }
+            for ((f, r) in parsed) {
+                each(f, r.mapCatching { ktFile ->
+                    pretty.encodeToString(JsonObject.serializer(), convertFile(ktFile, f.name))
+                })
+            }
         } finally {
             Disposer.dispose(disposable)
         }

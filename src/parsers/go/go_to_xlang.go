@@ -114,11 +114,10 @@ func normalizeUnaryOp(op string) string {
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Println("Usage: go-xlang-parser <file_or_directory>")
-		os.Exit(1)
+	if len(os.Args) < 2 || len(os.Args) > 3 {
+		fmt.Fprintln(os.Stderr, "Usage: go-xlang-parser FILE | DIR [OUTDIR]")
+		os.Exit(2)
 	}
-
 	path := os.Args[1]
 	stats := &Statistics{
 		Constructs:           make(map[string]int),
@@ -126,46 +125,96 @@ func main() {
 		UnhandledSamples:     []string{},
 		AnonymousTypeCounter: 0,
 	}
-
-	err := processPath(path, stats)
+	info, err := os.Stat(path)
 	if err != nil {
-		fmt.Printf("Error processing path: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
-
-	printStatistics(stats)
+	if !info.IsDir() {
+		// one file: FILE.xljs beside it
+		if err := processFile(path, strings.TrimSuffix(path, ".go")+".xljs", stats); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Processed %s\n", path)
+		printStatistics(stats)
+		return
+	}
+	out := path
+	if len(os.Args) == 3 {
+		out = os.Args[2]
+	}
+	os.Exit(processDir(path, out, stats))
 }
 
-func processPath(path string, stats *Statistics) error {
-	fileInfo, err := os.Stat(path)
-	if err != nil {
-		return err
+// skippedDir: hidden, dependency and build output directories, which a
+// directory run does not enter (src/parsers/README.md).
+func skippedDir(name string) bool {
+	if strings.HasPrefix(name, ".") && name != "." && name != ".." {
+		return true
 	}
+	switch name {
+	case "node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__":
+		return true
+	}
+	return false
+}
 
-	if fileInfo.IsDir() {
-		return filepath.Walk(path, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			if !info.IsDir() && strings.HasSuffix(info.Name(), ".go") {
-				return processFile(path, stats)
+// processDir converts every .go file under dir to out/REL.xljs. A file that
+// fails is logged and counted; the rest go on. Returns the exit status.
+func processDir(dir, out string, stats *Statistics) int {
+	var files []string
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != dir && skippedDir(d.Name()) {
+				return filepath.SkipDir
 			}
 			return nil
-		})
+		}
+		if strings.HasSuffix(d.Name(), ".go") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	var failures []string
+	for _, f := range files {
+		rel, _ := filepath.Rel(dir, f)
+		dest := filepath.Join(out, strings.TrimSuffix(rel, ".go")+".xljs")
+		if err := processFile(f, dest, stats); err != nil {
+			msg := rel + ": " + err.Error()
+			fmt.Fprintln(os.Stderr, "FAIL "+msg)
+			failures = append(failures, msg)
+		}
 	}
-
-	return processFile(path, stats)
+	fmt.Fprintf(os.Stderr, "%d files: %d converted, %d failed\n", len(files), len(files)-len(failures), len(failures))
+	for _, m := range failures {
+		fmt.Fprintln(os.Stderr, "  "+m)
+	}
+	if len(failures) > 0 {
+		return 1
+	}
+	return 0
 }
 
-func processFile(filename string, stats *Statistics) error {
+// processFile converts one file to dest. A parse error, or a panic in the
+// converter, is returned as the file's failure.
+func processFile(filename, dest string, stats *Statistics) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("converter crashed: %v", r)
+		}
+	}()
 	stats.CurrentFile = filename
 	stats.contextStack = []string{} // Reset context for new file
 
 	fset := token.NewFileSet()
 	node, err := parser.ParseFile(fset, filename, nil, parser.ParseComments)
 	if err != nil {
-		fmt.Printf("Parse error in %s: %v (skipping)\n", filename, err)
-		return nil // Continue processing other files
+		// "FILE:LINE:COL: msg" -> "parse error at LINE:COL: msg"
+		return fmt.Errorf("parse error at %s", strings.TrimPrefix(err.Error(), filename+":"))
 	}
 
 	xlangAST := convertToXLang(node, stats)
@@ -175,19 +224,13 @@ func processFile(filename string, stats *Statistics) error {
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", "  ")
-	err = encoder.Encode(xlangAST)
-	if err != nil {
+	if err = encoder.Encode(xlangAST); err != nil {
 		return err
 	}
-
-	outputFilename := strings.TrimSuffix(filename, ".go") + ".xljs"
-	err = os.WriteFile(outputFilename, []byte(buf.String()), 0644)
-	if err != nil {
+	if err = os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 		return err
 	}
-
-	fmt.Printf("Processed %s -> %s\n", filename, outputFilename)
-	return nil
+	return os.WriteFile(dest, []byte(buf.String()), 0644)
 }
 
 func convertToXLang(node ast.Node, stats *Statistics) map[string]interface{} {

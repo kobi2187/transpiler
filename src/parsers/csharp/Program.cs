@@ -36,165 +36,140 @@ partial class Program
 
     static void Main(string[] args)
     {
-        if (args.Length < 1)
+        if (args.Length < 1 || args.Length > 2)
         {
-            Console.WriteLine("Usage:");
-            Console.WriteLine("  Single file: csharp-to-xlang <file.cs>");
-            Console.WriteLine("  Directory:   csharp-to-xlang <directory>");
-            Environment.Exit(1);
+            Console.Error.WriteLine("Usage: csharp-to-xlang FILE.cs | DIR [OUTDIR]");
+            Environment.Exit(2);
         }
-
         string path = args[0];
-
-        // Auto-detect if it's a directory or file
         if (Directory.Exists(path))
         {
-            BatchProcessDirectory(path);
+            Environment.Exit(BatchProcessDirectory(path, args.Length > 1 ? args[1] : path));
         }
         else if (File.Exists(path))
         {
-            ProcessSingleFile(path, outputToConsole: true);
-        }
-        else
-        {
-            Console.Error.WriteLine($"Error: Path not found: {path}");
-            Environment.Exit(1);
-        }
-    }
-
-    static void BatchProcessDirectory(string directoryPath)
-    {
-        if (!Directory.Exists(directoryPath))
-        {
-            Console.Error.WriteLine($"Error: Directory not found: {directoryPath}");
-            Environment.Exit(1);
-        }
-
-        var csFiles = Directory.GetFiles(directoryPath, "*.cs", SearchOption.AllDirectories);
-        Console.WriteLine($"Found {csFiles.Length} C# files to process in: {directoryPath}");
-        Console.WriteLine();
-
-        int successCount = 0;
-        int errorCount = 0;
-
-        foreach (var csFile in csFiles)
-        {
             try
             {
-                Console.WriteLine($"Processing: {csFile}");
-                ProcessSingleFile(csFile, outputToConsole: false);
-                successCount++;
+                ProcessSingleFile(path, null);
             }
             catch (Exception ex)
             {
-                errorCount++;
-                string errorMsg = $"Error processing {csFile}: {ex.Message}";
-                errorLog.Add(errorMsg);
-                Console.Error.WriteLine(errorMsg);
+                Console.Error.WriteLine($"{path}: {ex.Message}");
+                Environment.Exit(1);
             }
         }
-
-        // Print summary report
-        Console.WriteLine();
-        Console.WriteLine("=== BATCH PROCESSING SUMMARY ===");
-        Console.WriteLine($"Total files: {csFiles.Length}");
-        Console.WriteLine($"Successfully processed: {successCount}");
-        Console.WriteLine($"Errors: {errorCount}");
-        Console.WriteLine();
-
-        if (constructStats.Count > 0)
+        else
         {
-            Console.WriteLine("=== MISSING/UNKNOWN CONSTRUCTS ===");
-            var sortedStats = constructStats.OrderByDescending(kvp => kvp.Value);
-            foreach (var stat in sortedStats)
-            {
-                Console.WriteLine($"{stat.Key}: {stat.Value} occurrences");
-            }
-            Console.WriteLine();
-
-            // Print detailed error samples
-            Console.WriteLine("=== DETAILED ERROR SAMPLES ===");
-            foreach (var stat in sortedStats.Take(10))  // Show top 10 construct types
-            {
-                Console.WriteLine($"\n--- {stat.Key} ({stat.Value} total occurrences) ---");
-                if (constructErrors.ContainsKey(stat.Key))
-                {
-                    int sampleNum = 1;
-                    foreach (var error in constructErrors[stat.Key].Take(3))  // Show up to 3 samples per type
-                    {
-                        Console.WriteLine($"\nSample #{sampleNum}:");
-                        Console.WriteLine($"  File: {error.FilePath}:{error.LineNumber}");
-                        Console.WriteLine($"  Source:");
-                        // Indent each line of source code
-                        foreach (var line in error.SourceSample.Split('\n'))
-                        {
-                            Console.WriteLine($"    {line}");
-                        }
-                        sampleNum++;
-                    }
-                }
-            }
-            Console.WriteLine();
-        }
-
-        if (errorLog.Count > 0)
-        {
-            Console.WriteLine("=== ERROR LOG ===");
-            foreach (var error in errorLog)
-            {
-                Console.WriteLine(error);
-            }
+            Console.Error.WriteLine($"{path}: no such file or directory");
+            Environment.Exit(2);
         }
     }
 
-    static void ProcessSingleFile(string filePath, bool outputToConsole)
+    /// A hidden, dependency or build output directory: not entered
+    /// (src/parsers/README.md).
+    static bool SkippedDir(string name) =>
+        (name.StartsWith(".") && name != "." && name != "..") ||
+        name is "node_modules" or "vendor" or "target" or "build" or "obj" or "bin" or "out" or "__pycache__";
+
+    static void CollectFiles(string dir, List<string> files)
     {
-        currentFilePath = filePath;
-        string sourceCode = File.ReadAllText(filePath);
-        var tree = CSharpSyntaxTree.ParseText(sourceCode);
-        var root = tree.GetRoot();
+        foreach (var f in Directory.GetFiles(dir, "*.cs").OrderBy(x => x, StringComparer.Ordinal)) files.Add(f);
+        foreach (var d in Directory.GetDirectories(dir).OrderBy(x => x, StringComparer.Ordinal))
+            if (!SkippedDir(Path.GetFileName(d))) CollectFiles(d, files);
+    }
 
-        // Create a compilation to enable semantic analysis
-        // Add all .NET framework assemblies for complete type resolution
+    /// Every .cs file under `directoryPath`, each to `outDir/REL.xljs`. A file
+    /// that fails is logged and counted; the run goes on. Returns the exit status.
+    static int BatchProcessDirectory(string directoryPath, string outDir)
+    {
+        var csFiles = new List<string>();
+        CollectFiles(directoryPath, csFiles);
+        csFiles.Sort(StringComparer.Ordinal);
+        foreach (var csFile in csFiles)
+        {
+            string rel = Path.GetRelativePath(directoryPath, csFile);
+            try
+            {
+                ProcessSingleFile(csFile, Path.Combine(outDir, Path.ChangeExtension(rel, ".xljs")));
+            }
+            catch (Exception ex)
+            {
+                string errorMsg = $"{rel}: {ex.Message.Replace('\n', ' ')}";
+                errorLog.Add(errorMsg);
+                Console.Error.WriteLine("FAIL " + errorMsg);
+            }
+        }
+
+        if (constructStats.Count > 0)
+        {
+            Console.Error.WriteLine("Constructs not converted:");
+            foreach (var stat in constructStats.OrderByDescending(kvp => kvp.Value))
+            {
+                var at = constructErrors.ContainsKey(stat.Key) && constructErrors[stat.Key].Count > 0
+                    ? $" (first at {constructErrors[stat.Key][0].FilePath}:{constructErrors[stat.Key][0].LineNumber})" : "";
+                Console.Error.WriteLine($"  {stat.Key}: {stat.Value}{at}");
+            }
+        }
+        Console.Error.WriteLine($"{csFiles.Count} files: {csFiles.Count - errorLog.Count} converted, {errorLog.Count} failed");
+        foreach (var error in errorLog) Console.Error.WriteLine("  " + error);
+        return errorLog.Count > 0 ? 1 : 0;
+    }
+
+    /// The runtime's assemblies, loaded once for every file's compilation.
+    private static List<MetadataReference>? runtimeReferences;
+
+    static List<MetadataReference> RuntimeReferences()
+    {
+        if (runtimeReferences != null) return runtimeReferences;
+        runtimeReferences = new List<MetadataReference>();
         var assemblyPath = Path.GetDirectoryName(typeof(object).Assembly.Location);
-        var references = new List<MetadataReference>();
-
-        // Add all DLL files from the .NET runtime directory
         if (assemblyPath != null)
         {
             foreach (var dll in Directory.GetFiles(assemblyPath, "*.dll"))
             {
-                try
-                {
-                    references.Add(MetadataReference.CreateFromFile(dll));
-                }
-                catch
-                {
-                    // Skip assemblies that can't be loaded
-                }
+                try { runtimeReferences.Add(MetadataReference.CreateFromFile(dll)); }
+                catch { /* an assembly that cannot be loaded is skipped */ }
             }
         }
+        return runtimeReferences;
+    }
 
+    /// One file's XLang: to `outputPath`, or to stdout when that is null. A
+    /// syntax error is the file's failure: Roslyn would parse past it, and
+    /// what it recovered is not the program.
+    static void ProcessSingleFile(string filePath, string? outputPath)
+    {
+        currentFilePath = filePath;
+        string sourceCode = File.ReadAllText(filePath);
+        var tree = CSharpSyntaxTree.ParseText(sourceCode);
+        var syntaxError = tree.GetDiagnostics().FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error);
+        if (syntaxError != null)
+        {
+            var at = syntaxError.Location.GetLineSpan().StartLinePosition;
+            throw new Exception($"syntax error at {at.Line + 1}:{at.Character + 1}: {syntaxError.GetMessage()}");
+        }
+        var root = tree.GetRoot();
+
+        // Create a compilation to enable semantic analysis, against every
+        // .NET runtime assembly for complete type resolution
         var compilation = CSharpCompilation.Create("TempCompilation")
-            .AddReferences(references)
+            .AddReferences(RuntimeReferences())
             .AddSyntaxTrees(tree);
         semanticModel = compilation.GetSemanticModel(tree);
 
         var xlangNode = ConvertToXLang(root, filePath);
         var json = JsonConvert.SerializeObject(xlangNode, Formatting.Indented);
 
-        if (outputToConsole)
+        if (outputPath == null)
         {
             Console.WriteLine(json);
         }
         else
         {
-            // Output to .xljs file with same basename in same directory
-            string outputPath = Path.ChangeExtension(filePath, ".xljs");
-            // Use UTF-8 without BOM for JSON compatibility
-            var utf8NoBom = new System.Text.UTF8Encoding(false);
-            File.WriteAllText(outputPath, json, utf8NoBom);
-            Console.WriteLine($"  -> Written to: {outputPath}");
+            var dir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            // UTF-8 without BOM for JSON compatibility
+            File.WriteAllText(outputPath, json, new System.Text.UTF8Encoding(false));
         }
     }
 
@@ -761,10 +736,10 @@ partial class Program
 
         string HandleUnknownLiteral(Microsoft.CodeAnalysis.CSharp.SyntaxKind kind, LiteralExpressionSyntax lit)
         {
-            Console.WriteLine($"WARNING: Unhandled literal kind: {kind}");
-            Console.WriteLine($"  Token: {lit.Token.Text}");
-            Console.WriteLine($"  Value: {lit.Token.Value}");
-            Console.WriteLine($"  Location: {lit.GetLocation().GetLineSpan()}");
+            Console.Error.WriteLine($"WARNING: Unhandled literal kind: {kind}");
+            Console.Error.WriteLine($"  Token: {lit.Token.Text}");
+            Console.Error.WriteLine($"  Value: {lit.Token.Value}");
+            Console.Error.WriteLine($"  Location: {lit.GetLocation().GetLineSpan()}");
             return "xnkUnknownLit";
         }
 

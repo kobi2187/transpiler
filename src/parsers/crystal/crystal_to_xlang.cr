@@ -766,9 +766,74 @@ class IvarFinder < Crystal::Visitor
   end
 end
 
-if ARGV.size < 1
-  STDERR.puts "Usage: crystal_to_xlang <input.cr>"
+# =============================================================================
+# The command line (src/parsers/README.md): FILE, or DIR [OUTDIR]
+# =============================================================================
+
+SKIPPED_DIRS = %w(node_modules vendor target build obj bin out __pycache__)
+
+# Every .cr file under `dir`, relative to it, in path order.
+def sources_under(dir : String, rel = "") : Array(String)
+  out = [] of String
+  Dir.each_child(File.join(dir, rel)) do |name|
+    path = rel.empty? ? name : File.join(rel, name)
+    if Dir.exists?(File.join(dir, path))
+      out.concat(sources_under(dir, path)) unless name.starts_with?('.') || SKIPPED_DIRS.includes?(name)
+    elsif name.ends_with?(".cr")
+      out << path
+    end
+  end
+  out.sort
+end
+
+def reason(e : Exception) : String
+  msg = e.message
+  (msg.nil? || msg.empty? ? e.class.name : msg).gsub('\n', ' ')
+end
+
+# One file's XLang text; a syntax error is raised as the file's failure.
+def convert_path(file : String) : String
+  Converter.new.convert_file(File.read(file), file)
+rescue e : Crystal::SyntaxException
+  raise "syntax error at #{e.line_number}:#{e.column_number}: #{e.message}"
+end
+
+# Every .cr file under `dir`, each to `out_dir`/REL.xljs. A file that fails is
+# logged and counted; the run goes on. Returns the exit status.
+def convert_dir(dir : String, out_dir : String) : Int32
+  files = sources_under(dir)
+  failures = [] of String
+  files.each do |rel|
+    begin
+      text = convert_path(File.join(dir, rel))
+      dest = File.join(out_dir, rel.rchop(".cr") + ".xljs")
+      Dir.mkdir_p(File.dirname(dest))
+      File.write(dest, text + "\n")
+    rescue e
+      failures << "#{rel}: #{reason(e)}"
+      STDERR.puts "FAIL #{failures.last}"
+    end
+  end
+  STDERR.puts "#{files.size} files: #{files.size - failures.size} converted, #{failures.size} failed"
+  failures.each { |m| STDERR.puts "  #{m}" }
+  failures.empty? ? 0 : 1
+end
+
+if ARGV.size < 1 || ARGV.size > 2
+  STDERR.puts "Usage: crystal_to_xlang FILE.cr | DIR [OUTDIR]"
+  exit 2
+end
+path = ARGV[0]
+if Dir.exists?(path)
+  exit convert_dir(path, ARGV[1]? || path)
+end
+unless File.file?(path)
+  STDERR.puts "#{path}: no such file or directory"
+  exit 2
+end
+begin
+  puts convert_path(path)
+rescue e
+  STDERR.puts "#{path}: #{reason(e)}"
   exit 1
 end
-file = ARGV[0]
-puts Converter.new.convert_file(File.read(file), file)

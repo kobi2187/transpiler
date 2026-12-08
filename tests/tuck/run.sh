@@ -78,7 +78,17 @@
 # (.xlang and .xljs cases have no source language to run.) `--bless` rewrites the goldens, expected/NAME.tuck; it writes an
 # expected/NAME.out only where there is none.
 #
-# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference] [NAME...]
+# `--dirs` checks instead the front ends' directory mode, the command line
+# every front end shares (src/parsers/README.md): each one, run on a tree
+# holding two good files at two depths, one that does not parse, and copies
+# under a hidden and a dependency directory, converts the two, logs the one,
+# enters neither of the others, and ends with the count. Name extensions
+# (`--dirs go java`) to check only those.
+#
+# KEEP_WORK=1 keeps the work directory (its path is printed by mktemp's
+# name, /tmp/tuck-e2e.*) for reading what a run wrote.
+#
+# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs] [NAME...]
 
 set -u
 
@@ -87,14 +97,16 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 CASES="$HERE/cases"
 EXPECTED="$HERE/expected"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tuck-e2e.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+[ -n "${KEEP_WORK:-}" ] || trap 'rm -rf "$WORK"' EXIT
 
 bless=0
 reference=""
+dirs=0
 names=()
 for a in "$@"; do
   case "$a" in
     --bless) bless=1 ;;
+    --dirs) dirs=1 ;;
     --reference) reference=write ;;
     --verify-reference) reference=verify ;;
     *) names+=("$a") ;;
@@ -481,6 +493,116 @@ run_case() {
     [ -f "$gap" ] && echo "       (and not expected/$name.gap either)"
   fi
 }
+
+# --- directory mode: the front ends' shared command line -------------------------
+
+dir_parser() {
+  # sets CMD to the front end for extension $1, to be run as CMD DIR OUTDIR;
+  # 2 when its toolchain is absent, 1 when it does not build
+  CMD=()
+  case "$1" in
+    go) [ -n "$GO_PARSER" ] || return 2; CMD=("$GO_PARSER") ;;
+    rs) command -v cargo >/dev/null 2>&1 || return 2
+        local rsp; rsp="$(rs_parser)" || return 1; CMD=("$rsp") ;;
+    cs) command -v dotnet >/dev/null 2>&1 || return 2
+        local dll; dll="$(cs_parser)" || return 1; CMD=(dotnet "$dll") ;;
+    java) command -v javac >/dev/null 2>&1 || return 2
+        local jcp; jcp="$(java_parser)" || return 1; CMD=(java -cp "$jcp" JavaToXLangParser) ;;
+    kt) command -v java >/dev/null 2>&1 || return 2
+        local kcp; kcp="$(kt_parser)" || return $?
+        CMD=(java -cp "$kcp" transpiler.kotlin.KotlinToXLangParser) ;;
+    php) command -v php >/dev/null 2>&1 || return 2
+        [ -d "$ROOT/src/parsers/php/vendor" ] || return 2
+        CMD=(php "$ROOT/src/parsers/php/php_to_xlang.php") ;;
+    py) command -v python3 >/dev/null 2>&1 || return 2
+        CMD=(python3 "$ROOT/src/parsers/python/python_to_xlang_canonical.py") ;;
+    scala) local scp; scp="$(scala_parser)" || return $?; CMD=(java -cp "$scp" ScalaToXLangParser) ;;
+    ts) ts_ready || return 2
+        CMD=("$ROOT/src/parsers/typescript/node_modules/.bin/tsx"
+             "$ROOT/src/parsers/typescript/typescript_to_xlang.ts") ;;
+    nim) local np; np="$(nim_tool nimparse "$ROOT/src/parsers/nim/nim_to_xlang.nim" \
+                         -p:"$(dirname "$(dirname "$(command -v nim)")")")" || return 1
+        CMD=("$np") ;;
+    cr) local cp_; cp_="$(cr_parser)" || return $?; CMD=("$cp_") ;;
+    hx) command -v haxe >/dev/null 2>&1 || return 2
+        CMD=(bash "$ROOT/src/parsers/haxe/haxe_to_xlang.sh") ;;
+    *) return 2 ;;
+  esac
+}
+
+broken_source() {
+  # a file in language $1 that does not parse
+  case "$1" in
+    py) printf 'def broken(:\n    return\n' ;;
+    php) printf '<?php\nfunction broken( {\n' ;;
+    nim) printf 'proc broken(x: int) =\n  let = )\n' ;;
+    cr) printf 'def broken(\n  x = )\nend\n' ;;
+    go) printf 'package broken\n\nfunc broken( {\n' ;;
+    hx) printf 'class Broken {\n  static function f( {\n}\n' ;;
+    *) printf 'class Broken {\n  void broken( {\n' ;;
+  esac
+}
+
+dir_case() {
+  # the directory-mode contract, for the front end of extension $1
+  local ext="$1" t="$WORK/dirs/$1"
+  echo "directory mode: .$ext"
+  dir_parser "$ext"; local rc=$?
+  [ $rc -eq 2 ] && { skipped "no toolchain for .$ext"; return; }
+  [ $rc -ne 0 ] && { bad "the .$ext front end does not build"; return; }
+  rm -rf "$t"; mkdir -p "$t/src/a/b" "$t/src/node_modules/m" "$t/src/.hidden" "$t/out"
+  local one two
+  if [ "$ext" = hx ]; then
+    # Haxe reads a tree as a class path: a module's package is its directory
+    one="One.hx"; two="Two.hx"
+    printf 'package a;\nclass One {\n  public static function f():Int return 1;\n}\n' > "$t/src/a/One.hx"
+    printf 'package a.b;\nclass Two {\n  public static function g():Int return a.One.f() + 1;\n}\n' \
+      > "$t/src/a/b/Two.hx"
+  else
+    local cs=("$CASES"/*."$ext")
+    one="$(basename "${cs[0]}")"; two="$(basename "${cs[1]}")"
+    cp "${cs[0]}" "$t/src/a/"; cp "${cs[1]}" "$t/src/a/b/"
+  fi
+  cp "$t/src/a/$one" "$t/src/node_modules/m/"; cp "$t/src/a/$one" "$t/src/.hidden/"
+  broken_source "$ext" > "$t/src/Broken.$ext"
+  "${CMD[@]}" "$t/src" "$t/out" > "$t/stdout" 2> "$t/stderr"; rc=$?
+  local x1="$t/out/a/${one%.*}.xljs" x2="$t/out/a/b/${two%.*}.xljs"
+  if [ -s "$x1" ] && [ -s "$x2" ] && python3 -c 'import json,sys; [json.load(open(f)) for f in sys.argv[1:]]' "$x1" "$x2" 2>/dev/null; then
+    ok "converts a/$one and a/b/$two to XLang beside their paths"
+  else
+    bad "converts a/$one and a/b/$two"; tail -5 "$t/stderr" | sed 's/^/       /'
+  fi
+  if [ ! -e "$t/out/Broken.xljs" ] && grep -q "^FAIL Broken\.$ext: ." "$t/stderr"; then
+    ok "logs the file that does not parse, and writes nothing for it"
+  else
+    bad "logs Broken.$ext as FAIL, with a reason, and writes no Broken.xljs"; tail -5 "$t/stderr" | sed 's/^/       /'
+  fi
+  if [ -z "$(find "$t/out" -path '*node_modules*' -o -path '*/.hidden*' | head -1)" ]; then
+    ok "enters neither node_modules nor a hidden directory"
+  else
+    bad "entered node_modules or .hidden"
+  fi
+  local summary; summary="$(grep -E '^[0-9]+ files: ' "$t/stderr" | tail -1)"
+  if [ "$summary" = "3 files: 2 converted, 1 failed" ] && grep -q "^  Broken\.$ext: " "$t/stderr" \
+     && [ $rc -eq 1 ] && [ ! -s "$t/stdout" ]; then
+    ok "ends with the count and the failure, exits 1, prints nothing on stdout"
+  else
+    bad "ends with \"3 files: 2 converted, 1 failed\" and the failure, exit 1, empty stdout"
+    echo "       got: ${summary:-no count} (exit $rc, stdout $(wc -c < "$t/stdout") bytes)"
+  fi
+}
+
+if [ $dirs -eq 1 ]; then
+  echo
+  for ext in go rs cs java kt php py scala ts nim cr hx; do
+    if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $ext " ]]; then continue; fi
+    dir_case "$ext"
+  done
+  echo
+  echo "passed $pass, failed $fail, skipped $skip"
+  [ $fail -eq 0 ]
+  exit
+fi
 
 # --- all cases -----------------------------------------------------------------
 

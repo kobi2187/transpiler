@@ -127,8 +127,7 @@ class Converter {
   private tempCount = 0;
   private enumKinds = new Map<ts.Symbol, "int" | "string">();
 
-  constructor(file: string) {
-    const program = ts.createProgram([file], { strict: true, target: ts.ScriptTarget.ES2020, noEmit: true });
+  constructor(program: ts.Program, file: string) {
     this.checker = program.getTypeChecker();
     this.sf = program.getSourceFile(file)!;
   }
@@ -1093,9 +1092,84 @@ class Converter {
   }
 }
 
-const file = process.argv[2];
-if (!file || !fs.existsSync(file)) {
-  console.error("Usage: tsx typescript_to_xlang.ts <input.ts>");
+// ===========================================================================
+// The command line (src/parsers/README.md): FILE, or DIR [OUTDIR]
+// ===========================================================================
+
+const OPTIONS: ts.CompilerOptions = { strict: true, target: ts.ScriptTarget.ES2020, noEmit: true };
+const SKIPPED_DIRS = new Set(["node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"]);
+
+/** A source file to convert: `.ts` or `.tsx`, not a declaration file. */
+const isSource = (name: string) => /\.tsx?$/.test(name) && !name.endsWith(".d.ts");
+
+function sourcesUnder(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        if (!e.name.startsWith(".") && !SKIPPED_DIRS.has(e.name)) walk(path.join(d, e.name));
+      } else if (isSource(e.name)) {
+        out.push(path.relative(dir, path.join(d, e.name)));
+      }
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+/** One file's XLang text, from a program that holds it. A syntax error is
+ *  the file's failure: the parser recovers past it, and what it recovered is
+ *  not the program. */
+function convertIn(program: ts.Program, file: string): string {
+  const sf = program.getSourceFile(file);
+  if (!sf) throw new Error("not read");
+  const d = program.getSyntacticDiagnostics(sf)[0];
+  if (d) {
+    const at = sf.getLineAndCharacterOfPosition(d.start ?? 0);
+    throw new Error(`syntax error at ${at.line + 1}:${at.character + 1}: ` +
+                    ts.flattenDiagnosticMessageText(d.messageText, " "));
+  }
+  return JSON.stringify(new Converter(program, file).convert(), null, 2) + "\n";
+}
+
+const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\n/g, " ");
+
+/** Every source file under dir, each to out/REL.xljs, from one program (so a
+ *  type from another file resolves). A file that fails is logged and
+ *  counted; the run goes on. Returns the exit status. */
+function convertDir(dir: string, out: string): number {
+  const rels = sourcesUnder(dir);
+  const program = ts.createProgram(rels.map(r => path.resolve(dir, r)), OPTIONS);
+  const failures: string[] = [];
+  for (const rel of rels) {
+    try {
+      const json = convertIn(program, path.resolve(dir, rel));
+      const dest = path.join(out, rel.replace(/\.tsx?$/, ".xljs"));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, json);
+    } catch (e) {
+      failures.push(`${rel}: ${reason(e)}`);
+      console.error(`FAIL ${failures[failures.length - 1]}`);
+    }
+  }
+  console.error(`${rels.length} files: ${rels.length - failures.length} converted, ${failures.length} failed`);
+  for (const m of failures) console.error(`  ${m}`);
+  return failures.length > 0 ? 1 : 0;
+}
+
+const args = process.argv.slice(2);
+if (args.length < 1 || args.length > 2 || !fs.existsSync(args[0])) {
+  console.error(args.length >= 1 && args.length <= 2 ? `${args[0]}: no such file or directory`
+                                                     : "Usage: tsx typescript_to_xlang.ts FILE.ts | DIR [OUTDIR]");
+  process.exit(2);
+}
+if (fs.statSync(args[0]).isDirectory()) {
+  process.exit(convertDir(args[0], args[1] ?? args[0]));
+}
+try {
+  const file = path.resolve(args[0]);
+  process.stdout.write(convertIn(ts.createProgram([file], OPTIONS), file));
+} catch (e) {
+  console.error(`${args[0]}: ${reason(e)}`);
   process.exit(1);
 }
-process.stdout.write(JSON.stringify(new Converter(path.resolve(file)).convert(), null, 2) + "\n");

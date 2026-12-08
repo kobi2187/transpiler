@@ -37,9 +37,6 @@ import scala.collection.mutable
 object ScalaToXLangParser {
 
   private val statistics = mutable.Map[String, Int]()
-  private var successCount = 0
-  private var failCount = 0
-  private val failedFiles = mutable.ArrayBuffer[String]()
 
   // Binary operator mapping: Scala syntax -> XLang BinaryOp, as the schema spells it (`add`)
   private val binaryOpMap = Map(
@@ -93,80 +90,73 @@ object ScalaToXLangParser {
   )
 
   def main(args: Array[String]): Unit = {
-    if (args.length != 1) {
-      System.err.println("Usage: scala ScalaToXLangParser <scala_file_or_directory>")
-      System.err.println("  For a file: outputs JSON to stdout")
-      System.err.println("  For a directory: recursively creates .xljs files next to each .scala file")
-      sys.exit(1)
+    if (args.length < 1 || args.length > 2) {
+      System.err.println("Usage: scala ScalaToXLangParser FILE.scala | DIR [OUTDIR]")
+      sys.exit(2)
     }
-
-    val inputPath = args(0)
-    val inputFile = new File(inputPath)
-
-    if (!inputFile.exists()) {
-      System.err.println(s"Error: Path not found: $inputPath")
-      sys.exit(1)
+    val input = new File(args(0))
+    if (!input.exists()) {
+      System.err.println(s"${args(0)}: no such file or directory")
+      sys.exit(2)
     }
-
-    if (inputFile.isDirectory) {
-      processDirectory(inputFile)
-      printSummary()
-    } else {
-      processSingleFile(inputFile, outputToStdout = true)
+    if (input.isDirectory) {
+      sys.exit(processDirectory(input, new File(if (args.length > 1) args(1) else args(0))))
     }
-  }
-
-  private def processDirectory(directory: File): Unit = {
-    def walkFiles(file: File): Seq[File] = {
-      if (file.isDirectory) {
-        file.listFiles().flatMap(walkFiles)
-      } else if (file.getName.endsWith(".scala")) {
-        Seq(file)
-      } else {
-        Seq.empty
-      }
-    }
-
-    walkFiles(directory).foreach(file => processSingleFile(file, outputToStdout = false))
-  }
-
-  private def processSingleFile(scalaFile: File, outputToStdout: Boolean): Unit = {
-    val filePath = scalaFile.getAbsolutePath
     try {
-      val code = scala.io.Source.fromFile(filePath).mkString
-      val parsed = code.parse[Source]
-
-      parsed match {
-        case Parsed.Success(tree) =>
-          val xlangAst = convertToXLang(tree, filePath)
-          val json = toJson(xlangAst)
-
-          if (outputToStdout) {
-            println(json)
-            printStatistics()
-          } else {
-            val xljsPath = filePath.replaceAll("\\.scala$", ".xljs")
-            val writer = new PrintWriter(new File(xljsPath))
-            try {
-              writer.write(json)
-            } finally {
-              writer.close()
-            }
-            successCount += 1
-            System.err.println(s"OK: ${scalaFile.getName}")
-          }
-
-        case Parsed.Error(pos, message, _) =>
-          failCount += 1
-          failedFiles += filePath
-          System.err.println(s"FAIL: ${scalaFile.getName}")
-          System.err.println(s"  $message at ${pos.startLine}:${pos.startColumn}")
-      }
+      println(convertFile(input))
+      printStatistics()
     } catch {
-      case e: Exception =>
-        failCount += 1
-        failedFiles += filePath
-        System.err.println(s"FAIL: ${scalaFile.getName} - ${e.getMessage}")
+      case e: Throwable =>
+        System.err.println(s"${args(0)}: ${reason(e)}")
+        sys.exit(1)
+    }
+  }
+
+  /** A hidden, dependency or build output directory: not entered (src/parsers/README.md). */
+  private def skippedDir(name: String): Boolean =
+    (name.startsWith(".") && name != "." && name != "..") ||
+      Set("node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__")(name)
+
+  private def reason(e: Throwable): String =
+    Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.getClass.getSimpleName).replace('\n', ' ')
+
+  /** Every .scala file under dir, each to out/REL.xljs. A file that fails is
+   *  logged and counted; the run goes on. Returns the exit status. */
+  private def processDirectory(dir: File, out: File): Int = {
+    def walk(d: File): Seq[File] = {
+      val (dirs, files) = Option(d.listFiles()).map(_.toSeq).getOrElse(Seq.empty).partition(_.isDirectory)
+      files.filter(_.getName.endsWith(".scala")) ++ dirs.filterNot(x => skippedDir(x.getName)).flatMap(walk)
+    }
+    val base = dir.toPath
+    val files = walk(dir).map(f => base.relativize(f.toPath).toString).sorted
+    val failures = mutable.ArrayBuffer[String]()
+    for (rel <- files) {
+      try {
+        val json = convertFile(new File(dir, rel))
+        val dest = new File(out, rel.replaceAll("\\.scala$", ".xljs"))
+        dest.getParentFile.mkdirs()
+        Files.write(dest.toPath, json.getBytes("UTF-8"))
+      } catch {
+        case e: Throwable =>
+          val msg = s"$rel: ${reason(e)}"
+          System.err.println(s"FAIL $msg")
+          failures += msg
+      }
+    }
+    System.err.println(s"${files.size} files: ${files.size - failures.size} converted, ${failures.size} failed")
+    failures.foreach(m => System.err.println(s"  $m"))
+    if (failures.isEmpty) 0 else 1
+  }
+
+  /** One file's XLang text; a parse error is thrown as the file's failure. */
+  private def convertFile(scalaFile: File): String = {
+    val filePath = scalaFile.getAbsolutePath
+    val src = scala.io.Source.fromFile(filePath, "UTF-8")
+    val code = try src.mkString finally src.close()
+    code.parse[Source] match {
+      case Parsed.Success(tree) => toJson(convertToXLang(tree, filePath))
+      case Parsed.Error(pos, message, _) =>
+        throw new Exception(s"parse error at ${pos.startLine + 1}:${pos.startColumn + 1}: $message")
     }
   }
 
@@ -180,19 +170,6 @@ object ScalaToXLangParser {
       System.err.println("-------------------------")
       System.err.println(s"Total node types: ${statistics.size}")
     }
-  }
-
-  private def printSummary(): Unit = {
-    System.err.println("\n=================================")
-    System.err.println("Parse Summary")
-    System.err.println("=================================")
-    System.err.println(s"Success: $successCount")
-    System.err.println(s"Failed:  $failCount")
-    if (failedFiles.nonEmpty) {
-      System.err.println("\nFailed files:")
-      failedFiles.foreach(f => System.err.println(s"  $f"))
-    }
-    printStatistics()
   }
 
   private def incrementStat(key: String): Unit = {

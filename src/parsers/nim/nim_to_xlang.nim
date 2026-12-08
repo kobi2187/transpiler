@@ -24,7 +24,7 @@
 ##
 ## Usage: nim_to_xlang <input.nim>   (XLang JSON on stdout)
 
-import std/[json, jsonutils, options, os, strutils, sets]
+import std/[algorithm, json, jsonutils, options, os, strutils, sets]
 import compiler/[parser, idents, options as copts, ast, lineinfos, msgs, pathutils]
 import ../../core/xlangtypes
 
@@ -672,16 +672,73 @@ proc convertFile(root: PNode, file: string): XLangNode =
                         returnType: some(named("void")), body: blk(main), funcVisibility: "public")
   XLangNode(kind: xnkFile, fileName: file.extractFilename, sourceLang: "nim", moduleDecls: decls)
 
-when isMainModule:
-  if paramCount() < 1:
-    stderr.writeLine "Usage: nim_to_xlang <input.nim>"
-    quit 1
-  let file = paramStr(1)
+# =============================================================================
+# The command line (src/parsers/README.md): FILE, or DIR [OUTDIR]
+# =============================================================================
+
+const SkippedDirs = ["node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"]
+
+proc convertPath(file: string): string =
+  ## One file's XLang text. A parse error is raised as the file's failure.
   src = readFile(file)
   let conf = newConfigRef()
+  conf.errorMax = high(int)   # report, never quit: the caller decides
+  var firstError = ""
+  conf.structuredErrorHook = proc (config: ConfigRef; info: TLineInfo; msg: string;
+                                   severity: Severity) {.gcsafe.} =
+    if severity == Severity.Error and firstError.len == 0:
+      firstError = "parse error at " & $info.line & ":" & $(info.col + 1) & ": " & msg
   let n = parseString(src, newIdentCache(), conf, file)
   if conf.errorCounter > 0:
-    stderr.writeLine "nim_to_xlang: ", file, ": the Nim parser reported errors"
+    raise newException(ValueError, if firstError.len > 0: firstError else: "parse error")
+  pretty(convertFile(n, file).toJson(ToJsonOptions(enumMode: joptEnumString)))
+
+proc reason(e: ref Exception): string =
+  (if e.msg.len > 0: e.msg else: $e.name).replace("\n", " ")
+
+proc sourcesUnder(dir: string): seq[string] =
+  ## Every .nim file under `dir`, relative to it, in path order.
+  for kind, p in walkDir(dir):
+    let name = p.extractFilename
+    case kind
+    of pcDir, pcLinkToDir:
+      if not (name.startsWith(".") or name in SkippedDirs):
+        for r in sourcesUnder(p): result.add name / r
+    of pcFile, pcLinkToFile:
+      if name.endsWith(".nim"): result.add name
+  result.sort()
+
+proc convertDir(dir, outDir: string): int =
+  ## Every .nim file under `dir`, each to `outDir`/REL.xljs. A file that fails
+  ## is logged and counted; the run goes on. Returns the exit status.
+  let files = sourcesUnder(dir)
+  var failures: seq[string]
+  for rel in files:
+    try:
+      let text = convertPath(dir / rel)
+      let dest = outDir / rel.changeFileExt("xljs")
+      createDir(dest.parentDir)
+      writeFile(dest, text & "\n")
+    except Exception as e:   # the file's failure (a crash in the converter too)
+      failures.add rel & ": " & reason(e)
+      stderr.writeLine "FAIL ", failures[^1]
+  stderr.writeLine files.len, " files: ", files.len - failures.len, " converted, ",
+                   failures.len, " failed"
+  for m in failures: stderr.writeLine "  ", m
+  if failures.len > 0: 1 else: 0
+
+when isMainModule:
+  if paramCount() < 1 or paramCount() > 2:
+    stderr.writeLine "Usage: nim_to_xlang FILE.nim | DIR [OUTDIR]"
+    quit 2
+  let path = paramStr(1)
+  if dirExists(path):
+    quit convertDir(path, if paramCount() == 2: paramStr(2) else: path)
+  if not fileExists(path):
+    stderr.writeLine path, ": no such file or directory"
+    quit 2
+  try:
+    stdout.writeLine convertPath(path)
+  except Exception as e:
+    stderr.writeLine path, ": ", reason(e)
     quit 1
-  let x = convertFile(n, file)
-  stdout.writeLine pretty(x.toJson(ToJsonOptions(enumMode: joptEnumString)))

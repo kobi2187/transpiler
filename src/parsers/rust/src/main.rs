@@ -50,39 +50,120 @@ use syn::*;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage: rust_to_xlang <input.rs> [output.xljs]");
-        process::exit(1);
+    if args.len() < 2 || args.len() > 3 {
+        eprintln!("Usage: rust_to_xlang FILE.rs [OUT.xljs] | DIR [OUTDIR]");
+        process::exit(2);
     }
-    let input_path = &args[1];
+    let input = std::path::Path::new(&args[1]);
+    if input.is_dir() {
+        let out = if args.len() > 2 { std::path::PathBuf::from(&args[2]) } else { input.to_path_buf() };
+        process::exit(convert_dir(input, &out));
+    }
+    if !input.exists() {
+        eprintln!("{}: no such file or directory", args[1]);
+        process::exit(2);
+    }
     let output_path = if args.len() > 2 {
         args[2].clone()
     } else {
-        match input_path.strip_suffix(".rs") {
+        match args[1].strip_suffix(".rs") {
             Some(stem) => format!("{}.xljs", stem),
-            None => format!("{}.xljs", input_path),
+            None => format!("{}.xljs", args[1]),
         }
     };
-    let source = fs::read_to_string(input_path).unwrap_or_else(|err| {
-        eprintln!("Error reading {}: {}", input_path, err);
-        process::exit(1);
-    });
-    let file = syn::parse_file(&source).unwrap_or_else(|err| {
-        eprintln!("Parse error: {}", err);
-        process::exit(1);
-    });
-    let xlang = json!({
-        "kind": "xnkFile",
-        "fileName": input_path,
-        "sourceLang": "rust",
-        "moduleDecls": convert_items(&file.items)
-    });
-    let out = serde_json::to_string_pretty(&xlang).expect("Failed to serialize JSON");
-    fs::write(&output_path, out).unwrap_or_else(|err| {
-        eprintln!("Error writing {}: {}", output_path, err);
-        process::exit(1);
-    });
-    println!("Successfully generated: {}", output_path);
+    match convert_path(&args[1], std::path::Path::new(&output_path)) {
+        Ok(()) => println!("Successfully generated: {}", output_path),
+        Err(err) => {
+            eprintln!("{}", err);
+            process::exit(1);
+        }
+    }
+}
+
+/// Converts one file to `out`. Runs on a thread of its own, so a panic in the
+/// converter is this file's failure (and the thread-local state starts fresh).
+fn convert_path(input: &str, out: &std::path::Path) -> std::result::Result<(), String> {
+    let input = input.to_string();
+    let out = out.to_path_buf();
+    let worker = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || -> std::result::Result<(), String> {
+            let source = fs::read_to_string(&input).map_err(|e| format!("cannot read: {}", e))?;
+            let file = syn::parse_file(&source).map_err(|e| {
+                let at = e.span().start();
+                format!("parse error at {}:{}: {}", at.line, at.column + 1, e)
+            })?;
+            let xlang = json!({
+                "kind": "xnkFile",
+                "fileName": input,
+                "sourceLang": "rust",
+                "moduleDecls": convert_items(&file.items)
+            });
+            let text = serde_json::to_string_pretty(&xlang).map_err(|e| e.to_string())?;
+            if let Some(dir) = out.parent() {
+                fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+            }
+            fs::write(&out, text).map_err(|e| format!("cannot write {}: {}", out.display(), e))
+        })
+        .map_err(|e| e.to_string())?;
+    match worker.join() {
+        Ok(r) => r,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(format!("converter crashed: {}", msg))
+        }
+    }
+}
+
+/// A hidden, dependency or build output directory: not entered
+/// (src/parsers/README.md).
+fn skipped_dir(name: &str) -> bool {
+    (name.starts_with('.') && name != "." && name != "..")
+        || matches!(name, "node_modules" | "vendor" | "target" | "build" | "obj" | "bin" | "out" | "__pycache__")
+}
+
+fn collect_rs(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if p.is_dir() {
+            if !skipped_dir(name) {
+                collect_rs(&p, files);
+            }
+        } else if name.ends_with(".rs") {
+            files.push(p);
+        }
+    }
+}
+
+/// Every .rs file under `dir`, each to `out/REL.xljs`; a failure is logged
+/// and counted, the run goes on. Returns the exit status.
+fn convert_dir(dir: &std::path::Path, out: &std::path::Path) -> i32 {
+    std::panic::set_hook(Box::new(|_| {})); // a panic is reported as the file's failure
+    let mut files = Vec::new();
+    collect_rs(dir, &mut files);
+    files.sort();
+    let mut failures = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix(dir).unwrap_or(f);
+        let dest = out.join(rel.with_extension("xljs"));
+        if let Err(err) = convert_path(&f.to_string_lossy(), &dest) {
+            let msg = format!("{}: {}", rel.display(), err.replace('\n', " "));
+            eprintln!("FAIL {}", msg);
+            failures.push(msg);
+        }
+    }
+    eprintln!("{} files: {} converted, {} failed", files.len(), files.len() - failures.len(), failures.len());
+    for m in &failures {
+        eprintln!("  {}", m);
+    }
+    if failures.is_empty() { 0 } else { 1 }
 }
 
 thread_local! {

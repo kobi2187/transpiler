@@ -29,9 +29,6 @@ import java.util.List;
 public class JavaToXLangParser {
     private static final ObjectMapper mapper = new ObjectMapper();
     private static final Map<String, Integer> statistics = new HashMap<>();
-    private static int successCount = 0;
-    private static int failCount = 0;
-    private static List<String> failedFiles = new ArrayList<>();
 
     // Binary operator mapping: Java syntax -> XLang semantic operator
     private static final Map<String, String> BINARY_OP_MAP = new HashMap<>();
@@ -97,73 +94,89 @@ public class JavaToXLangParser {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) {
-            System.err.println("Usage: java JavaToXLangParser <java_file_or_directory>");
-            System.err.println("  For a file: outputs JSON to stdout");
-            System.err.println("  For a directory: recursively creates .xljs files next to each .java file");
-            System.exit(1);
+        if (args.length < 1 || args.length > 2) {
+            System.err.println("Usage: java JavaToXLangParser FILE.java | DIR [OUTDIR]");
+            System.exit(2);
         }
-
-        String inputPath = args[0];
-        File inputFile = new File(inputPath);
-
-        if (!inputFile.exists()) {
-            System.err.println("Error: Path not found: " + inputPath);
-            System.exit(1);
+        File input = new File(args[0]);
+        if (!input.exists()) {
+            System.err.println(args[0] + ": no such file or directory");
+            System.exit(2);
         }
-
-        if (inputFile.isDirectory()) {
-            processDirectory(inputFile);
-            printSummary();
-        } else {
-            processSingleFile(inputFile, true);
+        if (input.isDirectory()) {
+            System.exit(processDirectory(input.toPath(), Path.of(args.length > 1 ? args[1] : args[0])));
+        }
+        try {
+            System.out.println(convertFile(input));
+            printStatistics();
+        } catch (Throwable e) {
+            System.err.println(args[0] + ": " + reason(e));
+            System.exit(1);
         }
     }
 
-    private static void processDirectory(File directory) {
-        try {
-            Files.walk(directory.toPath())
-                .filter(path -> path.toString().endsWith(".java"))
-                .forEach(path -> processSingleFile(path.toFile(), false));
-        } catch (IOException e) {
-            System.err.println("Error walking directory: " + e.getMessage());
-        }
+    /** A hidden, dependency or build output directory: not entered (src/parsers/README.md). */
+    private static boolean skippedDir(String name) {
+        return (name.startsWith(".") && !name.equals(".") && !name.equals(".."))
+            || List.of("node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__").contains(name);
     }
 
-    private static void processSingleFile(File javaFile, boolean outputToStdout) {
-        String filePath = javaFile.getAbsolutePath();
-        try {
-            ParseResult<CompilationUnit> parseResult = new JavaParser().parse(new FileInputStream(filePath));
+    private static String reason(Throwable e) {
+        String m = e.getMessage();
+        return (m == null || m.isEmpty() ? e.getClass().getSimpleName() : m).replace('\n', ' ');
+    }
 
-            if (parseResult.isSuccessful() && parseResult.getResult().isPresent()) {
-                CompilationUnit cu = parseResult.getResult().get();
-                ObjectNode xlangAst = convertToXLang(cu, filePath);
-                String json = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(xlangAst);
-
-                if (outputToStdout) {
-                    System.out.println(json);
-                    printStatistics();
-                } else {
-                    // Write to .xljs file next to the .java file
-                    String xljsPath = filePath.replaceAll("\\.java$", ".xljs");
-                    try (FileWriter writer = new FileWriter(xljsPath)) {
-                        writer.write(json);
-                    }
-                    successCount++;
-                    System.err.println("OK: " + javaFile.getName());
-                }
-            } else {
-                failCount++;
-                failedFiles.add(filePath);
-                System.err.println("FAIL: " + javaFile.getName());
-                parseResult.getProblems().forEach(problem ->
-                    System.err.println("  " + problem.getMessage()));
+    /** Every .java file under dir, each to out/REL.xljs. A file that fails is
+     *  logged and counted; the run goes on. Returns the exit status. */
+    private static int processDirectory(Path dir, Path out) throws IOException {
+        List<Path> files = new ArrayList<>();
+        Files.walkFileTree(dir, new java.nio.file.SimpleFileVisitor<Path>() {
+            @Override
+            public java.nio.file.FileVisitResult preVisitDirectory(Path d, java.nio.file.attribute.BasicFileAttributes a) {
+                return !d.equals(dir) && skippedDir(d.getFileName().toString())
+                    ? java.nio.file.FileVisitResult.SKIP_SUBTREE : java.nio.file.FileVisitResult.CONTINUE;
             }
-        } catch (Exception e) {
-            failCount++;
-            failedFiles.add(filePath);
-            System.err.println("FAIL: " + javaFile.getName() + " - " + e.getMessage());
+            @Override
+            public java.nio.file.FileVisitResult visitFile(Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                if (f.toString().endsWith(".java")) files.add(f);
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+        });
+        files.sort(null);
+        List<String> failures = new ArrayList<>();
+        for (Path f : files) {
+            String rel = dir.relativize(f).toString();
+            try {
+                String json = convertFile(f.toFile());
+                Path dest = out.resolve(rel.replaceAll("\\.java$", ".xljs"));
+                Files.createDirectories(dest.getParent());
+                Files.writeString(dest, json);
+            } catch (Throwable e) {
+                String msg = rel + ": " + reason(e);
+                System.err.println("FAIL " + msg);
+                failures.add(msg);
+            }
         }
+        System.err.println(files.size() + " files: " + (files.size() - failures.size()) + " converted, "
+            + failures.size() + " failed");
+        failures.forEach(m -> System.err.println("  " + m));
+        return failures.isEmpty() ? 0 : 1;
+    }
+
+    /** One file's XLang; a parse problem is thrown as the file's failure. */
+    private static String convertFile(File javaFile) throws Exception {
+        String filePath = javaFile.getAbsolutePath();
+        ParseResult<CompilationUnit> parseResult;
+        try (FileInputStream in = new FileInputStream(filePath)) {
+            parseResult = new JavaParser().parse(in);
+        }
+        if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
+            String problem = parseResult.getProblems().isEmpty() ? "parse failed"
+                : parseResult.getProblems().get(0).getVerboseMessage();
+            throw new Exception("parse error: " + problem);
+        }
+        ObjectNode xlangAst = convertToXLang(parseResult.getResult().get(), filePath);
+        return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(xlangAst);
     }
 
     private static void printStatistics() {
@@ -176,19 +189,6 @@ public class JavaToXLangParser {
             System.err.println("-------------------------");
             System.err.println("Total node types: " + statistics.size());
         }
-    }
-
-    private static void printSummary() {
-        System.err.println("\n=================================");
-        System.err.println("Parse Summary");
-        System.err.println("=================================");
-        System.err.println("Success: " + successCount);
-        System.err.println("Failed:  " + failCount);
-        if (!failedFiles.isEmpty()) {
-            System.err.println("\nFailed files:");
-            failedFiles.forEach(f -> System.err.println("  " + f));
-        }
-        printStatistics();
     }
 
     private static void incrementStat(String key) {

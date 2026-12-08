@@ -2,6 +2,7 @@
 """Python source -> canonical XLang JSON (the schema in src/core/xlangtypes.nim).
 
 Usage: python_to_xlang_canonical.py FILE.py > FILE.xljs
+       python_to_xlang_canonical.py DIR [OUTDIR]   (src/parsers/README.md)
 
 Python declares a local by assigning it, anywhere in a function; XLang's
 locals are block scoped. A name whose first assignment is at the function's
@@ -15,6 +16,7 @@ is emitted as an xnkExternal_* kind or reported on stderr.
 """
 import ast
 import json
+import os
 import sys
 
 BINOPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div",
@@ -716,16 +718,68 @@ class Converter:
         self.warnings.append("line %s: %s not translated" % (getattr(node, "lineno", "?"), what))
 
 
+SKIPPED_DIRS = {"node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"}
+
+
+def convert_path(path):
+    """One file's XLang, and its warnings. A syntax error is raised."""
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=path)
+    c = Converter(os.path.basename(path))
+    return c.module(tree), c.warnings
+
+
+def reason(e):
+    if isinstance(e, SyntaxError):
+        return "syntax error at %s:%s: %s" % (e.lineno, e.offset, e.msg)
+    return ("%s: %s" % (type(e).__name__, e)).replace("\n", " ")
+
+
+def convert_dir(top, out):
+    """Every .py file under `top`, each to `out`/REL.xljs. A file that fails
+    is logged and counted; the run goes on. Returns the exit status."""
+    files = []
+    for d, dirs, names in os.walk(top):
+        dirs[:] = sorted(n for n in dirs if not (n.startswith(".") or n in SKIPPED_DIRS))
+        files += [os.path.relpath(os.path.join(d, n), top) for n in names if n.endswith(".py")]
+    files.sort()
+    failures = []
+    for rel in files:
+        try:
+            tree, warnings = convert_path(os.path.join(top, rel))
+            for w in warnings:
+                print("%s: %s" % (rel, w), file=sys.stderr)
+            dest = os.path.join(out, rel[:-3] + ".xljs")
+            os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+            with open(dest, "w", encoding="utf-8") as f:
+                json.dump(tree, f, indent=1)
+                f.write("\n")
+        except Exception as e:  # the file's failure, not the run's
+            failures.append("%s: %s" % (rel, reason(e)))
+            print("FAIL " + failures[-1], file=sys.stderr)
+    print("%d files: %d converted, %d failed" % (len(files), len(files) - len(failures), len(failures)),
+          file=sys.stderr)
+    for m in failures:
+        print("  " + m, file=sys.stderr)
+    return 1 if failures else 0
+
+
 def main():
-    if len(sys.argv) != 2:
-        print(__doc__.strip().splitlines()[2], file=sys.stderr)
+    if len(sys.argv) not in (2, 3):
+        print("\n".join(__doc__.strip().splitlines()[2:4]), file=sys.stderr)
         sys.exit(2)
     path = sys.argv[1]
-    with open(path) as f:
-        tree = ast.parse(f.read(), filename=path)
-    c = Converter(path.rsplit("/", 1)[-1])
-    out = c.module(tree)
-    for w in c.warnings:
+    if os.path.isdir(path):
+        sys.exit(convert_dir(path, sys.argv[2] if len(sys.argv) == 3 else path))
+    if not os.path.isfile(path):
+        print("%s: no such file or directory" % path, file=sys.stderr)
+        sys.exit(2)
+    try:
+        out, warnings = convert_path(path)
+    except Exception as e:
+        print("%s: %s" % (path, reason(e)), file=sys.stderr)
+        sys.exit(1)
+    for w in warnings:
         print(w, file=sys.stderr)
     json.dump(out, sys.stdout, indent=1)
     print()
