@@ -15,7 +15,7 @@ classes, loops, a list, a map and string building):
 | Scala | `ScalaToXLangParser.scala` (scalameta) → XLang | schema: 16 violations | old enum spellings (`opAdd`, not `add`), old field names (`mbody`, `blockBody`), `xnkExternal_ScalaForComp` |
 | TypeScript | `typescript_to_xlang.ts` (tsx) → JSON → `typescript_json_to_xlang.nim` | converter does not compile | `convertTypeParameter` used before it is declared; past that, the two halves disagreed on kinds and fields, and TypeScript 7's npm package has no `createProgram` (pinned to 6.0.2) |
 | Nim | `nim_to_xlang.nim` (compiler's own parser) | does not compile | `strVal` returns string where the code expects `BinaryOp`; past that, it was built on `macros.NimNode`, which exists only at compile time, so it could never run on a file |
-| Crystal | `crystal_to_xlang.cr` → JSON → `crystal_json_to_xlang.nim` | front end does not compile | Crystal 1.11 cannot infer a block's type |
+| Crystal | `crystal_to_xlang.cr` → JSON → `crystal_json_to_xlang.nim` | front end does not compile | Crystal 1.11 cannot infer a block's type; past that, the same two-hop drift as TypeScript (a dialect of XLang, re-mapped by a converter) |
 | D | `d_to_xlang.d` (libdparse) → JSON → `d_json_to_xlang.nim` | neither half compiles | libdparse API drift (`Type2`, `baseInterfaceList`, `ExpressionNode`); a type mismatch in the converter |
 | Haxe | `HaxeToXLang.hx` (macro API) → JSON → `haxe_json_to_xlang.nim` | neither half compiles | Haxe 4.3 macro API drift (`ExprDef` vs `Expr`, `TypeParameter.constraints`); converter syntax error |
 
@@ -131,6 +131,6 @@ own output.
 | Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | done: `scprobe` matches Scala's output; `scconstructs` checks, builds, and differs by two known gaps (`.gap`) | | |
 | TypeScript | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on the front end's own source, unknown nodes only for regex literals and call spreads | done: `tsprobe` matches tsx's output; `tsconstructs` differs only by the mutable static (`.gap`) | | |
 | Nim | done: the compiler's runtime parser (the old file used `macros`, which only exists at compile time) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, `tuck_names.nim`); on its own source, only proc types as values | done: `nimprobe` and `nimconstructs` match Nim's output | | |
-| Crystal | | | | | |
+| Crystal | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on its own source and std's `levenshtein.cr`, `base64.cr`, unknown nodes only for `yield` and raw pointers | | | |
 | Haxe | | | | | |
 | D | | | | | |

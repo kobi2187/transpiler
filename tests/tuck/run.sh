@@ -36,8 +36,9 @@
 #   NAME.nim    Nim, read by src/parsers/nim (the Nim compiler's own parser, from
 #               the installed compiler's sources). The expected output is
 #               what Nim's build of NAME.nim prints
-#   NAME.cr     Crystal, read by src/parsers/crystal (skipped when `crystal`
-#               is absent)
+#   NAME.cr     Crystal, read by src/parsers/crystal (the Crystal compiler's own
+#               parser; skipped when `crystal` is absent). The expected
+#               output is what Crystal's build of NAME.cr prints
 #   NAME.d      D, read by src/parsers/d (libdparse; skipped when `ldc2` or
 #               src/parsers/d/libdparse is absent)
 #   NAME.hx     Haxe, read by src/parsers/haxe (its macro API; skipped when
@@ -387,9 +388,8 @@ to_xljs() {
     *.cr) local cp_; cp_="$(cr_parser)"; local crc=$?
           [ $crc -eq 2 ] && { echo "no crystal"; return 2; }
           [ $crc -ne 0 ] && { echo "Crystal front end build failed"; return 1; }
-          local crconv; crconv="$(nim_tool crconv "$ROOT/src/parsers/crystal/crystal_json_to_xlang.nim")" \
-            || { echo "Crystal converter build failed"; return 1; }
-          json_front "$dir" "$name" "$crconv" "$cp_" "$src" || { echo "Crystal parse failed"; return 1; } ;;
+          "$cp_" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \
+            || { echo "Crystal parse failed"; return 1; } ;;
     *.d) local dp; dp="$(d_parser)"; local drc=$?
           [ $drc -eq 2 ] && { echo "no ldc2, or no src/parsers/d/libdparse"; return 2; }
           [ $drc -ne 0 ] && { echo "D front end build failed"; return 1; }
