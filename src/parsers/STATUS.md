@@ -1,0 +1,84 @@
+# The six remaining front ends: status and plan
+
+Scala, TypeScript, Nim, Crystal, D and Haxe each have a parser here, and
+none of them reaches running code today. This file is the plan for bringing
+them up, and the record of where each one stands. Update the table as a
+stage lands; the commit that finishes a stage changes its cell.
+
+## Where each one stands (2026-12-08)
+
+Measured by running each pipeline on its probe (a ~40-line program using
+classes, loops, a list, a map and string building):
+
+| Lang | Pipeline | First break | Cause |
+|---|---|---|---|
+| Scala | `ScalaToXLangParser.scala` (scalameta) → XLang | schema: 16 violations | old enum spellings (`opAdd`, not `add`), old field names (`mbody`, `blockBody`), `xnkExternal_ScalaForComp` |
+| TypeScript | `typescript_to_xlang.ts` (tsx) → JSON → `typescript_json_to_xlang.nim` | converter does not compile | `convertTypeParameter` used before it is declared |
+| Nim | `nim_to_xlang.nim` (compiler's own parser) | does not compile | `strVal` returns string where the code expects `BinaryOp` (API drift) |
+| Crystal | `crystal_to_xlang.cr` → JSON → `crystal_json_to_xlang.nim` | front end does not compile | Crystal 1.11 cannot infer a block's type |
+| D | `d_to_xlang.d` (libdparse) → JSON → `d_json_to_xlang.nim` | neither half compiles | libdparse API drift (`Type2`, `baseInterfaceList`, `ExpressionNode`); a type mismatch in the converter |
+| Haxe | `HaxeToXLang.hx` (macro API) → JSON → `haxe_json_to_xlang.nim` | neither half compiles | Haxe 4.3 macro API drift (`ExprDef` vs `Expr`, `TypeParameter.constraints`); converter syntax error |
+
+Duplicates to retire once the canonical one works: `nim/nimtoXlang.nim`
+(identical to `nim_to_xlang.nim`), `haxe/HaxeParser.hx` and
+`haxe/haxe_to_xlang.hx` (`HaxeToXLang.hx` is the one wired up).
+
+Toolchains here: Scala 2.11.12, Node 22.23, Nim 2.2.4, Crystal 1.11.2,
+LDC 1.36.0, Haxe 4.3.3.
+
+## Method
+
+One pipeline, worked one stage at a time per language. A stage is done
+when its exit check passes, and nothing later is attempted before it:
+a bad parse makes every later failure noise.
+
+| Stage | Work | Exit check |
+|---|---|---|
+| **A. Build** | Both halves compile against the toolchains above. Pick the canonical file where there are several; retire the rest. | the front end turns the probe into JSON without error |
+| **B. Schema** | The XLang output conforms to `src/core/xlangtypes.nim`. Fix the parser to the schema, never the schema to the parser. A construct the schema cannot say (Scala's for-comprehension) is lowered by the parser into core kinds; a new kind is added only for a construct with real meaning of its own, as sum types were. | `reporters/validate_xljs` reports 0 violations on the probe |
+| **C. Probe runs** | The probe goes through the Tuck backend, `tuck ch`, `tuck b`, and runs. The expected output is what the language's own compiler or interpreter prints, never written by hand. | the probe is a case in `tests/tuck/run.sh` and passes |
+| **D. Library mapping** | A `<lang>compat.tuck` holds the std calls the probe and library use, found by `kindNames`/`freeHome` as the other languages' are. Scala borrows `javacompat` as Kotlin does. | no "external call left pending" note for a std call the probe or library makes |
+| **E. A library** | A small, permissively licensed library from the language's awesome list (a few hundred lines, its own tests, no I/O). Its code and tests are transpiled until the tests pass. Semantics Tuck cannot express are listed at the top of the generated file, not papered over. | the library's tests pass as a harness case, its output matching the original's run |
+
+Practices carried over from the seven languages already done:
+
+- Fix by class, not by instance: a schema violation is fixed where the
+  parser builds that node kind, for every use of it.
+- Every fix is proved by a case: the probe, then the library, then a
+  targeted case for anything subtle. A golden is blessed only after its
+  diff is read.
+- The harness runs the real parser. A language whose toolchain is absent
+  SKIPs, it does not fail.
+- Commit and push at the end of every stage of every language, with the
+  suite green.
+
+## Order
+
+Closest to working first, so the shared infrastructure is proved on an
+easy case before the hard ones:
+
+0. **Shared infrastructure** (once): `tests/tuck/run.sh` learns `.scala`,
+   `.ts`, `.nim`, `.cr`, `.d`, `.hx`, running the same commands the
+   reporters' corpus is built with (one script, not two copies). The
+   reporters' corpus is regenerated from the current parsers (its Python
+   and PHP probes were stale).
+1. **Scala**: builds and emits; stages B to E. Reuses `javacompat`.
+2. **TypeScript**: front end works, one compile error in the converter.
+3. **Nim**: one parser, toolchain already used to build the transpiler.
+4. **Crystal**
+5. **Haxe**
+6. **D**: the largest API drift (libdparse).
+
+After all six: re-run the reporters over the whole corpus, then write the
+final report of what Tuck is missing.
+
+## Status
+
+| Lang | A Build | B Schema | C Probe | D Library mapping | E Library |
+|---|---|---|---|---|---|
+| Scala | done | | | | |
+| TypeScript | front end done | | | | |
+| Nim | | | | | |
+| Crystal | | | | | |
+| Haxe | | | | | |
+| D | | | | | |
