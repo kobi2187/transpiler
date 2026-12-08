@@ -124,6 +124,40 @@ Filled in at stage C, per language: the std calls left pending.
   base call and `super` in a method as the parent's method. Tuck's gap
   met: exceptions (`raise` cannot reach a `rescue`).
 
+- **Haxe**: `Sys.println`, `trace` and `Std.int` are the front end's;
+  nothing else in the probes is pending. A Float's text is JavaScript's
+  (`tscompat.jsNumStr`), as Haxe's interpreter and JS target print it;
+  stage D should give Haxe its own module rather than borrow `tscompat`.
+  Language-level parts written at stage C: an enum switch rebuilt from the
+  typer's `index` tests and `TEnumParameter` reads, `return switch`/`return
+  if` distributed over the arms, true `/`, `Std.int` (and the JS target's
+  inlined `(cast x) | 0`) as truncation, an abstract typed as the type it
+  wraps, `static inline var` as a constant, a structure literal named after
+  the typedef it matches, the typer's temporaries (all named `` ` ``) told
+  apart.
+
+## Haxe on a real library: Heaps (2026-12-08)
+
+[Heaps](https://github.com/HeapsIO/heaps) (542 modules under `h2d`, `h3d`,
+`hxd`, `hxsl`, typed for the JS target with `format`, `hxbit` and `castle`)
+in one typing pass: 542/542 modules converted, 0 schema violations, 0
+unknown nodes; all 542 transpile, each under 1.2 s. Each module checked on
+its own with `tuck ch`: 178/542 pass. Compiled one module at a time, a type
+from another module is an `int` stub, so most failures are that and not the
+module's code. What is Tuck's, not the method's:
+
+- Haxe's `Dynamic` has no Tuck type: every hxsl shader's generated
+  `getParamValue(index):Dynamic` fails (64 modules).
+- A class that holds itself (a scene-graph node's `parent`): Tuck has no
+  references, so a recursive object type is refused.
+- Mutable statics, as for the other languages.
+
+Bugs Heaps found and fixed at the class: the converter's statement/expression
+cycle (stack overflow), an enum switch with one case left as raw index tests,
+an exponential default value for a type that contains itself, a
+comment-only fn body, a promoted static taking a field's name, the typer's
+temporaries all sharing one name.
+
 ## How a known gap is kept honest
 
 `expected/NAME.gap` holds what a translation prints while a gap is open;
@@ -140,5 +174,5 @@ own output.
 | TypeScript | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on the front end's own source, unknown nodes only for regex literals and call spreads | done: `tsprobe` matches tsx's output; `tsconstructs` differs only by the mutable static (`.gap`) | | |
 | Nim | done: the compiler's runtime parser (the old file used `macros`, which only exists at compile time) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, `tuck_names.nim`); on its own source, only proc types as values | done: `nimprobe` and `nimconstructs` match Nim's output | | |
 | Crystal | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on its own source and std's `levenshtein.cr`, `base64.cr`, unknown nodes only for `yield` and raw pointers | done: `crprobe` matches Crystal's output; `crconstructs` differs only where a `raise` meets a `rescue` (`.gap`) | | |
-| Haxe | | | | | |
+| Haxe | done: a typing macro (`Context.onAfterTyping`) converts the typed AST and writes XLang itself (the JSON converter is retired); `runAll` converts a whole library in one typing pass | done: 0 violations, 0 unknown nodes (probe, constructs case); Heaps, 542 modules: all converted, 0 violations, 0 unknown nodes | done: `HxProbe` and `HxConstructs` match Haxe's output (`haxe --interp`) | | |
 | D | | | | | |

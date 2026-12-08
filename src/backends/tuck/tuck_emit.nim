@@ -90,6 +90,7 @@ type
     chainers: HashSet[string]   ## of them, those whose value is the receiver
     declHints: Table[string, TType]   ## a bare declaration's type, from what it is assigned
     heldBind: string   ## a binding pattern's name, for the class test it wraps
+    building: HashSet[string]   ## the objects a default value is being built of
     argMutators: HashSet[string]   ## compat fns that change their first argument
                                    ## (`php_sort`, `sort_Ints`)
     loopDepth: int
@@ -430,10 +431,18 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
         if v.fields.len == 0: return ex(ti.name & "." & v.name, t, fChain)
       e.hole("default " & t.name, t)
     of tyObject:
+      if ti.name in e.building:
+        # an object that holds its own type (a linked node's `next`): a
+        # reference in the source, which no Tuck value can hold, so it has no
+        # default; built once, never unfolded (4 such fields to depth 8 are
+        # 65536 constructions)
+        return e.hole("default of " & ti.src & ", which holds itself", t)
+      e.building.incl ti.name
       var parts: seq[string]
       for f in ti.fields:
         let d = e.asPayload(e.defaultValue(f.typ, depth + 1))
         parts.add f.name & ": " & d.code
+      e.building.excl ti.name
       ex("{" & parts.join(", ") & "} " & ti.name, t, fCall)
 
 proc callMethod(e: Emitter, recv: Ex, f0: FnInfo, args: seq[XLangNode],
@@ -1295,7 +1304,9 @@ proc toStr(e: Emitter, x: Ex): Ex =
     # (`false` is "", an absent `strpos` result too)
     let c = e.compatCall(@["php_strval"], @[x])
     if c.isSome: return c.get
-  if e.m.sourceLang == "typescript" and x.typ.kind == tkFloat:
+  if e.m.sourceLang in ["typescript", "haxe"] and x.typ.kind == tkFloat:
+    # Haxe's `Std.string` of a Float is the reference interpreter's and the
+    # JS target's text, which is JavaScript's
     return e.libCall("jsNumStr", @[x], tStr)   # `7`, `0.1`, `1e+21`
   if e.m.sourceLang == "nim":
     # `$Green` is the member's name
@@ -3608,7 +3619,7 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       return ex(e.asOperand(l, 1, false).code & " + " & e.asOperand(r, 1, true).code,
                 tStr, fBin, 1)
     let trueDiv = op == opDiv and e.m.sourceLang in ["python", "javascript",
-                                                      "typescript", "js", "ts", "nim", "crystal"]
+                                                      "typescript", "js", "ts", "nim", "crystal", "haxe"]
     let isF = trueDiv or l.typ.kind == tkFloat or r.typ.kind == tkFloat or
               (expected != nil and expected.kind == tkFloat and op == opDiv and
                (l.typ.kind == tkUnknown or r.typ.kind == tkUnknown))
@@ -4641,7 +4652,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
     e.flush()
     e.line target.code & sym & r.code
   of opDivAssign:
-    let trueDiv = e.m.sourceLang in ["python", "javascript", "typescript", "nim", "crystal"]
+    let trueDiv = e.m.sourceLang in ["python", "javascript", "typescript", "nim", "crystal", "haxe"]
     if trueDiv and not isF:
       e.note "`/=` on an int with true-division semantics kept as integer division"
     r = e.asPayload(r)
@@ -6383,6 +6394,11 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
       e.line "var self = {" & parts.join(", ") & "} " & ti.name
     for init in f.initializers: e.ctorInit(f, init)
   e.emitStmts(body)
+  # a body of nothing but notes (`# untranslated: ...`) is no block to Tuck
+  var real = false
+  for l in e.lines:
+    if not l.strip.startsWith("#") and l.strip.len > 0: real = true
+  if not real: e.line "discard"
   if f.writeBack.len > 0 and f.origRet.kind == tkVoid and
      (body.blockBody.len == 0 or body.blockBody[^1].kind != xnkReturnStmt):
     e.line "return " & e.writeBackResult(none(XLangNode))

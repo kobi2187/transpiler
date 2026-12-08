@@ -1,0 +1,10 @@
+rect:7
+none:0
+num 7, op +, end
+ABC
+p=3,4 sum=7
+7 is odd 3.5 -1
+6
+at 1
+12
+exit=0

@@ -33,36 +33,101 @@ using Lambda;
 
 class HaxeToXLang {
     static var shapes:Map<String, String> = new Map();
+    /** A structure typedef's shape key → its name, over every module typed. */
+    static var typedefShapes:Map<String, String> = new Map();
+    /** The typer's temporaries met in this module: id → name. */
+    static var temps:Map<Int, String> = new Map();
     static var extra:Array<Dynamic> = [];
     static var tempCount = 0;
 
     public static function run(module:String) {
         Context.onAfterTyping(function(types:Array<ModuleType>) {
-            var decls:Array<Dynamic> = [];
-            var file = "";
-            for (t in types) {
-                switch (t) {
-                    case TClassDecl(c):
-                        var ct = c.get();
-                        if (ct.module != module) continue;
-                        file = Context.getPosInfos(ct.pos).file;
-                        decls.push(classDecl(ct));
-                    case TEnumDecl(e):
-                        var et = e.get();
-                        if (et.module != module) continue;
-                        decls.push(enumDecl(et));
-                    case TTypeDecl(d):
-                        var dt = d.get();
-                        if (dt.module != module) continue;
-                        var td = typedefDecl(dt);
-                        if (td != null) decls.push(td);
+            var mods = convertModules(types, m -> m == module);
+            for (m in mods.keys()) Sys.println(Json.stringify(mods.get(m)));
+        });
+    }
+
+    /** Every module whose file is under `root`, each to `outDir/<module>.xljs`,
+     *  in one typing pass (a library's whole source). A module the converter
+     *  cannot finish is listed in `outDir/failures.txt`, not fatal. */
+    public static function runAll(outDir:String, root:String) {
+        Context.onAfterTyping(function(types:Array<ModuleType>) {
+            var full = sys.FileSystem.fullPath(root);
+            var failures:Array<String> = [];
+            var mods = convertModules(types, null, function(file:String) {
+                var f = sys.FileSystem.fullPath(file);
+                return f != null && StringTools.startsWith(f, full);
+            }, failures);
+            sys.FileSystem.createDirectory(outDir);
+            for (m in mods.keys()) sys.io.File.saveContent(outDir + "/" + m + ".xljs", Json.stringify(mods.get(m)));
+            sys.io.File.saveContent(outDir + "/failures.txt", failures.join("\n"));
+            Sys.println(Lambda.count(mods) + " modules converted, " + failures.length + " failed");
+        });
+    }
+
+    static function moduleOf(t:ModuleType):{module:String, file:String} {
+        var b:BaseType = switch (t) {
+            case TClassDecl(c): c.get();
+            case TEnumDecl(e): e.get();
+            case TTypeDecl(d): d.get();
+            case TAbstract(a): a.get();
+        };
+        return {module: b.module, file: Context.getPosInfos(b.pos).file};
+    }
+
+    static function convertModules(types:Array<ModuleType>, ?wantModule:String->Bool, ?wantFile:String->Bool,
+                                   ?failures:Array<String>):Map<String, Dynamic> {
+        var byModule = new Map<String, Array<ModuleType>>();
+        var files = new Map<String, String>();
+        // a structure literal is typed by its fields, not by the typedef it
+        // was written for: it takes that typedef's name wherever one matches
+        typedefShapes = new Map();
+        for (t in types) switch (t) {
+            case TTypeDecl(d):
+                var dt = d.get();
+                if (dt.params.length == 0) switch (Context.follow(dt.type)) {
+                    case TAnonymous(a):
+                        var key = shapeKey(a.get());
+                        if (!typedefShapes.exists(key)) typedefShapes.set(key, dt.name);
                     default:
                 }
+            default:
+        }
+        for (t in types) {
+            var mf = moduleOf(t);
+            if (wantModule != null && !wantModule(mf.module)) continue;
+            if (wantFile != null && !wantFile(mf.file)) continue;
+            if (!byModule.exists(mf.module)) byModule.set(mf.module, []);
+            byModule.get(mf.module).push(t);
+            files.set(mf.module, mf.file);
+        }
+        var out = new Map<String, Dynamic>();
+        for (m in byModule.keys()) {
+            shapes = new Map();
+            temps = new Map();
+            extra = [];
+            try {
+                var decls:Array<Dynamic> = [];
+                for (t in byModule.get(m)) {
+                    switch (t) {
+                        case TClassDecl(c): decls.push(classDecl(c.get()));
+                        case TEnumDecl(e): decls.push(enumDecl(e.get()));
+                        case TTypeDecl(d):
+                            var td = typedefDecl(d.get());
+                            if (td != null) decls.push(td);
+                        default:
+                    }
+                }
+                out.set(m, {kind: "xnkFile", fileName: haxe.io.Path.withoutDirectory(files.get(m)),
+                            sourceLang: "haxe", moduleDecls: extra.concat(decls)});
+            } catch (e:Dynamic) {
+                var st = haxe.CallStack.exceptionStack();
+                var where = [for (c in st.slice(st.length - 14)) Std.string(c)].join(" < ");
+                if (failures != null) failures.push(m + ": " + Std.string(e) + " at " + where);
+                else throw e;
             }
-            var root = {kind: "xnkFile", fileName: haxe.io.Path.withoutDirectory(file),
-                        sourceLang: "haxe", moduleDecls: extra.concat(decls)};
-            Sys.println(Json.stringify(root));
-        });
+        }
+        return out;
     }
 
     // =========================================================================
@@ -86,11 +151,31 @@ class HaxeToXLang {
         return {kind: "xnkGenericType", genericTypeName: n, genericBase: null, genericArgs: args};
     static function ifStmt(c:Dynamic, body:Dynamic, els:Dynamic):Dynamic
         return {kind: "xnkIfStmt", ifCondition: c, ifBody: body, elifBranches: [], elseBody: els};
+    static function toInt(x:Dynamic):Dynamic return {kind: "xnkCastExpr", castExpr: x, castType: named("int")};
+    /** The Float under `x`, `(cast x)` or `x` itself, else null. */
+    static function floatUnder(x:TypedExpr):Null<TypedExpr> {
+        return switch (x.expr) {
+            case TParenthesis(i), TMeta(_, i), TCast(i, null): floatUnder(i);
+            default: isFloat(x.t) ? x : null;
+        }
+    }
+
+    static function isFloat(t:Type):Bool
+        return switch (Context.followWithAbstracts(t)) { case TAbstract(a, _): a.get().name == "Float"; default: false; };
     static function unknown(what:String):Dynamic return {kind: "xnkUnknown", unknownData: what};
 
     // =========================================================================
     // Types
     // =========================================================================
+
+    static function local(v:TVar):String {
+        // the typer's own temporaries (`for` over an array, inlined calls)
+        // are all named "`": each one is a distinct variable
+        // (numbered per module: the typer's ids move with everything it read)
+        if (v.name.length > 0 && v.name.charAt(0) != "`") return v.name;
+        if (!temps.exists(v.id)) temps.set(v.id, "hx" + (Lambda.count(temps) + 1));
+        return temps.get(v.id);
+    }
 
     static function typeOf(t:Type):Dynamic {
         switch (t) {
@@ -107,6 +192,10 @@ class HaxeToXLang {
                             return {kind: "xnkMapType", keyType: typeOf(params[0]), valueType: typeOf(params[1])};
                     default:
                 }
+                // an abstract over a type is that type at run time: its
+                // methods are already static calls taking `this`
+                if (!at.meta.has(":coreType"))
+                    return typeOf(haxe.macro.TypeTools.applyTypeParameters(at.type, at.params, params));
                 return named(at.name);
             case TInst(c, params):
                 var ct = c.get();
@@ -135,11 +224,16 @@ class HaxeToXLang {
         }
     }
 
-    /** A structure type (`{x:Int, y:Int}`): a data class, one per shape. */
-    static function shapeClass(a:AnonType):String {
+    static function shapeKey(a:AnonType):String {
         var fields = a.fields.copy();
         fields.sort((x, y) -> x.name < y.name ? -1 : 1);
-        var key = [for (f in fields) f.name + ":" + haxe.macro.TypeTools.toString(f.type)].join(",");
+        return [for (f in fields) f.name + ":" + haxe.macro.TypeTools.toString(f.type)].join(",");
+    }
+
+    /** A structure type (`{x:Int, y:Int}`): a data class, one per shape. */
+    static function shapeClass(a:AnonType):String {
+        var key = shapeKey(a);
+        if (typedefShapes.exists(key)) return typedefShapes.get(key);
         if (shapes.exists(key)) return shapes.get(key);
         var name = "Shape" + (Lambda.count(shapes) + 1);
         shapes.set(key, name);
@@ -165,7 +259,7 @@ class HaxeToXLang {
     }
 
     static function params(f:TFunc):Array<Dynamic> {
-        return [for (a in f.args) {kind: "xnkParameter", paramName: a.v.name, paramType: typeOf(a.v.t),
+        return [for (a in f.args) {kind: "xnkParameter", paramName: local(a.v), paramType: typeOf(a.v.t),
                                    defaultValue: a.value == null ? null : expr(a.value)}];
     }
 
@@ -205,10 +299,12 @@ class HaxeToXLang {
         }
         for (cf in c.statics.get()) {
             switch (cf.kind) {
-                case FVar(_, _):
+                case FVar(read, _):
+                    // `static inline var` is a constant: the typer has
+                    // already put its value at every read
                     var e = cf.expr();
                     members.push(field(cf.name, typeOf(cf.type), e == null ? null : expr(e), true,
-                                       cf.isFinal));
+                                       cf.isFinal || read.match(AccInline)));
                 case FMethod(_):
                     members.push(method(cf, true, false));
             }
@@ -320,7 +416,9 @@ class HaxeToXLang {
     /** The statements that compute `e` and hand its value to `sink`. */
     static function valueStmts(e:TypedExpr, sink:Dynamic->Dynamic):Array<Dynamic> {
         switch (e.expr) {
-            case TIf(c, a, b) if (b != null && !isSimple(e)):
+            case TIf(c, a, b) if (b != null && (!isSimple(e) || enumTest(c) != null)):
+                var t = enumTest(c);
+                if (t != null) return [enumIf(t, a, b, x -> block(valueBlock(x, sink)))];
                 return [ifStmt(expr(c), block(valueBlock(a, sink)), block(valueBlock(b, sink)))];
             case TSwitch(_, _, _): return [switchStmt(e, sink)];
             case TBlock(el) if (el.length != 1):
@@ -346,29 +444,34 @@ class HaxeToXLang {
                 return [block(out)];
             case TVar(v, init):
                 if (init != null && !isSimple(init)) {
-                    var decl:Dynamic = {kind: "xnkVarDecl", declName: v.name, declType: typeOf(v.t), initializer: null};
+                    var decl:Dynamic = {kind: "xnkVarDecl", declName: local(v), declType: typeOf(v.t), initializer: null};
                     var out:Array<Dynamic> = [decl];
-                    return out.concat(valueStmts(init, x -> asgn(ident(v.name), x)));
+                    return out.concat(valueStmts(init, x -> asgn(ident(local(v)), x)));
                 }
-                return [{kind: "xnkVarDecl", declName: v.name, declType: typeOf(v.t),
+                return [{kind: "xnkVarDecl", declName: local(v), declType: typeOf(v.t),
                          initializer: init == null ? null : expr(init)}];
             case TIf(c, a, b):
+                var t = enumTest(c);
+                if (t != null) return [enumIf(t, a, b, blockOf)];
                 return [ifStmt(expr(c), blockOf(a), b == null ? null : blockOf(b))];
             case TWhile(c, body, normal):
                 if (normal) return [{kind: "xnkWhileStmt", whileCondition: expr(c), whileBody: blockOf(body)}];
                 return [{kind: "xnkDoWhileStmt", whileCondition: expr(c), whileBody: blockOf(body)}];
             case TFor(v, it, body):
-                return [{kind: "xnkForeachStmt", foreachVar: ident(v.name), foreachIter: iterOf(it),
+                return [{kind: "xnkForeachStmt", foreachVar: ident(local(v)), foreachIter: iterOf(it),
                          foreachBody: blockOf(body)}];
             case TSwitch(_, _, _): return [switchStmt(e, null)];
-            case TReturn(v): return [ret(v == null ? null : expr(v))];
+            case TReturn(v):
+                // `return switch ...` / `return if ...`: each arm returns
+                if (v == null) return [ret(null)];
+                return valueStmts(v, x -> ret(x));
             case TBreak: return [{kind: "xnkBreakStmt", label: null}];
             case TContinue: return [{kind: "xnkContinueStmt", label: null}];
             case TThrow(v): return [{kind: "xnkThrowStmt", throwExpr: expr(v)}];
             case TTry(body, catches):
                 return [{kind: "xnkTryStmt", tryBody: blockOf(body),
                          catchClauses: [for (c in catches) {kind: "xnkCatchStmt", catchType: typeOf(c.v.t),
-                                                             catchVar: c.v.name, catchBody: blockOf(c.expr)}],
+                                                             catchVar: local(c.v), catchBody: blockOf(c.expr)}],
                          finallyClause: null}];
             case TBinop(OpAssign, l, r) if (!isSimple(r)):
                 var target = expr(l);
@@ -414,26 +517,9 @@ class HaxeToXLang {
                     for (v in c.values) {
                         if (en != null) {
                             var idx = switch (stripMeta(v).expr) { case TConst(TInt(i)): i; default: -1; };
-                            var name = idx >= 0 ? en.names[idx] : "?";
-                            var nargs = switch (en.constructs.get(name).type) { case TFun(a, _): a.length; default: 0; };
-                            // the case's leading `var x = <argument i>`s are the bindings
-                            var subs:Array<Dynamic> = [for (_ in 0...nargs) {kind: "xnkWildcardPattern"}];
-                            var rest:Array<TypedExpr> = [];
-                            for (s in statementsOf(caseBody)) {
-                                switch (s.expr) {
-                                    case TVar(bv, {expr: TEnumParameter(_, _, i)}):
-                                        subs[i] = {kind: "xnkBindingPattern", bindName: bv.name, bindSubpattern: null};
-                                    default: rest.push(s);
-                                }
-                            }
-                            caseBody = {expr: TBlock(rest), t: caseBody.t, pos: caseBody.pos};
-                            if (en.constructs.get(name).type.match(TFun(_, _)) || nargs > 0) {
-                                alts.push({kind: "xnkVariantPattern", patTypeName: en.name, patVariantName: name,
-                                           patPositional: subs, patNamed: [], patHasRest: false});
-                            } else {
-                                alts.push({kind: "xnkVariantPattern", patTypeName: en.name, patVariantName: name,
-                                           patPositional: [], patNamed: [], patHasRest: false});
-                            }
+                            var arm = variantArm(en, idx, caseBody);
+                            caseBody = arm.rest;
+                            alts.push(arm.pat);
                         } else {
                             alts.push(expr(v));
                         }
@@ -447,6 +533,58 @@ class HaxeToXLang {
             default:
                 return unknown("switch");
         }
+    }
+
+    /** The pattern for constructor `idx` of `en`: the case's leading `var x =
+     *  <argument i>`s are its bindings, and the rest of the case its body. */
+    static function variantArm(en:EnumType, idx:Int, body:TypedExpr):{pat:Dynamic, rest:TypedExpr} {
+        var name = idx >= 0 && idx < en.names.length ? en.names[idx] : "?";
+        var ctor = en.constructs.get(name);
+        var nargs = ctor == null ? 0 : switch (ctor.type) { case TFun(a, _): a.length; default: 0; };
+        var subs:Array<Dynamic> = [for (_ in 0...nargs) {kind: "xnkWildcardPattern"}];
+        var rest:Array<TypedExpr> = [];
+        var leading = true;
+        for (s in statementsOf(body)) {
+            switch (s.expr) {
+                case TVar(bv, {expr: TEnumParameter(_, _, i)}) if (leading && i < nargs):
+                    subs[i] = {kind: "xnkBindingPattern", bindName: local(bv), bindSubpattern: null};
+                default:
+                    leading = false;
+                    rest.push(s);
+            }
+        }
+        var pat = {kind: "xnkVariantPattern", patTypeName: en.name, patVariantName: name,
+                   patPositional: nargs > 0 ? subs : [], patNamed: [], patHasRest: false};
+        return {pat: pat, rest: {expr: TBlock(rest), t: body.t, pos: body.pos}};
+    }
+
+    /** `x.index == k` on an enum value: how Haxe types a switch of one
+     *  constructor, and `x.match(Foo(_))`. */
+    static function enumTest(c:TypedExpr):{x:TypedExpr, en:EnumType, idx:Int} {
+        switch (stripMeta(c).expr) {
+            case TBinop(OpEq, a, b):
+                var ia = stripMeta(a), ib = stripMeta(b);
+                switch [ia.expr, ib.expr] {
+                    case [TEnumIndex(x), TConst(TInt(k))], [TConst(TInt(k)), TEnumIndex(x)]:
+                        switch (Context.follow(x.t)) {
+                            case TEnum(r, _): return {x: x, en: r.get(), idx: k};
+                            default:
+                        }
+                    default:
+                }
+            default:
+        }
+        return null;
+    }
+
+    /** `if (x.index == k) a else b`: a match of that constructor, else `b`. */
+    static function enumIf(t:{x:TypedExpr, en:EnumType, idx:Int}, a:TypedExpr, b:TypedExpr,
+                           body:TypedExpr->Dynamic):Dynamic {
+        var arm = variantArm(t.en, t.idx, a);
+        var arms:Array<Dynamic> = [{kind: "xnkMatchArm", armPattern: arm.pat, armGuard: null, armBody: body(arm.rest)}];
+        arms.push({kind: "xnkMatchArm", armPattern: {kind: "xnkWildcardPattern"}, armGuard: null,
+                   armBody: b == null ? block([]) : body(b)});
+        return {kind: "xnkMatchStmt", matchSubject: expr(t.x), matchArms: arms};
     }
 
     static function stripMeta(e:TypedExpr):TypedExpr {
@@ -483,7 +621,7 @@ class HaxeToXLang {
                     case TThis: {kind: "xnkThisExpr"};
                     case TSuper: {kind: "xnkBaseExpr"};
                 };
-            case TLocal(v): return ident(v.name);
+            case TLocal(v): return ident(local(v));
             case TIdent(s): return ident(s);
             case TParenthesis(i), TMeta(_, i): return expr(i);
             case TCast(i, _): return expr(i);
@@ -496,6 +634,10 @@ class HaxeToXLang {
             case TBinop(OpAssign, l, r): return asgn(expr(l), expr(r));
             case TBinop(OpAssignOp(op), l, r): return binary(binop(op) + "a", expr(l), expr(r));
             case TBinop(OpInterval, a, b): return binary("range", expr(a), binary("sub", expr(b), intLit("1")));
+            case TBinop(OpOr, l, {expr: TConst(TInt(0))}) if (floatUnder(l) != null):
+                // `Std.int(x)` as the JS target inlines it, `(cast x) | 0`:
+                // truncation
+                return toInt(expr(floatUnder(l)));
             case TBinop(op, l, r):
                 var o = binop(op);
                 return o == null ? unknown(Std.string(op)) : binary(o, expr(l), expr(r));
@@ -521,9 +663,15 @@ class HaxeToXLang {
                         extTernaryThen: expr(single(a)), extTernaryElse: expr(single(b))};
             case TBlock([one]): return expr(one);
             case TEnumIndex(x): return call(member(expr(x), "index"), []);
-            default:
+            case TBlock(_), TVar(_, _), TIf(_, _, _), TWhile(_, _, _), TFor(_, _, _), TSwitch(_, _, _),
+                 TReturn(_), TBreak, TContinue, TThrow(_), TTry(_, _):
+                // a statement where a value is read: its statements as a block
                 var ss = stmt(e);
                 return ss.length == 1 ? ss[0] : block(ss);
+            default:
+                // a kind neither reading handles (an enum argument read outside
+                // a switch's bindings): named, never bounced back to `stmt`
+                return unknown(Std.string(e.expr).split("(")[0]);
         }
     }
 
@@ -552,6 +700,7 @@ class HaxeToXLang {
             case TField(_, FStatic(c, cf)):
                 var cn = c.get().name;
                 var fn = cf.get().name;
+                if (cn == "Std" && fn == "int" && xs.length == 1) return toInt(xs[0]);
                 if (cn == "Sys" && (fn == "println" || fn == "print")) return call(ident(fn == "println" ? "println" : "print"), xs);
                 if (cn == "Log" && fn == "trace") {
                     // `trace(x)`: "File.hx:line: x"

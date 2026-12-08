@@ -1381,6 +1381,12 @@ proc promoteStatics*(m: Model, written: HashSet[string]) =
   ## any of them are replayed, and the field is returned. Each read calls the
   ## fn, which recomputes the table: the value is the same, the time is not.
   ## A static written anywhere else is state, and stays in `staticVars`.
+  # members are named by now (assignNames ran first), and a fn shares the
+  # call namespace with every type's fields and methods
+  var memberNames: HashSet[string]
+  for ti in m.types.values:
+    for fld in ti.fields: memberNames.incl fld.name
+    for f in ti.methods: memberNames.incl f.name
   for ti in m.types.values:
     if ti.staticFields.len == 0: continue
     var all: HashSet[string]
@@ -1432,7 +1438,7 @@ proc promoteStatics*(m: Model, written: HashSet[string]) =
       # named as assignNames names a static
       let plain = valueName(tname)
       f.name = if plain notin m.taken and plain notin libFieldNames() and
-                  not m.fns.hasKey(tname): m.taken.fresh(plain)
+                  plain notin memberNames and not m.fns.hasKey(tname): m.taken.fresh(plain)
                else: m.taken.fresh(valueName(ti.name) & typeName(tname))
       ti.statics.add f
     ti.staticVars = keep
