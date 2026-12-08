@@ -109,6 +109,13 @@ Filled in at stage C, per language: the std calls left pending.
   style 5), `??` on a `T | null`, `2 ** 10` as an int. Tuck's gaps met: a
   mutable static, and a closure that captures a local (Tuck has none).
 
+- **Nim**: none yet in the probes beyond what the backend already maps
+  (`echo`, `add`, `len`). Language-level parts written at stage C: method
+  call syntax (`x.f(a)` is `f(x, a)`, `r.area` is `area(r)`) and its
+  write-back through `var` parameters, `ref object` types passed by
+  reference, true division for `/`, an enum member named bare, an enum's
+  text its member's name, `let (a, b) = t` declaring.
+
 ## How a known gap is kept honest
 
 `expected/NAME.gap` holds what a translation prints while a gap is open;
@@ -123,7 +130,7 @@ own output.
 |---|---|---|---|---|---|
 | Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | done: `scprobe` matches Scala's output; `scconstructs` checks, builds, and differs by two known gaps (`.gap`) | | |
 | TypeScript | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on the front end's own source, unknown nodes only for regex literals and call spreads | done: `tsprobe` matches tsx's output; `tsconstructs` differs only by the mutable static (`.gap`) | | |
-| Nim | done: the compiler's runtime parser (the old file used `macros`, which only exists at compile time) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, `tuck_names.nim`); on its own source, only proc types as values | | | |
+| Nim | done: the compiler's runtime parser (the old file used `macros`, which only exists at compile time) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, `tuck_names.nim`); on its own source, only proc types as values | done: `nimprobe` and `nimconstructs` match Nim's output | | |
 | Crystal | | | | | |
 | Haxe | | | | | |
 | D | | | | | |

@@ -1029,6 +1029,25 @@ proc identifier(e: Emitter, n: XLangNode, expected: TType): Ex =
   let (sti, svi) = e.sumVariantOf(n, expected)
   if sti != nil and sti.genericParams.len == 0 and sti.variants[svi].fields.len == 0:
     return ex(sti.name & "." & sti.variants[svi].name, named(sti.name), fChain)
+  # an enum member named bare (Nim's `Blue`, a C enum's): of the enum the
+  # place wants, else of the one enum that has a member of that name
+  let want = e.m.userType(expected)
+  var owner: TypeInfo = nil
+  if want != nil and want.kind == tyEnum:
+    for (s, _) in want.enumMembers:
+      if s == src: owner = want
+  if owner.isNil:
+    var count = 0
+    for ti in e.m.types.values:
+      if ti.kind != tyEnum: continue
+      for (s, _) in ti.enumMembers:
+        if s == src:
+          owner = ti
+          inc count
+    if count > 1: owner = nil
+  if owner != nil:
+    for (s, tn) in owner.enumMembers:
+      if s == src: return ex(owner.name & "." & tn, named(owner.name), fChain)
   # module state Tuck cannot hold, or a name from outside the file
   e.note "unresolved name `" & src & "`"
   let ret = concrete(expected)
@@ -1278,6 +1297,10 @@ proc toStr(e: Emitter, x: Ex): Ex =
     if c.isSome: return c.get
   if e.m.sourceLang == "typescript" and x.typ.kind == tkFloat:
     return e.libCall("jsNumStr", @[x], tStr)   # `7`, `0.1`, `1e+21`
+  if e.m.sourceLang == "nim":
+    # `$Green` is the member's name
+    let ti = e.m.userType(x.typ)
+    if ti != nil and ti.kind == tyEnum: return e.enumCall(ti, "name", x)
   if e.m.sourceLang == "csharp":
     # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
     if x.typ.kind == tkFloat: return e.libCall("csFloatStr", @[x], tStr)
@@ -3278,6 +3301,10 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
         let r = e.asReceiver(recv)
         return e.callThrough(ex(r.code & "." & rti.fields[fi].name, rti.fields[fi].typ, fChain),
                              args)
+    if e.m.sourceLang == "nim" and name in e.m.fns:
+      # Nim's method-call syntax: `x.f(a)` is `f(x, a)`
+      let f = e.pickByTypes(e.m.fns[name], @[base] & args)
+      if f != nil: return e.callFn(f, @[base] & args, expected)
     # the source library's method of a str, list, map...: its compat module's
     var bases: seq[string]
     for k in kindNames(e.m.sourceLang, recv.typ): bases.add k & "_" & name
@@ -3440,6 +3467,10 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
   if rti != nil:
     let f = e.fieldRef(rti, e.asReceiver(recv), name)
     if f.isSome: return f.get
+  if e.m.sourceLang == "nim" and name in e.m.fns:
+    # Nim's method-call syntax: `r.area` is `area(r)`
+    e.rewind beforeRecv
+    return e.call(XLangNode(kind: xnkCallExpr, callee: n, args: @[]), expected)
   if e.m.sourceLang == "scala" and n.memberName.len > 0 and n.memberName[0] notin {'0'..'9'}:
     # Scala's uniform access: what is not a field is a method called with
     # no arguments (`s.area`, `xs.length`)
@@ -3574,7 +3605,7 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       return ex(e.asOperand(l, 1, false).code & " + " & e.asOperand(r, 1, true).code,
                 tStr, fBin, 1)
     let trueDiv = op == opDiv and e.m.sourceLang in ["python", "javascript",
-                                                      "typescript", "js", "ts"]
+                                                      "typescript", "js", "ts", "nim"]
     let isF = trueDiv or l.typ.kind == tkFloat or r.typ.kind == tkFloat or
               (expected != nil and expected.kind == tkFloat and op == opDiv and
                (l.typ.kind == tkUnknown or r.typ.kind == tkUnknown))
@@ -4604,7 +4635,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
     e.flush()
     e.line target.code & sym & r.code
   of opDivAssign:
-    let trueDiv = e.m.sourceLang in ["python", "javascript", "typescript"]
+    let trueDiv = e.m.sourceLang in ["python", "javascript", "typescript", "nim"]
     if trueDiv and not isF:
       e.note "`/=` on an int with true-division semantics kept as integer division"
     r = e.asPayload(r)
@@ -4776,7 +4807,7 @@ proc unpack(e: Emitter, targets: seq[XLangNode], rhs: XLangNode) =
       if rhs.kind == xnkTupleExpr and vals[i].kind != xnkIdentifier: e.exprStmt(vals[i])
     elif t.kind == xnkIdentifier and e.lookup(t.identName).isNone and
          not (e.inMember and e.cls.findField(t.identName) >= 0) and
-         t.identName notin e.m.consts and e.m.sourceLang in ["scala", "kotlin"]:
+         t.identName notin e.m.consts and e.m.sourceLang in ["scala", "kotlin", "nim"]:
       # a destructuring declaration (`val (a, b) = f()`): each name a new local
       e.localDecl(XLangNode(kind: xnkVarDecl, declName: t.identName, initializer: some(vals[i])))
     else:
@@ -6115,6 +6146,16 @@ proc writtenArgs(e: Emitter, call: XLangNode): seq[XLangNode] =
     elif c.kind == xnkMemberAccessExpr and c.memberExpr.kind == xnkIdentifier:
       key = c.memberExpr.identName & "_" & c.memberName
     if key.len > 0 and key in e.argMutators: result.add call.args[0].argOf
+  let c = call.callee
+  if e.m.sourceLang == "nim" and c != nil and c.kind == xnkMemberAccessExpr and
+     c.memberName in e.m.fns:
+    # `x.f(a)` is `f(x, a)`: the receiver is the first argument
+    let full = @[c.memberExpr] & call.args
+    for f in e.m.fns[c.memberName]:
+      if f.writeBack.len == 0: continue
+      let vals = bindArgs(f.params, full)
+      for i in f.writeBack:
+        if vals[i] != nil: result.add vals[i]
   for f in e.callees(call):
     if f.writeBack.len == 0: continue
     let vals = bindArgs(f.params, call.args)

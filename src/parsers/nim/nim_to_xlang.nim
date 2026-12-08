@@ -49,6 +49,8 @@ proc ifStmt(c, body: XLangNode, els: Option[XLangNode]): XLangNode =
   XLangNode(kind: xnkIfStmt, ifCondition: c, ifBody: body, elseBody: els)
 
 var src: string   # the file's text, for an unknown node's source
+var userProcs: HashSet[string]   # the file's own procs: `inc` may be one of them
+var refTypes: HashSet[string]    # the file's `ref object` types: references wherever they go
 
 proc unknown(n: PNode, why = ""): XLangNode =
   XLangNode(kind: xnkUnknown, unknownData: (if why.len > 0: why & ": " else: "") & $n.kind)
@@ -112,9 +114,22 @@ proc convType(n: PNode): XLangNode =
       for j in 0 ..< d.len - 2: ps.add convType(d[^2])
     XLangNode(kind: xnkFuncType, funcParams: ps,
               funcReturnType: if fp[0].isEmpty: none(XLangNode) else: some(convType(fp[0])))
-  of nkPar:
-    if n.len == 1: convType(n[0]) else: named("Any")
+  of nkPar, nkTupleConstr:
+    # `(int, int)`: a tuple type
+    if n.len == 1 and n.kind == nkPar: convType(n[0])
+    else:
+      var els: seq[XLangNode]
+      for c in n: els.add XLangNode(kind: xnkParameter, paramType: some(convType(c)))
+      XLangNode(kind: xnkTupleType, tupleTypeElements: els)
   else: named("Any")
+
+proc paramType(n: PNode): XLangNode =
+  ## A parameter's type: `var T`, and a `ref object` type, are references
+  ## (a pointer, which a target that copies values writes back through).
+  let t = convType(n)
+  if n.kind in {nkIdent, nkSym, nkAccQuoted} and name(n) in refTypes:
+    return XLangNode(kind: xnkPointerType, referentType: t)
+  t
 
 # =============================================================================
 # Expressions and statements
@@ -126,7 +141,6 @@ proc stmtsValue(n: PNode, sink: proc (v: XLangNode): XLangNode): seq[XLangNode]
 proc blockOf(n: PNode): XLangNode = blk(stmts(n))
 
 var tempCount = 0
-var userProcs: HashSet[string]   # the file's own procs: `inc` may be one of them
 proc fresh(base: string): string =
   inc tempCount
   base & $tempCount
@@ -531,7 +545,7 @@ proc params(fp: PNode): seq[XLangNode] =
     let d = fp[i]
     for j in 0 ..< d.len - 2:
       result.add XLangNode(kind: xnkParameter, paramName: name(d[j]),
-                           paramType: if d[^2].isEmpty: none(XLangNode) else: some(convType(d[^2])),
+                           paramType: if d[^2].isEmpty: none(XLangNode) else: some(paramType(d[^2])),
                            defaultValue: if d[^1].isEmpty: none(XLangNode) else: some(expr(d[^1])))
 
 proc genericParams(gp: PNode): seq[XLangNode] =
@@ -624,6 +638,9 @@ proc convertFile(root: PNode, file: string): XLangNode =
   for s in root:
     if s.kind in {nkProcDef, nkFuncDef} and name(s[namePos]) == "main": hasMain = true
     if s.kind in {nkProcDef, nkFuncDef, nkMethodDef}: userProcs.incl name(s[namePos])
+    if s.kind == nkTypeSection:
+      for d in s:
+        if d.kind == nkTypeDef and d[2].kind == nkRefTy: refTypes.incl name(d[0])
   for s in root:
     case s.kind
     of nkProcDef, nkFuncDef, nkMethodDef, nkIteratorDef:
