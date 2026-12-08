@@ -158,6 +158,36 @@ an exponential default value for a type that contains itself, a
 comment-only fn body, a promoted static taking a field's name, the typer's
 temporaries all sharing one name.
 
+## Stress tests: a challenging library per language
+
+Stage E proves a small library. These test at scale: a large, permissively
+licensed library from each language's awesome list, run as Heaps was.
+1. The front end converts it in directory mode (`src/parsers/README.md`).
+2. The XLang is validated.
+3. The XLang is transpiled as one project, so modules import each other.
+4. Each module goes through `tuck ch`.
+
+Failures are classified, the front end's and the emitter's bugs are fixed
+by class with a harness case each, and what Tuck cannot say is recorded.
+Translating a project as modules that import each other is a prerequisite:
+compiled one file at a time, a type from another file is a stub.
+
+| Lang | Library | Its list, section | License | What it stresses | Result |
+|---|---|---|---|---|---|
+| Go | expr (antonmedv/expr, now expr-lang/expr) | awesome-go, Embeddable Scripting Languages | MIT | lexer, checker, compiler, VM; interfaces, type switches | |
+| Rust | pulldown-cmark | awesome-rust, Markup language | MIT | lifetimes, iterators, enums with data, `Cow` | |
+| C# | Jint | awesome-dotnet, JavaScript Engines | BSD-2 | an interpreter: hierarchies, exceptions as control flow, structs | |
+| Java | jsoup | awesome-java, Web Crawling | MIT | tokenizer state machine (enums with methods), a node tree with parent links | |
+| Kotlin | kotlinx.collections.immutable | to confirm on kotlin.link | Apache-2 | persistent tries: generics, sealed classes, bit tricks | |
+| Python | networkx | awesome-python, Graphs and Networks | BSD-3 | dict-of-dicts graphs, generators, decorators, duck typing | |
+| PHP | Twig | awesome-php, Templating | BSD-3 | lexer, parser, compiler; interfaces, exceptions, arrays as maps | |
+| Scala | scala-parser-combinators | awesome-scala, Parsing | Apache-2 | implicits, by-name parameters, combinators (closures) | |
+| TypeScript | zod | awesome-typescript, Validation | MIT | class hierarchy, generics, closures, exceptions | |
+| Nim | pixie | awesome-nim, Images | MIT | fixed-width integers, byte buffers, object variants, templates | |
+| Crystal | markd | awesome-crystal, Markdown/Text Processors | MIT | block and inline parsers, regexes, linked nodes, `yield` | |
+| Haxe | Heaps (the user's pick), then hscript | (awesome-haxe not found) | MIT | a game engine: abstracts, shaders, `Dynamic` | 542/542 converted, 178/542 check alone (above) |
+| D | libdparse | to confirm on dlang-community/awesome-d | BSL-1.0 | templates, mixins, ranges | after the D front end |
+
 ## How a known gap is kept honest
 
 `expected/NAME.gap` holds what a translation prints while a gap is open;
