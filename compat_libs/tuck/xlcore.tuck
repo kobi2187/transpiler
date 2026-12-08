@@ -574,14 +574,15 @@ fn strZeros({n: int}) -> str:
 
 # Scientific when the leading digit's exponent is below `lo` or at least
 # `hi`. style 0 is .NET (`1E+17`, `1.25E-05`, `Infinity`), 1 Rust's Display
-# (`7`, `inf`), 2 Rust's Debug (`7.0`, `1e16`, `1.25e-5`).
+# (`7`, `inf`), 2 Rust's Debug (`7.0`, `1e16`, `1.25e-5`), 5 JavaScript's
+# (`7`, `1e+21`, `1.5e-7`, `Infinity`, and `-0` is `0`).
 fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
   let s = x.toStr
   if s == "nan" or s == "-nan":
     return "NaN"
   if s == "inf" or s == "-inf":
     var word = "inf"
-    if style == 0 or style == 4:
+    if style == 0 or style == 4 or style == 5:
       word = "Infinity"
     if style == 3:
       word = "Inf"
@@ -597,6 +598,8 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
   if n == 0:
     if style == 2 or style == 4:
       return sign + "0.0"
+    if style == 5:
+      return "0"
     return sign + "0"
   let e = f.fpPoint - 1
   if e < lo or e >= hi:
@@ -608,6 +611,9 @@ fn floatLayout({x: f64, lo: int, hi: int, style: int}) -> str:
     if style == 4:
       return sign + m + "E" + e.toStr
     let ea = if e < 0: 0 - e else: e
+    if style == 5:
+      let es = if e < 0: "-" else: "+"
+      return sign + m + "e" + es + ea.toStr
     if style == 0 or style == 3:
       let pad = if ea < 10: "0" else: ""
       let es = if e < 0: "-" else: "+"

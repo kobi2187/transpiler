@@ -251,6 +251,16 @@ class Converter {
       }
     }
     if (ts.isReturnStatement(n) && n.expression && fn) this.flow(this.fnSlot(fn), n.expression);
+    // `{x: 3}`: the property takes 3, both the literal's own and the one of
+    // the type it is written for (an interface's field)
+    if ((ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) &&
+        ts.isObjectLiteralExpression(n.parent)) {
+      const value = ts.isPropertyAssignment(n) ? n.initializer : n.name;
+      this.flow(this.slotOf(this.checker.getSymbolAtLocation(n.name)), value);
+      const ctx = this.checker.getContextualType(n.parent);
+      const prop = ctx?.getProperty(n.name.getText(this.sf));
+      if (prop) this.flow(this.slotOf(prop), value);
+    }
     if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
       const d = this.calleeDecl(n);
       const args = n.arguments ?? ts.factory.createNodeArray();
@@ -505,7 +515,7 @@ class Converter {
       if (this.isDeclaration(s)) {
         decls.push(...this.convertDeclaration(s));
       } else if (ts.isVariableStatement(s)) {
-        decls.push(...this.convertVariableStatement(s));
+        decls.push(...this.moduleVariables(s));
       } else if (ts.isImportDeclaration(s)) {
         decls.push({ kind: "xnkImport", importPath: (s.moduleSpecifier as ts.StringLiteral).text });
       } else if (ts.isExportDeclaration(s) || ts.isExportAssignment(s) || ts.isEmptyStatement(s)) {
@@ -554,7 +564,7 @@ class Converter {
       const inner: Node[] = [];
       for (const x of body) {
         if (this.isDeclaration(x)) inner.push(...this.convertDeclaration(x));
-        else if (ts.isVariableStatement(x)) inner.push(...this.convertVariableStatement(x));
+        else if (ts.isVariableStatement(x)) inner.push(...this.moduleVariables(x));
       }
       return [{ kind: "xnkNamespace", namespaceName: s.name.getText(this.sf), namespaceBody: inner }];
     }
@@ -780,6 +790,23 @@ class Converter {
     return this.varList(s.declarationList);
   }
 
+  /** A module-level `const f = (..) => ..`: a function, as JavaScript reads
+   *  it (a const is never rebound; only hoisting differs, which a const's
+   *  reader cannot see). Anything else at module level is a variable. */
+  private moduleVariables(s: ts.VariableStatement): Node[] {
+    const isConst = (s.declarationList.flags & ts.NodeFlags.Const) !== 0;
+    return s.declarationList.declarations.flatMap(d => {
+      const init = d.initializer ? this.strip(d.initializer) : undefined;
+      if (isConst && ts.isIdentifier(d.name) && init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+        const body = ts.isBlock(init.body) ? this.blockOf(init.body) : block([ret(this.expr(init.body))]);
+        return [{ kind: "xnkFuncDecl", funcName: d.name.text, params: this.params(init.parameters),
+                  returnType: this.returnType(init), body, isAsync: false, funcIsStatic: false,
+                  funcVisibility: "public", funcGenericParams: this.generics(init.typeParameters) }];
+      }
+      return this.varDecl(d, isConst);
+    });
+  }
+
   private varList(list: ts.VariableDeclarationList): Node[] {
     const isConst = (list.flags & ts.NodeFlags.Const) !== 0;
     return list.declarations.flatMap(d => this.varDecl(d, isConst));
@@ -788,7 +815,11 @@ class Converter {
   private varDecl(d: ts.VariableDeclaration, isConst: boolean): Node[] {
     const kind = isConst ? "xnkLetDecl" : "xnkVarDecl";
     if (ts.isIdentifier(d.name)) {
-      return [{ kind, declName: d.name.text, declType: this.declType(d.name),
+      // a lambda's own type is exact (its parameters' and result's slots); the
+      // checker's function type knows no slots
+      const init = d.initializer ? this.strip(d.initializer) : undefined;
+      const lam = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init));
+      return [{ kind, declName: d.name.text, declType: lam ? null : this.declType(d.name),
                 initializer: d.initializer ? this.expr(d.initializer) : null }];
     }
     if (!d.initializer) return [{ kind: "xnkUnknown", unknownData: d.getText(this.sf) }];
@@ -983,7 +1014,9 @@ class Converter {
       if (e.elements.some(ts.isSpreadElement)) return this.spreadArray(e);
       const t = this.checker.getTypeAtLocation(e);
       if (this.checker.isTupleType(t)) return { kind: "xnkTupleExpr", elements: e.elements.map(x => this.expr(x)) };
-      return { kind: "xnkSequenceLiteral", elements: e.elements.map(x => this.expr(x)), collectionType: this.typeOfNode(e) };
+      // a TypeScript literal writes no type of its own: the place it goes
+      // types it (a declaration's int or double elements)
+      return { kind: "xnkSequenceLiteral", elements: e.elements.map(x => this.expr(x)), collectionType: null };
     }
     if (ts.isObjectLiteralExpression(e)) return this.objectLiteral(e);
     if (ts.isTypeOfExpression(e)) {
@@ -1000,11 +1033,10 @@ class Converter {
   /** `[...a, x, ...b]`: `a.concat([x], b)`, as JavaScript's `concat`
    *  flattens arrays one level; a run of plain elements is one array. */
   private spreadArray(e: ts.ArrayLiteralExpression): Node {
-    const type = this.typeOfNode(e);
     const parts: Node[] = [];
     let run: Node[] = [];
     const flush = () => {
-      if (run.length > 0) parts.push({ kind: "xnkSequenceLiteral", elements: run, collectionType: type });
+      if (run.length > 0) parts.push({ kind: "xnkSequenceLiteral", elements: run, collectionType: null });
       run = [];
     };
     for (const el of e.elements) {

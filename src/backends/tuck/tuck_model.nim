@@ -377,10 +377,11 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if short in MapNames and args.len == 0:
     return mapOf(tUnknown, tUnknown)   # Java's diamond `new HashMap<>()`: from its use
   if short in OptNames and args.len > 0:
-    # Rust's and Scala's Option is a value that may be absent, read only through a
+    # Rust's and Scala's Option (TypeScript's `T | null`) is a value that may
+    # be absent, read only through a
     # match, `?` or its methods: Tuck's `T?`. Elsewhere nullability is not
     # modelled (see README).
-    if m.sourceLang in ["rust", "scala"] and short == "Option":
+    if m.sourceLang in ["rust", "scala", "typescript"] and short == "Option":
       return optOf(m.mapType(args[0]))
     return m.mapType(args[0])
   if name in m.aliases and name notin m.resolvingAliases and
@@ -1442,6 +1443,17 @@ proc promoteStatics*(m: Model, written: HashSet[string]) =
 proc sameSignature(a, b: FnInfo): bool =
   a.src == b.src and a.params.len == b.params.len
 
+proc callsSuper(ti: TypeInfo, name: string): bool =
+  ## Whether a method of `ti`'s own calls `super.name(...)`.
+  for f in ti.methods:
+    if f.body.isNil: continue
+    var found = false
+    walkAll(f.body, proc (k: XLangNode) =
+      if k.kind == xnkMemberAccessExpr and k.memberName == name and
+         k.memberExpr != nil and k.memberExpr.kind == xnkBaseExpr: found = true)
+    if found: return true
+  false
+
 proc hasDefaultBody(f: FnInfo): bool =
   ## An interface method with a body of its own, not an abstract signature.
   f.node != nil and f.node.kind == xnkMethodDecl and not f.node.methodIsAbstract and
@@ -1476,6 +1488,13 @@ proc flatten(m: Model, ti: TypeInfo, depth = 0) =
           for own in ti.methods:
             if own.sameSignature(bm): overridden = true
           if not overridden: inheritedMethods.add bm.copyFn(ti)
+          elif bm.body != nil and bm.body.kind == xnkBlockStmt and bm.body.blockBody.len > 0 and
+               not (bm.node != nil and bm.node.kind == xnkMethodDecl and bm.node.methodIsAbstract) and
+               not bm.src.startsWith("super.") and ti.callsSuper(bm.src):
+            # kept for `super.m()`, which runs the base's body on this object
+            let sup = bm.copyFn(ti)
+            sup.src = "super." & bm.src   # named by assignNames, as `superLabel`
+            inheritedMethods.add sup
         for i in b.ifaces:
           if i notin ti.ifaces: ti.ifaces.add i
     of tyInterface:

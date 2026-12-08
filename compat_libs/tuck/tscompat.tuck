@@ -1,0 +1,13 @@
+# tscompat.tuck: TypeScript's (JavaScript's) standard library, as far as a
+# translated TypeScript program needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are JavaScript's.
+
+import xlcore
+
+# `String(x)` of a number: its shortest digits, an exponent from 1e21 and
+# below 1e-6 (`1e+21`, `1.5e-7`), no `.0` on an integral value, and `-0` is
+# `0`
+fn jsNumStr({x: f64}) -> str:
+  return {x: x, lo: -6, hi: 21, style: 5} floatLayout

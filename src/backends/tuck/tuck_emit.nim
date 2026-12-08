@@ -510,6 +510,7 @@ proc compatModulesOf(lang: string): seq[string] =
   of "csharp": @["cscompat"]
   of "rust": @["rscompat"]
   of "php": @["phpcompat"]
+  of "typescript": @["tscompat"]
   else: @[]
 
 proc kindNames(lang: string, t: TType): seq[string] =
@@ -1275,6 +1276,8 @@ proc toStr(e: Emitter, x: Ex): Ex =
     # (`false` is "", an absent `strpos` result too)
     let c = e.compatCall(@["php_strval"], @[x])
     if c.isSome: return c.get
+  if e.m.sourceLang == "typescript" and x.typ.kind == tkFloat:
+    return e.libCall("jsNumStr", @[x], tStr)   # `7`, `0.1`, `1e+21`
   if e.m.sourceLang == "csharp":
     # .NET's layout: `7` and `1E+20` for doubles, `True` for bools
     if x.typ.kind == tkFloat: return e.libCall("csFloatStr", @[x], tStr)
@@ -3226,9 +3229,11 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     let name = callee.memberName
     # base(...).m / super.m: the base class's member, flattened into ours
     if base.kind == xnkBaseExpr and e.inMember:
-      let f = e.pickByTypes(e.cls.findMethods(name), args)
+      # the base's body: kept as `super.m` where this class overrides it, the
+      # inherited copy otherwise
+      var f = e.pickByTypes(e.cls.findMethods("super." & name), args)
+      if f.isNil: f = e.pickByTypes(e.cls.findMethods(name), args)
       if f != nil:
-        e.note "call to base `" & name & "` resolved to " & e.cls.src & "'s own"
         return e.callMethod(ex("self", e.selfType), f, args, expected)
     # a static, or a library call through a class or package name
     let ti = e.isTypeName(base)
@@ -3599,12 +3604,15 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       return (if it.wraps(op): e.wrapTo(res, it) else: res)
     ex(e.asOperand(l, prec, false).code & sym & e.asOperand(r, prec, true).code, t, fBin, prec)
   of opPow:
-    # int ** int is an int in Python and PHP (a non-negative exponent)
+    # int ** int is an int in Python and PHP (a non-negative exponent); in
+    # TypeScript a double, integral while the exponent is a non-negative
+    # literal (`2 ** 10`), as the TypeScript front end infers it
     let saved = e.mark
     let lt = e.expr(n.binaryLeft).typ
     let rt = e.expr(n.binaryRight).typ
     e.rewind saved
-    if lt.kind == tkInt and rt.kind == tkInt and e.m.sourceLang in ["python", "php"]:
+    if lt.kind == tkInt and rt.kind == tkInt and (e.m.sourceLang in ["python", "php"] or
+       (e.m.sourceLang == "typescript" and n.binaryRight.kind == xnkIntLit)):
       let a = e.m.foldGoInt(n.binaryLeft)
       let b = e.m.foldGoInt(n.binaryRight)
       if a.isSome and b.isSome and abs(a.get) >= 2 and
@@ -4222,7 +4230,19 @@ proc nullCoalesce(e: Emitter, a, b: XLangNode, expected: TType): Ex =
   ## `a ?? b`. With `null` read as a type's zero value, a plain value is
   ## `if a == zero: b else: a` (`a` evaluated once); an object or other
   ## value that Tuck never leaves absent is just `a`.
-  let x = e.expr(a, expected)
+  let x = e.expr(a, if expected != nil and expected.kind != tkOpt: optOf(expected) else: expected)
+  if x.typ.kind == tkOpt:
+    # a `T?` (TypeScript's `T | null`, Kotlin's `T?`): its value, else `b`,
+    # which is read only when `a` is absent
+    let o = e.named(x)
+    let t = x.typ.elem
+    let res = e.temp("coalesced")
+    e.flush()
+    e.pre.add "var " & res & " = " & e.asPayload(e.defaultValue(t)).code
+    let (inner, vb) = e.nested(proc (): Ex = e.asPayload(e.coerce(e.expr(b, t), t)))
+    e.preBlock("if " & o.code & ".ok:", @[res & " = " & o.code & ".value"])
+    e.preBlock("else:", inner & @[res & " = " & vb.code])
+    return ex(res, t)
   if x.typ.kind notin {tkInt, tkFloat, tkStr, tkBool}:
     e.note "`a ?? b` read as `a`: Tuck values are never absent"
     return x
@@ -4780,6 +4800,7 @@ proc exprStmt(e: Emitter, n: XLangNode) =
           return
       let saved = e.mark
       let x = e.assignTarget(n.unaryOperand)
+      if e.unwritable(x, n.unaryOperand): return
       if e.m.sourceLang == "go" and x.typ.kind == tkInt and
          (x.typ.wraps(opAdd) or x.typ.u64Op(opAdd).len > 0):
         # `b++` on a byte wraps at 256
@@ -6197,6 +6218,44 @@ proc computeMutated(e: Emitter, body: XLangNode): HashSet[string] =
 
 proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut
 
+proc ctorInit(e: Emitter, f: FnInfo, init: XLangNode, depth = 0)
+
+proc chainedCtor(e: Emitter, f: FnInfo, init: XLangNode, depth: int) =
+  ## `super(a, b)`, `base(a, b)`, `this(a, b)`: the constructor it names
+  ## does its work on this same `self` (a derived object carries every base
+  ## field): its parameters bound to the arguments, its own chained call,
+  ## then its body.
+  let target = if init.kind == xnkBaseCall: f.owner.parent else: f.owner
+  var cands: seq[FnInfo]
+  if target != nil:
+    for c in target.ctors:
+      if c != f: cands.add c
+  let c = if cands.len > 0: e.pickByTypes(cands, init.arguments) else: nil
+  if c.isNil or depth > 16:
+    if init.arguments.len > 0 or target.isNil:
+      e.note "constructor chaining (`base(...)`/`this(...)`) to no constructor of this file not translated"
+      e.line "# untranslated: constructor chaining"
+    return
+  let body = if c.body.isNil: XLangNode(kind: xnkBlockStmt) else: c.body
+  let written = e.computeMutated(body)
+  e.pushScope()
+  for i, p in c.params:
+    let arg = if i < init.arguments.len: init.arguments[i].argOf
+              elif p.default != nil: p.default
+              else: nil
+    if arg.isNil: continue
+    let v = e.asPayload(e.coerce(e.expr(arg, p.typ), p.typ))
+    e.flush()
+    let nm = e.declare(p.src, p.typ)
+    e.line (if p.src in written: "var " else: "let ") & nm & " = " & v.code
+  for sub in c.initializers: e.ctorInit(c, sub, depth + 1)
+  e.emitStmts(body)
+  e.popScope()
+
+proc ctorInit(e: Emitter, f: FnInfo, init: XLangNode, depth = 0) =
+  if init.kind in {xnkBaseCall, xnkThisCall}: e.chainedCtor(f, init, depth)
+  else: e.stmt(init)
+
 proc emitFnBody(e: Emitter, f: FnInfo): FnOut =
   ## A generic fn's instance is emitted with its type parameters bound, so
   ## the types inside its body are concrete.
@@ -6257,12 +6316,7 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
       let parts = e.fieldValues(ti)
       e.flush()
       e.line "var self = {" & parts.join(", ") & "} " & ti.name
-    for init in f.initializers:
-      if init.kind in {xnkBaseCall, xnkThisCall}:
-        e.note "constructor chaining (`base(...)`/`this(...)`) not translated"
-        e.line "# untranslated: constructor chaining"
-      else:
-        e.stmt(init)
+    for init in f.initializers: e.ctorInit(f, init)
   e.emitStmts(body)
   if f.writeBack.len > 0 and f.origRet.kind == tkVoid and
      (body.blockBody.len == 0 or body.blockBody[^1].kind != xnkReturnStmt):

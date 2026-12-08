@@ -103,6 +103,12 @@ Filled in at stage C, per language: the std calls left pending.
   mutable static (`object O { var n = 0 }`) has no translation, Tuck's only
   module state being an actor's.
 
+- **TypeScript**: none yet in the probes beyond what the backend already
+  maps (`console.log`, `push`, `length`). Language-level parts written at
+  stage C: JavaScript's number text (`tscompat.jsNumStr`, `floatLayout`
+  style 5), `??` on a `T | null`, `2 ** 10` as an int. Tuck's gaps met: a
+  mutable static, and a closure that captures a local (Tuck has none).
+
 ## How a known gap is kept honest
 
 `expected/NAME.gap` holds what a translation prints while a gap is open;
@@ -116,7 +122,7 @@ own output.
 | Lang | A Build | B Schema | C Probe | D Library mapping | E Library |
 |---|---|---|---|---|---|
 | Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | done: `scprobe` matches Scala's output; `scconstructs` checks, builds, and differs by two known gaps (`.gap`) | | |
-| TypeScript | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on the front end's own source, unknown nodes only for regex literals and call spreads | | | |
+| TypeScript | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on the front end's own source, unknown nodes only for regex literals and call spreads | done: `tsprobe` matches tsx's output; `tsconstructs` differs only by the mutable static (`.gap`) | | |
 | Nim | | | | | |
 | Crystal | | | | | |
 | Haxe | | | | | |
