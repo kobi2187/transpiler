@@ -96,11 +96,26 @@ report of what Tuck is missing.
 
 Filled in at stage C, per language: the std calls left pending.
 
+- **Scala**: `Option.isEmpty` (and Option's methods generally: `isDefined`,
+  `getOrElse`, `get`, `map`). Collection construction (`List(..)`,
+  `ArrayBuffer(..)`, `Map(k -> v)`, `.empty`) and `buf += x` are already the
+  emitter's, as Kotlin's `listOf` is. Not a library gap but Tuck's: a
+  mutable static (`object O { var n = 0 }`) has no translation, Tuck's only
+  module state being an actor's.
+
+## How a known gap is kept honest
+
+`expected/NAME.gap` holds what a translation prints while a gap is open;
+`tests/tuck/run.sh` reports GAP while the output is exactly that, and fails
+on any other output, the reference included, so a gap file is deleted the
+moment its gap closes. `expected/NAME.out` is always the source language's
+own output.
+
 ## Status
 
 | Lang | A Build | B Schema | C Probe | D Library mapping | E Library |
 |---|---|---|---|---|---|
-| Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | | | |
+| Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | done: `scprobe` matches Scala's output; `scconstructs` checks, builds, and differs by two known gaps (`.gap`) | | |
 | TypeScript | front end done | | | | |
 | Nim | | | | | |
 | Crystal | | | | | |

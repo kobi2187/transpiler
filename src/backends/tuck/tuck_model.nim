@@ -377,10 +377,10 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if short in MapNames and args.len == 0:
     return mapOf(tUnknown, tUnknown)   # Java's diamond `new HashMap<>()`: from its use
   if short in OptNames and args.len > 0:
-    # Rust's Option is a value that may be absent, read only through a
+    # Rust's and Scala's Option is a value that may be absent, read only through a
     # match, `?` or its methods: Tuck's `T?`. Elsewhere nullability is not
     # modelled (see README).
-    if m.sourceLang == "rust" and short == "Option":
+    if m.sourceLang in ["rust", "scala"] and short == "Option":
       return optOf(m.mapType(args[0]))
     return m.mapType(args[0])
   if name in m.aliases and name notin m.resolvingAliases and
@@ -675,7 +675,7 @@ proc isConstLiteral(n: XLangNode): bool =
       n.binaryRight.isConstLiteral
   else: false
 
-proc literalType(n: XLangNode): TType =
+proc literalType*(n: XLangNode): TType =
   if n.isNil: return tUnknown
   case n.kind
   of xnkIntLit: tInt
@@ -1442,6 +1442,11 @@ proc promoteStatics*(m: Model, written: HashSet[string]) =
 proc sameSignature(a, b: FnInfo): bool =
   a.src == b.src and a.params.len == b.params.len
 
+proc hasDefaultBody(f: FnInfo): bool =
+  ## An interface method with a body of its own, not an abstract signature.
+  f.node != nil and f.node.kind == xnkMethodDecl and not f.node.methodIsAbstract and
+    f.body != nil and f.body.kind == xnkBlockStmt and f.body.blockBody.len > 0
+
 proc copyFn(f: FnInfo, owner: TypeInfo): FnInfo =
   result = FnInfo(src: f.src, name: f.name, kind: f.kind, owner: owner,
                   params: f.params, ret: f.ret, body: f.body,
@@ -1482,6 +1487,15 @@ proc flatten(m: Model, ti: TypeInfo, depth = 0) =
           if not dup: inheritedMethods.add bm.copyFn(ti)
       elif b notin ti.ifaces:
         ti.ifaces.add b
+      if ti.kind == tyObject:
+        # a default method (a Scala trait's `def name = "shape"`, a Java
+        # `default`): the object's own, unless it overrides it
+        for bm in b.methods:
+          if not bm.hasDefaultBody: continue
+          var overridden = false
+          for own in ti.methods & inheritedMethods:
+            if own.sameSignature(bm): overridden = true
+          if not overridden: inheritedMethods.add bm.copyFn(ti)
     of tyEnum, tySum: discard
   ti.fields = inheritedFields & ti.fields
   ti.methods = inheritedMethods & ti.methods

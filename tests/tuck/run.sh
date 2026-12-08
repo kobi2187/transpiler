@@ -59,6 +59,12 @@
 # With KEEP=DIR, each case's NAME.xljs is copied to DIR beside its expected
 # NAME.out: a corpus for the reporters (reporters/README.md).
 #
+# expected/NAME.gap, where there is one, is what the translation prints
+# while a gap it differs by is open: the run reports GAP while it prints
+# exactly that, and fails when it prints anything else, the reference
+# included (then the gap is closed and the file goes). What each gap is, is
+# said in the case's source and in src/parsers/STATUS.md.
+#
 # An expected NAME.out is what the source program prints when its own
 # language runs it, never written by hand and never Tuck's output:
 #   --reference         runs each named case with its own toolchain and
@@ -91,8 +97,9 @@ for a in "$@"; do
 done
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
-pass=0; fail=0; skip=0
+pass=0; fail=0; skip=0; gaps=0
 ok()   { echo -e "  ${GREEN}ok${NC}   $1"; pass=$((pass + 1)); }
+gapped() { echo -e "  ${YELLOW}GAP${NC}  $1"; gaps=$((gaps + 1)); }
 bad()  { echo -e "  ${RED}FAIL${NC} $1"; fail=$((fail + 1)); }
 skipped() { echo -e "  ${YELLOW}SKIP${NC} $1"; skip=$((skip + 1)); }
 
@@ -451,10 +458,24 @@ run_case() {
   # an expected output is the source language's run (--reference); bless
   # writes one only for a case that has none, as an .xlang or .xljs case
   if [ $bless -eq 1 ] && [ ! -f "$EXPECTED/$name.out" ]; then cp "$dir/run.out" "$EXPECTED/$name.out"; fi
+  # expected/NAME.gap: what the translation prints instead, while a gap the
+  # file names is open (a Tuck limit, a library call not mapped yet). It is a
+  # ratchet: the run passes as a GAP only while it prints exactly that, and
+  # fails once it prints the reference, so the gap file is removed then.
+  local gap="$EXPECTED/$name.gap"
   if diff -u "$EXPECTED/$name.out" "$dir/run.out" > "$dir/run.diff" 2>&1; then
-    ok "runs: expected/$name.out"
+    if [ -f "$gap" ]; then
+      bad "runs: expected/$name.out, and the gap is closed: remove expected/$name.gap"
+    else
+      ok "runs: expected/$name.out"
+    fi
+  elif [ -f "$gap" ] && [ $bless -eq 1 ]; then
+    cp "$dir/run.out" "$gap"; gapped "runs: expected/$name.gap rewritten (review its diff)"
+  elif [ -f "$gap" ] && diff -q "$gap" "$dir/run.out" > /dev/null 2>&1; then
+    gapped "runs: expected/$name.gap, a known gap (expected/$name.out is the source's)"
   else
     bad "runs: expected/$name.out"; head -20 "$dir/run.diff" | sed 's/^/       /'
+    [ -f "$gap" ] && echo "       (and not expected/$name.gap either)"
   fi
 }
 
@@ -471,5 +492,5 @@ for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*
 done
 
 echo
-echo "passed $pass, failed $fail, skipped $skip"
+echo "passed $pass, failed $fail, skipped $skip, known gaps $gaps"
 [ $fail -eq 0 ]

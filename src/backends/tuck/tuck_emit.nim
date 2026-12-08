@@ -88,6 +88,8 @@ type
     mutated: HashSet[string]
     mutators: HashSet[string]
     chainers: HashSet[string]   ## of them, those whose value is the receiver
+    declHints: Table[string, TType]   ## a bare declaration's type, from what it is assigned
+    heldBind: string   ## a binding pattern's name, for the class test it wraps
     argMutators: HashSet[string]   ## compat fns that change their first argument
                                    ## (`php_sort`, `sort_Ints`)
     loopDepth: int
@@ -103,7 +105,13 @@ type
 const
   CompPush = " push"   ## the call a comprehension's loop makes per value
   ChoiceSet = " choose"   ## the call a value-producing branch ends in
-  JvmLangs = ["java", "kotlin"]   ## whose std is Java's (jvMethod, jvQualifiedCall)
+  JvmLangs = ["java", "kotlin", "scala"]   ## whose std is Java's (jvMethod, jvQualifiedCall):
+                                           ## Scala's String is java.lang.String
+  ScalaSeqBuilders = ["List", "Vector", "Seq", "IndexedSeq", "Array", "ArrayBuffer",
+                      "ListBuffer", "Buffer", "Iterable", "LazyList"]
+  ScalaSetBuilders = ["Set", "HashSet", "LinkedHashSet"]
+  ScalaSortedSetBuilders = ["SortedSet", "TreeSet"]
+  ScalaMapBuilders = ["Map", "HashMap", "LinkedHashMap", "TreeMap", "SortedMap"]
   KtListBuilders = ["listOf", "mutableListOf", "arrayListOf", "arrayOf", "intArrayOf",
                     "longArrayOf", "doubleArrayOf", "floatArrayOf", "booleanArrayOf",
                     "charArrayOf", "shortArrayOf", "byteArrayOf", "emptyList",
@@ -497,7 +505,7 @@ proc compatModulesOf(lang: string): seq[string] =
   case lang
   of "python": @["pycompat"]
   of "kotlin": @["ktcompat", "javacompat"]
-  of "java": @["javacompat"]
+  of "java", "scala": @["javacompat"]
   of "go": @["gocompat"]
   of "csharp": @["cscompat"]
   of "rust": @["rscompat"]
@@ -542,7 +550,7 @@ proc kindNames(lang: string, t: TType): seq[string] =
     of tkFloat: @["f64"]
     of tkBool: @["bool"]
     else: @[]
-  of "java":
+  of "java", "scala":
     case t.kind
     of tkStr: (if t.name == "char": @["Character"] else: @["String", "StringBuilder"])
     of tkSeq:
@@ -3017,12 +3025,61 @@ proc ctorName(callee: XLangNode): string =
   result = dottedName(callee)
   if result.len == 0: result = baseNameOf(callee)
 
+proc scalaBuilder(e: Emitter, callee: XLangNode): string =
+  ## `List`, `mutable.ArrayBuffer`, `Map`: a Scala collection built from its
+  ## elements (`List(1, 2)`) or empty (`List.empty`, `ArrayBuffer()`). "" when
+  ## `callee` names a value or a type of this file instead.
+  if e.m.sourceLang != "scala": return ""
+  let dn = dottedName(callee)
+  if dn.len == 0: return ""
+  let parts = dn.split('.')
+  let last = parts[^1]
+  if last notin ScalaSeqBuilders and last notin ScalaSetBuilders and
+     last notin ScalaSortedSetBuilders and last notin ScalaMapBuilders: return ""
+  if e.lookup(parts[0]).isSome or last in e.m.types: return ""
+  if parts.len > 1 and parts[0] notin ["mutable", "immutable", "collection", "scala"]: return ""
+  last
+
+proc scalaCollection(e: Emitter, kind: string, args: seq[XLangNode], expected: TType): Ex =
+  ## A Scala collection from its elements: a list; a set holds each value
+  ## once (a sorted one in order); a map from `k -> v` pairs.
+  if kind in ScalaMapBuilders:
+    var entries: seq[XLangNode]
+    for a in args:
+      let p = a.argOf
+      if p.kind != xnkTupleExpr or p.elements.len != 2:
+        return e.hole("`" & kind & "(...)` of something other than `k -> v` pairs", expected)
+      entries.add XLangNode(kind: xnkDictEntry, key: p.elements[0], value: p.elements[1])
+    return e.mapLiteral(XLangNode(kind: xnkMapLiteral, entries: entries), expected)
+  var elems: seq[XLangNode]
+  for a in args: elems.add a.argOf
+  var x = e.listLiteral(elems, expected)
+  if kind in ScalaSetBuilders or kind in ScalaSortedSetBuilders:
+    x.typ = seqOf(x.typ.elem)
+    x.typ.name = if kind in ScalaSortedSetBuilders: "sortedset" else: "set"
+    if elems.len > 1:
+      x = e.libCall(if kind in ScalaSortedSetBuilders: "seqSorted" else: "seqUnique", @[x], x.typ)
+      if kind in ScalaSortedSetBuilders:
+        x = e.libCall("seqUnique", @[x], x.typ)
+  x
+
 proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
   # what a pending fn standing in for this call returns: nothing for a
   # statement, a value (typed from use, else guessed) for anything else
   let stubRet = if expected.isNil and not isStmt: tUnknown else: expected
   let callee = n.callee
   let args = n.args
+  if e.m.sourceLang == "scala":
+    let b = e.scalaBuilder(callee)
+    if b.len > 0: return e.scalaCollection(b, args, expected)
+    if args.len == 0 and callee.kind == xnkMemberAccessExpr and callee.memberName == "empty" and
+       e.scalaBuilder(callee.memberExpr).len > 0:
+      # `List.empty`, `Map.empty`: what the place wants, empty
+      let b = e.scalaBuilder(callee.memberExpr)
+      var t = expected
+      if t.isNil or t.kind notin {tkSeq, tkMap}:
+        t = if b in ScalaMapBuilders: mapOf(tUnknown, tUnknown) else: seqOf(tUnknown)
+      return e.defaultValue(t)
   if e.m.sourceLang == "java" and args.len == 0 and callee.kind == xnkMemberAccessExpr and
      callee.memberName == "next" and callee.memberExpr.kind == xnkCallExpr and
      callee.memberExpr.args.len == 0 and
@@ -3039,9 +3096,10 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       return e.hole("`" & sumTi.variants[vi].src & "(...)` where nothing says which " &
                     sumTi.src & " it builds", expected)
     return e.variantValue(sumTi, vi, args)
-  if e.m.sourceLang == "rust" and args.len == 1 and callee.kind == xnkIdentifier and
+  if e.m.sourceLang in ["rust", "scala"] and args.len == 1 and callee.kind == xnkIdentifier and
      callee.identName == "Some":
-    # Rust's `Some(x)`: a plain value is a present `T?` wherever one is wanted
+    # Rust's and Scala's `Some(x)`: a plain value is a present `T?` wherever
+    # one is wanted
     let inner = if expected != nil and expected.kind == tkOpt: expected.elem else: nil
     var x = e.expr(args[0].argOf, inner)
     if inner != nil and inner.isKnown: x = e.coerce(x, inner)
@@ -3366,15 +3424,22 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     of "math.pi": return ex("3.141592653589793", tFloat)
     of "math.e": return ex("2.718281828459045", tFloat)
     else: discard
+  let beforeRecv = e.mark
   let recv = e.expr(base)
   if recv.typ.kind == tkRecord:
     for f in recv.typ.fields:
-      if f.name == name:
-        return ex(e.asReceiver(recv).code & "." & name, f.typ, fChain)
+      # a tuple's element by its index (Rust's `.0`, Scala's `._1`), as Tuck names it
+      if f.name == name or (name.len > 0 and name.allCharsInSet(Digits) and f.name == "v" & name):
+        return ex(e.asReceiver(recv).code & "." & f.name, f.typ, fChain)
   let rti = e.m.userType(recv.typ)
   if rti != nil:
     let f = e.fieldRef(rti, e.asReceiver(recv), name)
     if f.isSome: return f.get
+  if e.m.sourceLang == "scala" and n.memberName.len > 0 and n.memberName[0] notin {'0'..'9'}:
+    # Scala's uniform access: what is not a field is a method called with
+    # no arguments (`s.area`, `xs.length`)
+    e.rewind beforeRecv
+    return e.call(XLangNode(kind: xnkCallExpr, callee: n, args: @[]), expected)
   if name in LenNames and recv.typ.kind in {tkSeq, tkStr}:
     if recv.typ.kind == tkSeq: e.useImport "seq"
     return ex(e.asReceiver(recv).code & ".len", tInt, fChain)
@@ -3781,12 +3846,36 @@ proc denseElements(e: Emitter, elems: seq[XLangNode], expected: TType): seq[XLan
   if size.isSome:
     while result.len < int(size.get): result.add nil
 
+proc commonInterface(e: Emitter, elems: seq[XLangNode]): TType =
+  ## Elements of different classes (Scala's `List(Rect(..), Circle(..))`):
+  ## the interface every one of them satisfies, which the list holds; nil
+  ## when they are one class, or not all objects, or share none.
+  var objs: seq[TypeInfo]
+  let saved = e.mark
+  for el in elems:
+    if el.isNil: return nil
+    let ti = e.m.userType(e.expr(el).typ)
+    if ti.isNil or ti.kind != tyObject:
+      e.rewind saved
+      return nil
+    if ti notin objs: objs.add ti
+  e.rewind saved
+  if objs.len < 2: return nil
+  for iface in objs[0].ifaces:
+    var all = true
+    for o in objs[1 .. ^1]:
+      if iface notin o.ifaces: all = false
+    if all: return named(iface.name)
+  nil
+
 proc listLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
   let elems = e.denseElements(elems, expected)
   if elems.len == 0:
     return Ex(code: "[]", typ: if expected != nil and expected.kind == tkSeq: expected
                               else: seqOf(tUnknown), form: fEmptyList)
-  let elemT = if expected != nil and expected.kind == tkSeq: expected.elem else: nil
+  var elemT = if expected != nil and expected.kind == tkSeq: expected.elem else: nil
+  if elemT.isNil:
+    elemT = e.commonInterface(elems)
   var parts: seq[string]
   var t: TType = elemT
   for el in elems:
@@ -3917,6 +4006,25 @@ proc writesAny(e: Emitter, n: XLangNode, names: seq[string]): bool =
     else: discard)
   found
 
+proc lambdaRet(e: Emitter, n: XLangNode, params: seq[ParamInfo], expected: TType): TType =
+  ## A lambda's result type: as declared, else as the place it goes wants,
+  ## else, for an expression lambda nothing types (Scala's `(x: Int) => x * 2`),
+  ## its value's, read with its parameters in scope. Void when nothing says.
+  if n.lambdaReturnType.isSome: return e.m.mapType(n.lambdaReturnType.get)
+  if expected != nil and expected.kind == tkFn: return expected.elem
+  result = tVoid
+  let body = n.lambdaBody
+  if body.isNil or body.kind in {xnkBlockStmt, xnkAsgn}: return
+  for p in params:
+    if not p.typ.isKnown: return
+  e.pushScope()
+  for p in params: discard e.declare(p.src, p.typ)
+  let saved = e.mark
+  let t = e.expr(body).typ
+  e.rewind saved
+  e.popScope()
+  if t.isKnown: result = t
+
 proc liftLambda(e: Emitter, n: XLangNode, expected: TType, base: string,
                 caps: seq[string]): FnInfo =
   ## Lambda `n` as a module-level fn: its own parameters, then one per
@@ -3930,9 +4038,7 @@ proc liftLambda(e: Emitter, n: XLangNode, expected: TType, base: string,
   for c in caps:
     let local = e.lookup(c).get
     params.add ParamInfo(src: c, name: names.fresh(valueName(c)), typ: local.typ)
-  let ret = if n.lambdaReturnType.isSome: e.m.mapType(n.lambdaReturnType.get)
-            elif expected != nil and expected.kind == tkFn: expected.elem
-            else: tVoid
+  let ret = e.lambdaRet(n, params, expected)
   var body = n.lambdaBody
   if body != nil and body.kind != xnkBlockStmt:
     # an expression lambda: its value is its result
@@ -4033,9 +4139,7 @@ proc lambda(e: Emitter, n: XLangNode, expected: TType): Ex =
   if expected != nil and expected.kind == tkFn and expected.fields.len == params.len:
     for i in 0 ..< params.len:
       if not params[i].typ.isKnown: params[i].typ = expected.fields[i].typ
-  var ret = if n.lambdaReturnType.isSome: e.m.mapType(n.lambdaReturnType.get)
-            elif expected != nil and expected.kind == tkFn: expected.elem
-            else: tVoid
+  let ret = e.lambdaRet(n, params, expected)
   var body = n.lambdaBody
   if body != nil and body.kind != xnkBlockStmt:
     # an expression lambda: its value is its result
@@ -4278,6 +4382,17 @@ proc rootName(n: XLangNode): string =
     else: return ""
   ""
 
+proc unwritable(e: Emitter, target: Ex, lhs: XLangNode): bool =
+  ## A write to what is not a place here: a stub standing in for a value
+  ## this file does not define, such as a mutable static (Tuck's only module
+  ## state is an actor's). Said, and left out: assigning to a call is no Tuck.
+  if target.form != fCall: return false
+  let what = dottedName(lhs)
+  e.note "a write to `" & (if what.len > 0: what else: "a value") & "`, which is no place in Tuck, left out"
+  e.flush()
+  e.line "# untranslated: write to " & (if what.len > 0: what else: "a value")
+  true
+
 proc assignTarget(e: Emitter, lhs: XLangNode): Ex =
   ## An assignable place. A computed property cannot be one; the caller has
   ## already turned `obj.P = v` into a setter call.
@@ -4340,6 +4455,7 @@ proc assign(e: Emitter, lhs, rhs: XLangNode) =
     return
   # `xs[i].f = v` on a Seq element works; `obj.f = v` on a let is made a var
   let target = e.assignTarget(lhs)
+  if e.unwritable(target, lhs): return
   var v = e.coerce(e.expr(rhs, target.typ), target.typ)
   if v.form == fEmptyList: v.form = fAtom
   if lhs.kind == xnkIndexExpr and v.typ.kind == tkStr and v.form in {fAtom, fChain} and
@@ -4369,6 +4485,23 @@ proc bindTemp(e: Emitter, x: Ex): XLangNode =
 
 proc compoundAssign(e: Emitter, n: XLangNode) =
   let op = n.binaryOp
+  if e.m.sourceLang == "scala" and op in {opAddAssign, opSubAssign}:
+    # a buffer's or set's `+=` adds an element, `-=` removes one
+    let saved = e.mark
+    let xs = e.assignTarget(n.binaryLeft)
+    if xs.typ.kind == tkSeq:
+      let v = e.coerce(e.expr(n.binaryRight, xs.typ.elem), xs.typ.elem)
+      let fn = if op == opSubAssign: "seqRemove"
+               elif xs.typ.name == "set": "seqAddUnique"
+               elif xs.typ.name == "sortedset": "seqAddSorted"
+               else: ""
+      e.useImport "seq"
+      let c = if fn.len > 0: e.libCall(fn, @[xs, v], xs.typ)
+              else: ex(e.asReceiver(xs).code & ".push {value: " & e.pushValue(v).code & "}", xs.typ, fCall)
+      e.flush()
+      e.line xs.code & " = " & c.code
+      return
+    e.rewind saved
   if e.m.sourceLang == "rust":
     # `*m.entry(k).or_insert(v) += x`: m[k], v when absent, updated
     let (mn, kn, dn) = rsEntry(n.binaryLeft)
@@ -4415,6 +4548,7 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
       return
   let saved = e.mark
   let target = e.assignTarget(n.binaryLeft)
+  if e.unwritable(target, n.binaryLeft): return
   if e.m.sourceLang == "go" and target.typ.kind == tkInt and target.typ.name.len > 0 and
      op in {opAddAssign, opSubAssign, opMulAssign, opShiftLeftAssign, opDivAssign,
             opModAssign}:
@@ -4480,7 +4614,10 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
 
 proc localDecl(e: Emitter, n: XLangNode) =
   if e.localClosure(n): return
-  let declared = if n.declType.isSome: e.m.mapType(n.declType.get) else: nil
+  var declared = if n.declType.isSome: e.m.mapType(n.declType.get) else: nil
+  if declared.isNil and n.initializer.isNone and n.declName in e.declHints:
+    declared = e.declHints[n.declName]
+    e.declHints.del n.declName
   var v: Ex
   if n.initializer.isSome:
     v = e.expr(n.initializer.get, declared)
@@ -4617,6 +4754,11 @@ proc unpack(e: Emitter, targets: seq[XLangNode], rhs: XLangNode) =
   for i, t in targets:
     if t.isBlank:
       if rhs.kind == xnkTupleExpr and vals[i].kind != xnkIdentifier: e.exprStmt(vals[i])
+    elif t.kind == xnkIdentifier and e.lookup(t.identName).isNone and
+         not (e.inMember and e.cls.findField(t.identName) >= 0) and
+         t.identName notin e.m.consts and e.m.sourceLang in ["scala", "kotlin"]:
+      # a destructuring declaration (`val (a, b) = f()`): each name a new local
+      e.localDecl(XLangNode(kind: xnkVarDecl, declName: t.identName, initializer: some(vals[i])))
     else:
       e.assign(t, vals[i])
 
@@ -5345,6 +5487,18 @@ proc refusePattern(e: Emitter, p: XLangNode, k: proc ()) =
   let h = e.hole("pattern " & $p.kind, tBool)
   e.testThen(h.code, k)
 
+proc satisfierNamed(e: Emitter, iface: TypeInfo, name: string): TypeInfo =
+  ## The object of this file that the source names `name` and that
+  ## satisfies interface `iface`; nil if none.
+  for ti in e.m.types.values:
+    if ti.kind == tyObject and ti.src == name and iface in ti.ifaces: return ti
+
+proc isClassTest(e: Emitter, p: XLangNode, v: Ex): bool =
+  ## Whether pattern `p` asks interface value `v` for one of its objects.
+  if p.kind != xnkVariantPattern: return false
+  let ti = e.m.userType(v.typ)
+  ti != nil and ti.kind == tyInterface and e.satisfierNamed(ti, p.patVariantName) != nil
+
 proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ()) =
   ## Code that runs `k` when `v` matches `p`, and falls through otherwise.
   ## `k` runs at the indentation it is called at.
@@ -5352,6 +5506,11 @@ proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ()) =
   of xnkWildcardPattern:
     k()
   of xnkBindingPattern:
+    if p.bindSubpattern.isSome and e.isClassTest(p.bindSubpattern.get, v):
+      # bound to the object the class test finds, not the interface value
+      e.heldBind = p.bindName
+      e.matchPat(p.bindSubpattern.get, v, k)
+      return
     e.bindLocal(p.bindName, v)
     if p.bindSubpattern.isSome: e.matchPat(p.bindSubpattern.get, v, k)
     else: k()
@@ -5413,6 +5572,39 @@ proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ()) =
           e.testThen(e.asPayload(v).code & " == " & ti.name & "." & tn, k)
           return
       e.refusePattern(p, k)
+    elif ti != nil and ti.kind == tyInterface and e.satisfierNamed(ti, name) != nil:
+      # a class of an interface value (Scala's `case Rect(w, h)` and `case r:
+      # Rect`, a Java record pattern): Tuck asks the value which object it
+      # holds (`| Rect r ->`), then its fields, in constructor order, match
+      # the sub-patterns
+      let oi = e.satisfierNamed(ti, name)
+      let s = e.snapshot(v)
+      e.flush()
+      e.line "match " & s.code & ":"
+      e.ind += 2
+      let held = e.temp(valueName(oi.name))
+      e.line "| " & oi.name & " " & held & " ->"
+      e.ind += 2
+      let before = e.lines.len
+      var pats: seq[(XLangNode, Ex)]
+      for i, sp in p.patPositional:
+        if i < oi.fields.len:
+          pats.add (sp, ex(held & "." & oi.fields[i].name, oi.fields[i].typ, fChain))
+      for np in p.patNamed:
+        let fi = oi.findField(np.fieldPatName)
+        if np.kind == xnkFieldPattern and fi >= 0:
+          pats.add (np.fieldPatPattern, ex(held & "." & oi.fields[fi].name, oi.fields[fi].typ, fChain))
+      # `case r: Rect`: the name is the object held, so `r.w` reads its field
+      let bindAs = e.heldBind
+      e.heldBind = ""
+      e.matchSeq(pats, proc () =
+        if bindAs.len > 0: e.bindLocal(bindAs, ex(held, named(oi.name)))
+        k())
+      if e.lines.len == before: e.line "discard"
+      e.ind -= 2
+      e.line "| _ ->"
+      e.line "  discard"
+      e.ind -= 2
     elif ti != nil and ti.kind == tyObject and ti.src == name:
       # a struct pattern: `Point { x, y }` destructures, it does not test
       let s = e.snapshot(v)
@@ -5749,10 +5941,26 @@ proc stmt(e: Emitter, n: XLangNode) =
     e.flush()
     e.line "# untranslated: " & $n.kind
 
+proc firstAssigned(stmts: seq[XLangNode], name: string): XLangNode =
+  ## The value first assigned to local `name` in `stmts` (in any branch).
+  for s in stmts:
+    var found: XLangNode = nil
+    walkAll(s, proc(k: XLangNode) =
+      if found.isNil and k.kind == xnkAsgn and k.asgnLeft.kind == xnkIdentifier and
+         k.asgnLeft.identName == name: found = k.asgnRight)
+    if found != nil: return found
+
 proc emitStmts(e: Emitter, n: XLangNode) =
   if n.isNil: return
   if n.kind == xnkBlockStmt:
-    for s in n.blockBody: e.stmt(s)
+    for i, s in n.blockBody:
+      if s.kind in {xnkVarDecl, xnkLetDecl} and s.initializer.isNone and s.declType.isNone:
+        # declared bare, then assigned in each branch of what follows (a
+        # Scala or Rust `val x = c match {...}`): typed by a literal it is given
+        let v = firstAssigned(n.blockBody[i + 1 .. ^1], s.declName)
+        let t = literalType(v)
+        if t.isKnown: e.declHints[s.declName] = t
+      e.stmt(s)
   else:
     e.stmt(n)
 
