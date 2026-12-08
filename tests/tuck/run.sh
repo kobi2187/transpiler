@@ -25,6 +25,22 @@
 #   NAME.py     Python, read by src/parsers/python/python_to_xlang_canonical.py
 #               (skipped when `python3` is absent). The expected output is
 #               what `python3 NAME.py` prints
+#   NAME.scala  Scala, read by src/parsers/scala (scalameta; skipped when `java`
+#               is absent; its jars are fetched into the ignored lib/ by
+#               fetch-libs.sh). The expected output is what the Scala 2.13
+#               build of NAME.scala prints
+#   NAME.ts     TypeScript, read by src/parsers/typescript (the TypeScript
+#               compiler's AST, run with tsx, then typescript_json_to_xlang;
+#               skipped when `npm` is absent). The expected output is what
+#               `tsx NAME.ts` prints
+#   NAME.nim    Nim, read by src/parsers/nim (the Nim compiler's parser)
+#   NAME.cr     Crystal, read by src/parsers/crystal (skipped when `crystal`
+#               is absent)
+#   NAME.d      D, read by src/parsers/d (libdparse; skipped when `ldc2` or
+#               src/parsers/d/libdparse is absent)
+#   NAME.hx     Haxe, read by src/parsers/haxe (its macro API; skipped when
+#               `haxe` is absent). A Haxe module's name starts with a capital,
+#               so its case does too (`HxProbe.hx`)
 #   NAME.xljs   XLang JSON as-is, for the source-specific (xnkExternal_*) kinds
 #               no parser that builds here produces; make_lowering_xljs.py
 #               writes lowering.xljs
@@ -43,7 +59,15 @@
 # With KEEP=DIR, each case's NAME.xljs is copied to DIR beside its expected
 # NAME.out: a corpus for the reporters (reporters/README.md).
 #
-# Usage: tests/tuck/run.sh [--bless] [NAME...]
+# An expected NAME.out is what the source program prints when its own
+# language runs it, never written by hand and never Tuck's output:
+#   --reference         runs each named case with its own toolchain and
+#                       writes expected/NAME.out (stdout + "exit=N")
+#   --verify-reference  runs them the same way and compares, writing nothing
+# (.xlang and .xljs cases have no source language to run.) `--bless` rewrites the goldens, expected/NAME.tuck; it writes an
+# expected/NAME.out only where there is none.
+#
+# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference] [NAME...]
 
 set -u
 
@@ -55,10 +79,13 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/tuck-e2e.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 bless=0
+reference=""
 names=()
 for a in "$@"; do
   case "$a" in
     --bless) bless=1 ;;
+    --reference) reference=write ;;
+    --verify-reference) reference=verify ;;
     *) names+=("$a") ;;
   esac
 done
@@ -144,6 +171,155 @@ java_parser() {
   echo "$(ls "$src"/lib/*.jar | tr '\n' ':')$WORK/javaparser"
 }
 
+scala_cp() { ls "$ROOT/src/parsers/scala/lib/"*.jar | tr '\n' ':'; }
+
+scala_parser() {
+  # prints the classpath of a built Scala parser; 2 when it cannot be had
+  local src="$ROOT/src/parsers/scala"
+  if [ ! -f "$WORK/scparser.built" ]; then
+    command -v java >/dev/null 2>&1 || return 2
+    "$src/fetch-libs.sh" > "$WORK/scbuild.log" 2>&1 || return 2
+    mkdir -p "$WORK/scparser"
+    java -cp "$(scala_cp)" scala.tools.nsc.Main -usejavacp -d "$WORK/scparser" \
+      "$src/ScalaToXLangParser.scala" >> "$WORK/scbuild.log" 2>&1 || return 1
+    touch "$WORK/scparser.built"
+  fi
+  echo "$(scala_cp)$WORK/scparser"
+}
+
+nim_tool() {
+  # builds Nim program SRC into $WORK/NAME once; prints its path
+  local name="$1" src="$2"
+  if [ ! -x "$WORK/$name" ]; then
+    nim c --hints:off --warnings:off -o:"$WORK/$name" "$src" \
+      > "$WORK/$name.build.log" 2>&1 || return 1
+  fi
+  echo "$WORK/$name"
+}
+
+ts_ready() {
+  # the TypeScript front end's packages, installed from its lockfile once
+  local src="$ROOT/src/parsers/typescript"
+  command -v npm >/dev/null 2>&1 || return 2
+  [ -d "$src/node_modules/tsx" ] || (cd "$src" && npm ci --no-audit --no-fund) \
+    > "$WORK/tsinstall.log" 2>&1 || return 2
+}
+
+cr_parser() {
+  # builds the Crystal front end once; prints its path
+  if [ ! -x "$WORK/crparse" ]; then
+    command -v crystal >/dev/null 2>&1 || return 2
+    crystal build -o "$WORK/crparse" "$ROOT/src/parsers/crystal/crystal_to_xlang.cr" \
+      > "$WORK/crbuild.log" 2>&1 || return 1
+  fi
+  echo "$WORK/crparse"
+}
+
+d_parser() {
+  # builds the D front end against src/parsers/d/libdparse once; prints its path
+  local src="$ROOT/src/parsers/d"
+  if [ ! -x "$WORK/dparse" ]; then
+    command -v ldc2 >/dev/null 2>&1 || return 2
+    [ -d "$src/libdparse/src" ] || return 2
+    ldc2 -I"$src/libdparse/src" -i -of="$WORK/dparse" -od="$WORK/dobj" "$src/d_to_xlang.d" \
+      > "$WORK/dbuild.log" 2>&1 || return 1
+  fi
+  echo "$WORK/dparse"
+}
+
+json_front() {
+  # FRONT-END-COMMAND... | converter: a front end that writes its own JSON,
+  # turned into XLang by a Nim converter. Usage: json_front DIR NAME CONV CMD...
+  local dir="$1" name="$2" conv="$3"; shift 3
+  "$@" > "$dir/front.json" 2> "$dir/parse.log" && [ -s "$dir/front.json" ] || return 1
+  "$conv" "$dir/front.json" > "$dir/$name.xljs" 2>> "$dir/parse.log" && [ -s "$dir/$name.xljs" ]
+}
+
+# --- reference output: the source run by its own language ----------------------
+
+reference_run() {
+  # runs source SRC with its own toolchain in DIR; its stdout + "exit=N" on
+  # stdout. 2 when the language has no runner here, or its toolchain is absent
+  local src="$1" dir="$2" name; name="$(basename "${src%.*}")"
+  mkdir -p "$dir"
+  local run=()
+  case "$src" in
+    *.go) command -v go >/dev/null 2>&1 || return 2
+          go build -o "$dir/ref" "$src" > "$dir/ref.log" 2>&1 || return 1; run=("$dir/ref") ;;
+    *.rs) command -v rustc >/dev/null 2>&1 || return 2
+          rustc -O -o "$dir/ref" "$src" > "$dir/ref.log" 2>&1 || return 1; run=("$dir/ref") ;;
+    *.java) command -v javac >/dev/null 2>&1 || return 2
+          javac -d "$dir/classes" "$src" > "$dir/ref.log" 2>&1 || return 1
+          # the top-level class (written at column 0) that holds `main`
+          local jmain; jmain="$(awk '/^((public|final|abstract|sealed|strictfp) )*(class|interface|enum|record) [A-Za-z_]/{
+                                  for (i = 1; i < NF; i++) if ($i ~ /^(class|interface|enum|record)$/) c = $(i+1)
+                                  sub(/[^A-Za-z0-9_].*/, "", c)}
+                                /static void main\(/{print c; exit}' "$src")"
+          run=(java -cp "$dir/classes" "$jmain") ;;
+    *.kt) local kl="$ROOT/src/parsers/kotlin/lib"
+          ls "$kl"/kotlin-compiler-embeddable-*.jar >/dev/null 2>&1 || return 2
+          local kcp; kcp="$(ls "$kl"/*.jar | tr '\n' ':')"
+          java -cp "$kcp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-reflect \
+            -cp "$(ls "$kl"/kotlin-stdlib-*.jar)" -d "$dir/classes" "$src" > "$dir/ref.log" 2>&1 || return 1
+          run=(java -cp "$dir/classes:$(ls "$kl"/kotlin-stdlib-*.jar)" "${name^}Kt") ;;
+    *.cs) command -v dotnet >/dev/null 2>&1 || return 2
+          # a console project of its own, the case its only source
+          mkdir -p "$dir/proj"
+          cat > "$dir/proj/ref.csproj" <<'CSPROJ'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+CSPROJ
+          cp "$src" "$dir/proj/"
+          dotnet build -c Release -o "$dir/bin" "$dir/proj/ref.csproj" > "$dir/ref.log" 2>&1 || return 1
+          run=(dotnet "$dir/bin/ref.dll") ;;
+    *.php) command -v php >/dev/null 2>&1 || return 2; run=(php "$src") ;;
+    *.py) command -v python3 >/dev/null 2>&1 || return 2; run=(python3 "$src") ;;
+    *.scala) scala_parser > /dev/null; [ -f "$WORK/scparser.built" ] || return 2
+          java -cp "$(scala_cp)" scala.tools.nsc.Main -usejavacp -d "$dir/classes" "$src" \
+            > "$dir/ref.log" 2>&1 || return 1
+          # the object that holds `def main`
+          local main; main="$(awk '/^object [A-Za-z_]/{o=$2; sub(/[^A-Za-z0-9_].*/, "", o)}
+                                   /def main\(/{print o; exit}' "$src")"
+          run=(java -cp "$dir/classes:$(ls "$ROOT"/src/parsers/scala/lib/scala-library-*.jar)" "$main") ;;
+    *.ts) ts_ready || return 2
+          run=("$ROOT/src/parsers/typescript/node_modules/.bin/tsx" "$src") ;;
+    *.nim) command -v nim >/dev/null 2>&1 || return 2
+          nim c --hints:off --warnings:off -o:"$dir/ref" --nimcache:"$dir/cache" "$src" \
+            > "$dir/ref.log" 2>&1 || return 1; run=("$dir/ref") ;;
+    *.cr) command -v crystal >/dev/null 2>&1 || return 2
+          crystal build -o "$dir/ref" "$src" > "$dir/ref.log" 2>&1 || return 1; run=("$dir/ref") ;;
+    *.d) command -v ldc2 >/dev/null 2>&1 || return 2
+          ldc2 -of="$dir/ref" -od="$dir/obj" "$src" > "$dir/ref.log" 2>&1 || return 1; run=("$dir/ref") ;;
+    *.hx) command -v haxe >/dev/null 2>&1 || return 2
+          run=(haxe -cp "$(dirname "$src")" --main "$name" --interp) ;;
+    *) return 2 ;;
+  esac
+  # into a file: a program's output may hold a NUL, which $(...) drops
+  (cd "$dir" && "${run[@]}" > "$dir/ref.out" 2> "$dir/ref.err"; echo "exit=$?" >> "$dir/ref.out")
+}
+
+reference_case() {
+  local src="$1" name; name="$(basename "${src%.*}")"
+  echo "$name"
+  reference_run "$src" "$WORK/ref/$name"; local rc=$?
+  local out="$WORK/ref/$name/ref.out"
+  if [ $rc -eq 2 ]; then skipped "no reference runner or toolchain"; return; fi
+  if [ $rc -ne 0 ]; then bad "reference build failed"; tail -5 "$WORK/ref/$name/ref.log" | sed 's/^/       /'; return; fi
+  if [ "$reference" = write ]; then
+    cp "$out" "$EXPECTED/$name.out"; ok "wrote expected/$name.out"
+  elif diff -u "$EXPECTED/$name.out" "$out" > "$WORK/ref/$name.diff" 2>&1; then
+    ok "expected/$name.out is the reference run's"
+  else
+    bad "expected/$name.out differs from the reference run"; head -12 "$WORK/ref/$name.diff" | sed 's/^/       /'
+  fi
+}
+
 # --- one case ------------------------------------------------------------------
 
 to_xljs() {
@@ -183,6 +359,39 @@ to_xljs() {
           python3 "$ROOT/src/parsers/python/python_to_xlang_canonical.py" "$src" \
             > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \
             || { echo "Python parse failed"; return 1; } ;;
+    *.scala) local scp; scp="$(scala_parser)"; local src_rc=$?
+          [ $src_rc -eq 2 ] && { echo "no java, or the Scala jars could not be fetched"; return 2; }
+          [ $src_rc -ne 0 ] && { echo "Scala parser build failed"; return 1; }
+          java -cp "$scp" ScalaToXLangParser "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" \
+            && [ -s "$dir/$name.xljs" ] || { echo "Scala parse failed"; return 1; } ;;
+    *.ts) ts_ready || { echo "no npm, or the TypeScript packages could not be installed"; return 2; }
+          local tsconv; tsconv="$(nim_tool tsconv "$ROOT/src/parsers/typescript/typescript_json_to_xlang.nim")" \
+            || { echo "TypeScript converter build failed"; return 1; }
+          json_front "$dir" "$name" "$tsconv" \
+            "$ROOT/src/parsers/typescript/node_modules/.bin/tsx" \
+            "$ROOT/src/parsers/typescript/typescript_to_xlang.ts" "$src" \
+            || { echo "TypeScript parse failed"; return 1; } ;;
+    *.nim) local np; np="$(nim_tool nimparse "$ROOT/src/parsers/nim/nim_to_xlang.nim")" \
+            || { echo "Nim parser build failed"; return 1; }
+          "$np" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \
+            || { echo "Nim parse failed"; return 1; } ;;
+    *.cr) local cp_; cp_="$(cr_parser)"; local crc=$?
+          [ $crc -eq 2 ] && { echo "no crystal"; return 2; }
+          [ $crc -ne 0 ] && { echo "Crystal front end build failed"; return 1; }
+          local crconv; crconv="$(nim_tool crconv "$ROOT/src/parsers/crystal/crystal_json_to_xlang.nim")" \
+            || { echo "Crystal converter build failed"; return 1; }
+          json_front "$dir" "$name" "$crconv" "$cp_" "$src" || { echo "Crystal parse failed"; return 1; } ;;
+    *.d) local dp; dp="$(d_parser)"; local drc=$?
+          [ $drc -eq 2 ] && { echo "no ldc2, or no src/parsers/d/libdparse"; return 2; }
+          [ $drc -ne 0 ] && { echo "D front end build failed"; return 1; }
+          local dconv; dconv="$(nim_tool dconv "$ROOT/src/parsers/d/d_json_to_xlang.nim")" \
+            || { echo "D converter build failed"; return 1; }
+          json_front "$dir" "$name" "$dconv" "$dp" "$src" || { echo "D parse failed"; return 1; } ;;
+    *.hx) command -v haxe >/dev/null 2>&1 || { echo "no haxe"; return 2; }
+          local hxconv; hxconv="$(nim_tool hxconv "$ROOT/src/parsers/haxe/haxe_json_to_xlang.nim")" \
+            || { echo "Haxe converter build failed"; return 1; }
+          json_front "$dir" "$name" "$hxconv" haxe -cp "$ROOT/src/parsers/haxe" --run HaxeToXLang "$src" \
+            || { echo "Haxe parse failed"; return 1; } ;;
     *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }
           local rsp; rsp="$(rs_parser)" || { echo "Rust parser build failed"; return 1; }
           cp "$src" "$dir/$name.rs"
@@ -238,7 +447,9 @@ run_case() {
 
   # 4. run: stdout and exit code; stderr (pending-stub reports) is not compared
   (cd "$dir" && "./$name" > "$dir/run.out" 2> "$dir/run.err"; echo "exit=$?" >> "$dir/run.out")
-  if [ $bless -eq 1 ]; then cp "$dir/run.out" "$EXPECTED/$name.out"; fi
+  # an expected output is the source language's run (--reference); bless
+  # writes one only for a case that has none, as an .xlang or .xljs case
+  if [ $bless -eq 1 ] && [ ! -f "$EXPECTED/$name.out" ]; then cp "$dir/run.out" "$EXPECTED/$name.out"; fi
   if diff -u "$EXPECTED/$name.out" "$dir/run.out" > "$dir/run.diff" 2>&1; then
     ok "runs: expected/$name.out"
   else
@@ -249,11 +460,13 @@ run_case() {
 # --- all cases -----------------------------------------------------------------
 
 echo
-for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java "$CASES"/*.kt "$CASES"/*.php "$CASES"/*.py "$CASES"/*.xljs; do
+for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*.java \
+           "$CASES"/*.kt "$CASES"/*.php "$CASES"/*.py "$CASES"/*.scala "$CASES"/*.ts \
+           "$CASES"/*.nim "$CASES"/*.cr "$CASES"/*.d "$CASES"/*.hx "$CASES"/*.xljs; do
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
-  run_case "$src"
+  if [ -n "$reference" ]; then reference_case "$src"; else run_case "$src"; fi
 done
 
 echo

@@ -28,7 +28,7 @@ const tuckEmitterKinds* = {
   xnkExternal_GoTypeSwitch, xnkExternal_GoTypeCase, xnkExternal_GoVariadic,
   xnkExternal_NullCoalesce, xnkExternal_SafeNavigation, xnkExternal_Ternary,
   xnkExternal_Pass, xnkExternal_Property, xnkExternal_Interface,
-  xnkExternal_Record}
+  xnkExternal_Record, xnkExternal_Comprehension, xnkExternal_ThrowExpr}
 
 const tuckDefaultPassIDs* = @[
   tpNormalizeOperators,     # `??` → xnkExternal_NullCoalesce

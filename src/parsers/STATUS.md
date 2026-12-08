@@ -36,8 +36,8 @@ a bad parse makes every later failure noise.
 |---|---|---|
 | **A. Build** | Both halves compile against the toolchains above. Pick the canonical file where there are several; retire the rest. | the front end turns the probe into JSON without error |
 | **B. Schema** | The XLang output conforms to `src/core/xlangtypes.nim`. Fix the parser to the schema, never the schema to the parser. A construct the schema cannot say (Scala's for-comprehension) is lowered by the parser into core kinds; a new kind is added only for a construct with real meaning of its own, as sum types were. | `reporters/validate_xljs` reports 0 violations on the probe |
-| **C. Probe runs** | The probe goes through the Tuck backend, `tuck ch`, `tuck b`, and runs. The expected output is what the language's own compiler or interpreter prints, never written by hand. | the probe is a case in `tests/tuck/run.sh` and passes |
-| **D. Library mapping** | A `<lang>compat.tuck` holds the std calls the probe and library use, found by `kindNames`/`freeHome` as the other languages' are. Scala borrows `javacompat` as Kotlin does. | no "external call left pending" note for a std call the probe or library makes |
+| **C. Probe runs** | The probe goes through the Tuck backend, `tuck ch`, `tuck b`, and runs. The expected output is what the language's own compiler or interpreter prints (`run.sh --reference`), never written by hand. A std call the backend does not map yet is a pending stub here, recorded below for stage D, not mapped now. | the probe is a case in `tests/tuck/run.sh`; it checks and builds, and its output matches once stage D has mapped its std calls |
+| **D. Library mapping** | Done for all six together, after every front end passes C: what their std calls share is written once (in `xlcore`, or a module the six import) and each `<lang>compat.tuck` holds only its own spelling and semantics, found by `kindNames`/`freeHome` as the other languages' are. Scala borrows `javacompat` as Kotlin does. | no "external call left pending" note for a std call any probe makes |
 | **E. A library** | A small, permissively licensed library from the language's awesome list (a few hundred lines, its own tests, no I/O). Its code and tests are transpiled until the tests pass. Semantics Tuck cannot express are listed at the top of the generated file, not papered over. | the library's tests pass as a harness case, its output matching the original's run |
 
 Practices carried over from the seven languages already done:
@@ -54,23 +54,47 @@ Practices carried over from the seven languages already done:
 
 ## Order
 
-Closest to working first, so the shared infrastructure is proved on an
-easy case before the hard ones:
+The front ends first (stages A to C), all six; then the library mapping
+(D) for all six at once, so what they share is written once; then a real
+library each (E). Within the front ends, closest to working first, so the
+shared infrastructure is proved on an easy case before the hard ones:
 
 0. **Shared infrastructure** (once): `tests/tuck/run.sh` learns `.scala`,
    `.ts`, `.nim`, `.cr`, `.d`, `.hx`, running the same commands the
    reporters' corpus is built with (one script, not two copies). The
    reporters' corpus is regenerated from the current parsers (its Python
    and PHP probes were stale).
-1. **Scala**: builds and emits; stages B to E. Reuses `javacompat`.
+1. **Scala**: builds and emits.
 2. **TypeScript**: front end works, one compile error in the converter.
 3. **Nim**: one parser, toolchain already used to build the transpiler.
 4. **Crystal**
 5. **Haxe**
 6. **D**: the largest API drift (libdparse).
+7. **Library mapping for all six** (stage D), shared code first.
+8. **A library each** (stage E).
 
-After all six: re-run the reporters over the whole corpus, then write the
-final report of what Tuck is missing.
+Then: re-run the reporters over the whole corpus, and write the final
+report of what Tuck is missing.
+
+## Stage 0: done (2026-12-08)
+
+- `tests/tuck/run.sh` parses `.scala`, `.ts`, `.nim`, `.cr`, `.d`, `.hx`
+  (each SKIPs when its toolchain is absent). Scala's jars come from
+  `scala/fetch-libs.sh` (Maven Central, no sbt); TypeScript's packages from
+  `typescript/package.json` and its lockfile (typescript 7.0.2, tsx 4.23.15).
+- `run.sh --reference NAME` writes `expected/NAME.out` by running the case
+  with its own toolchain (all thirteen source languages, C# through a
+  throwaway console project); `--verify-reference` compares. Every existing
+  expected output was verified this way. `--bless` no longer writes an
+  `.out` that exists.
+- The reporters' corpus is the harness's (`KEEP=DIR tests/tuck/run.sh`), no
+  hand-assembled probes. Baseline on it: validate, transform, transpile and
+  compile all 100% (42 files). Two kinds the Tuck emitter translates itself
+  (`Comprehension`, `ThrowExpr`) were missing from `tuckEmitterKinds`.
+
+## Std calls the probes need (input to stage D)
+
+Filled in at stage C, per language: the std calls left pending.
 
 ## Status
 
