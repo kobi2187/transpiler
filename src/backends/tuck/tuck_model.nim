@@ -596,9 +596,9 @@ proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
       let pt = p.paramType.get
       byRef = pt.kind in {xnkPointerType, xnkMapType} or
               (pt.kind == xnkArrayType and pt.arraySize.isNone)
-    elif m.sourceLang in ["rust", "nim"] and p.paramType.isSome:
+    elif m.sourceLang in ["rust", "nim", "d"] and p.paramType.isSome:
       # `&mut T`, the one Rust parameter whose writes the caller sees; a Nim
-      # `var T` parameter, or one of a `ref object` type
+      # `var T` parameter, or one of a `ref object` type; a D `ref`/`out` one
       byRef = p.paramType.get.kind == xnkPointerType
     elif m.sourceLang in RefLangs:
       # every array, collection and class instance is passed by reference

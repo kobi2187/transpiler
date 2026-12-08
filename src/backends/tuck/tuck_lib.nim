@@ -39,7 +39,7 @@ type
 const
   CompatDir = currentSourcePath().parentDir / ".." / ".." / ".." / "compat_libs" / "tuck"
   CompatModules* = ["xlcore", "gocompat", "cscompat", "rscompat", "javacompat",
-                    "ktcompat", "pycompat", "phpcompat", "tscompat"]
+                    "ktcompat", "pycompat", "phpcompat", "tscompat", "dcompat"]
   CompatSources: array[CompatModules.len, string] = [
     staticRead(CompatDir / "xlcore.tuck"),
     staticRead(CompatDir / "gocompat.tuck"),
@@ -50,6 +50,7 @@ const
     staticRead(CompatDir / "pycompat.tuck"),
     staticRead(CompatDir / "phpcompat.tuck"),
     staticRead(CompatDir / "tscompat.tuck"),
+    staticRead(CompatDir / "dcompat.tuck"),
   ]
 
 proc compatSource*(module: string): string =

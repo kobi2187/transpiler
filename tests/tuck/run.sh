@@ -253,23 +253,16 @@ cr_parser() {
 }
 
 d_parser() {
-  # builds the D front end against src/parsers/d/libdparse once; prints its path
+  # fetches libdparse (pinned) and builds the D front end once; prints its
+  # path, 2 when it cannot be had
   local src="$ROOT/src/parsers/d"
   if [ ! -x "$WORK/dparse" ]; then
     command -v ldc2 >/dev/null 2>&1 || return 2
-    [ -d "$src/libdparse/src" ] || return 2
-    ldc2 -I"$src/libdparse/src" -i -of="$WORK/dparse" -od="$WORK/dobj" "$src/d_to_xlang.d" \
-      > "$WORK/dbuild.log" 2>&1 || return 1
+    "$src/fetch-libdparse.sh" > "$WORK/dbuild.log" 2>&1 || return 2
+    ldc2 -I"$src/libdparse/src" -of="$WORK/dparse" -od="$WORK/dobj" "$src/d_to_xlang.d" \
+      $(find "$src/libdparse/src" -name '*.d') >> "$WORK/dbuild.log" 2>&1 || return 1
   fi
   echo "$WORK/dparse"
-}
-
-json_front() {
-  # FRONT-END-COMMAND... | converter: a front end that writes its own JSON,
-  # turned into XLang by a Nim converter. Usage: json_front DIR NAME CONV CMD...
-  local dir="$1" name="$2" conv="$3"; shift 3
-  "$@" > "$dir/front.json" 2> "$dir/parse.log" && [ -s "$dir/front.json" ] || return 1
-  "$conv" "$dir/front.json" > "$dir/$name.xljs" 2>> "$dir/parse.log" && [ -s "$dir/$name.xljs" ]
 }
 
 # --- reference output: the source run by its own language ----------------------
@@ -417,11 +410,10 @@ to_xljs() {
           "$cp_" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \
             || { echo "Crystal parse failed"; return 1; } ;;
     *.d) local dp; dp="$(d_parser)"; local drc=$?
-          [ $drc -eq 2 ] && { echo "no ldc2, or no src/parsers/d/libdparse"; return 2; }
+          [ $drc -eq 2 ] && { echo "no ldc2, or libdparse could not be fetched"; return 2; }
           [ $drc -ne 0 ] && { echo "D front end build failed"; return 1; }
-          local dconv; dconv="$(nim_tool dconv "$ROOT/src/parsers/d/d_json_to_xlang.nim")" \
-            || { echo "D converter build failed"; return 1; }
-          json_front "$dir" "$name" "$dconv" "$dp" "$src" || { echo "D parse failed"; return 1; } ;;
+          "$dp" "$src" > "$dir/$name.xljs" 2> "$dir/parse.log" && [ -s "$dir/$name.xljs" ] \
+            || { echo "D parse failed"; return 1; } ;;
     *.hx) command -v haxe >/dev/null 2>&1 || { echo "no haxe"; return 2; }
           # a typing macro: Haxe types the module, the macro writes its XLang
           (cd "$(dirname "$src")" && haxe -cp . -cp "$ROOT/src/parsers/haxe" --main "$name" --no-output \
@@ -550,6 +542,7 @@ dir_parser() {
                          -p:"$(dirname "$(dirname "$(command -v nim)")")")" || return 1
         CMD=("$np") ;;
     cr) local cp_; cp_="$(cr_parser)" || return $?; CMD=("$cp_") ;;
+    d) local dp; dp="$(d_parser)" || return $?; CMD=("$dp") ;;
     hx) command -v haxe >/dev/null 2>&1 || return 2
         CMD=(bash "$ROOT/src/parsers/haxe/haxe_to_xlang.sh") ;;
     *) return 2 ;;
@@ -564,6 +557,7 @@ broken_source() {
     nim) printf 'proc broken(x: int) =\n  let = )\n' ;;
     cr) printf 'def broken(\n  x = )\nend\n' ;;
     go) printf 'package broken\n\nfunc broken( {\n' ;;
+    d) printf 'void broken( {\n' ;;
     hx) printf 'class Broken {\n  static function f( {\n}\n' ;;
     *) printf 'class Broken {\n  void broken( {\n' ;;
   esac
@@ -660,7 +654,7 @@ fi
 
 if [ $dirs -eq 1 ]; then
   echo
-  for ext in go rs cs java kt php py scala ts nim cr hx; do
+  for ext in go rs cs java kt php py scala ts nim cr hx d; do
     if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $ext " ]]; then continue; fi
     dir_case "$ext"
   done

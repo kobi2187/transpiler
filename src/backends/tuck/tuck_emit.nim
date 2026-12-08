@@ -521,6 +521,7 @@ proc compatModulesOf(lang: string): seq[string] =
   of "rust": @["rscompat"]
   of "php": @["phpcompat"]
   of "typescript": @["tscompat"]
+  of "d": @["dcompat"]
   else: @[]
 
 proc kindNames(lang: string, t: TType): seq[string] =
@@ -878,6 +879,11 @@ proc tuckString(s: string): string =
     of '\0': result.add "\\0"
     else: result.add c
   result.add "\""
+
+proc ufcs(e: Emitter): bool =
+  ## Method-call syntax for free fns: Nim's and D's `x.f(a)` is `f(x, a)`,
+  ## and `x.f` is `f(x)`.
+  e.m.sourceLang in ["nim", "d"]
 
 proc charIsInt(e: Emitter): bool =
   ## Go's rune literal is an integer constant (`'a'` is 97); elsewhere a char
@@ -1310,6 +1316,8 @@ proc toStr(e: Emitter, x: Ex): Ex =
     # (`false` is "", an absent `strpos` result too)
     let c = e.compatCall(@["php_strval"], @[x])
     if c.isSome: return c.get
+  if e.m.sourceLang == "d" and x.typ.kind == tkFloat:
+    return e.libCall("dFloatStr", @[x], tStr)   # `%g`: `7`, `0.333333`, `1e+06`
   if e.m.sourceLang in ["typescript", "haxe"] and x.typ.kind == tkFloat:
     # Haxe's `Std.string` of a Float is the reference interpreter's and the
     # JS target's text, which is JavaScript's
@@ -3320,7 +3328,7 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
                              args)
     if e.m.sourceLang == "crystal" and name == "to_s" and args.len == 0:
       return e.toStr(recv)   # Crystal's text of a value
-    if e.m.sourceLang == "nim" and name in e.m.fns:
+    if e.ufcs and name in e.m.fns:
       # Nim's method-call syntax: `x.f(a)` is `f(x, a)`
       let f = e.pickByTypes(e.m.fns[name], @[base] & args)
       if f != nil: return e.callFn(f, @[base] & args, expected)
@@ -3486,11 +3494,11 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
   if rti != nil:
     let f = e.fieldRef(rti, e.asReceiver(recv), name)
     if f.isSome: return f.get
-  if e.m.sourceLang == "nim" and name in e.m.fns:
+  if e.ufcs and name in e.m.fns:
     # Nim's method-call syntax: `r.area` is `area(r)`
     e.rewind beforeRecv
     return e.call(XLangNode(kind: xnkCallExpr, callee: n, args: @[]), expected)
-  if e.m.sourceLang in ["scala", "crystal"] and n.memberName.len > 0 and
+  if e.m.sourceLang in ["scala", "crystal", "d"] and n.memberName.len > 0 and
      n.memberName[0] notin {'0'..'9'}:
     # Scala's and Crystal's uniform access: what is not a field is a method
     # called with no arguments (`s.area`, `xs.length`, `c.n`)
@@ -3632,6 +3640,14 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       # Python's `s * n`: `s` repeated, none for n <= 0
       let (s, k) = if l.typ.kind == tkStr: (l, r) else: (r, l)
       return e.libCall("strRepeat", @[s, k], tStr)
+    if op == opConcat and l.typ.kind == tkSeq:
+      # D's `~` on an array: another array appended, or one element
+      e.useImport "seq"
+      if r.typ.kind == tkSeq or r.form == fEmptyList:
+        return e.libCall("seqConcat", @[l, e.coerce(r, l.typ)], l.typ)
+      let v = e.pushValue(e.coerce(r, l.typ.elem))
+      let recv = if l.form in {fAtom, fChain}: l else: e.hoist(l)
+      return ex(e.asReceiver(recv).code & ".push {value: " & v.code & "}", recv.typ, fCall)
     if e.charPromotes and op != opConcat and (l.isCharEx or r.isCharEx):
       # Java's, C#'s and Scala's char in arithmetic is its code: `'a' + 1`
       # is 98, `c - '0'` a digit's value. Beside a string it stays text.
@@ -4664,6 +4680,12 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
       e.assign(n.binaryLeft, XLangNode(kind: xnkBinaryExpr, binaryOp: baseOp,
                                        binaryLeft: n.binaryLeft, binaryRight: n.binaryRight))
       return
+  if op == opConcatAssign and target.typ.kind == tkSeq:
+    # D's `xs ~= x` and `xs ~= ys`: `xs = xs ~ ...` (see `binary`)
+    e.rewind saved
+    e.assign(n.binaryLeft, XLangNode(kind: xnkBinaryExpr, binaryOp: opConcat,
+                                     binaryLeft: n.binaryLeft, binaryRight: n.binaryRight))
+    return
   var r = e.expr(n.binaryRight, target.typ)
   let isF = target.typ.kind == tkFloat
   if isF: r = e.coerce(r, tFloat)
@@ -6235,7 +6257,7 @@ proc writtenArgs(e: Emitter, call: XLangNode): seq[XLangNode] =
       key = c.memberExpr.identName & "_" & c.memberName
     if key.len > 0 and key in e.argMutators: result.add call.args[0].argOf
   let c = call.callee
-  if e.m.sourceLang == "nim" and c != nil and c.kind == xnkMemberAccessExpr and
+  if e.ufcs and c != nil and c.kind == xnkMemberAccessExpr and
      c.memberName in e.m.fns:
     # `x.f(a)` is `f(x, a)`: the receiver is the first argument
     let full = @[c.memberExpr] & call.args
@@ -6254,8 +6276,11 @@ proc writesThrough(e: Emitter, body: XLangNode, name: string): bool =
   ## Whether `body` changes what parameter `name` refers to (a field, an
   ## element, an entry, `*p`), as opposed to rebinding `name` itself.
   var found = false
+  # a Nim `var` or D `ref` parameter is the caller's variable itself:
+  # assigning it is the write (a Go pointer rebound is a local)
+  let aliases = e.m.sourceLang in ["nim", "d"]
   proc through(t: XLangNode): bool =
-    t != nil and rootName(t) == name and t.kind != xnkIdentifier
+    t != nil and rootName(t) == name and (t.kind != xnkIdentifier or aliases)
   walk(body, proc(k: XLangNode) =
     let t = isUpdate(k)
     if t != nil and through(t): found = true

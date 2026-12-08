@@ -5,9 +5,11 @@ none of them reaches running code today. This file is the plan for bringing
 them up, and the record of where each one stands. Update the table as a
 stage lands; the commit that finishes a stage changes its cell.
 
-## Where each one stands (2026-12-08)
+## Where each one stood at the start (2026-12-08)
 
-Measured by running each pipeline on its probe (a ~40-line program using
+The starting point, kept as the record of what each needed; the status
+table at the end of this file is where each one stands now. Measured by
+running each pipeline on its probe (a ~40-line program using
 classes, loops, a list, a map and string building):
 
 | Lang | Pipeline | First break | Cause |
@@ -19,9 +21,9 @@ classes, loops, a list, a map and string building):
 | D | `d_to_xlang.d` (libdparse) → JSON → `d_json_to_xlang.nim` | neither half compiles | libdparse API drift (`Type2`, `baseInterfaceList`, `ExpressionNode`); a type mismatch in the converter |
 | Haxe | `HaxeToXLang.hx` (macro API) → JSON → `haxe_json_to_xlang.nim` | neither half compiles | Haxe 4.3 macro API drift (`ExprDef` vs `Expr`, `TypeParameter.constraints`); converter syntax error |
 
-Duplicates to retire once the canonical one works: `nim/nimtoXlang.nim`
-(identical to `nim_to_xlang.nim`), `haxe/HaxeParser.hx` and
-`haxe/haxe_to_xlang.hx` (`HaxeToXLang.hx` is the one wired up).
+The duplicates (`nim/nimtoXlang.nim`, `haxe/HaxeParser.hx`,
+`haxe/haxe_to_xlang.hx`) and the JSON converters of TypeScript, Crystal,
+Haxe and D are retired: every front end writes XLang itself.
 
 Toolchains here: Scala 2.11.12, Node 22.23, Nim 2.2.4, Crystal 1.11.2,
 LDC 1.36.0, Haxe 4.3.3.
@@ -136,6 +138,19 @@ Filled in at stage C, per language: the std calls left pending.
   the typedef it matches, the typer's temporaries (all named `` ` ``) told
   apart.
 
+- **D**: `writeln`/`write` (one printed concatenation) and std.conv's
+  `to!T` (a cast) are the front end's; nothing else in the probes is
+  pending. Language-level parts written at stage C: a double's text,
+  `%g` (`dcompat.dFloatStr`, checked against ldc2 on 28 values, ties
+  included); UFCS (`x.f(a)`, `6.twice`) as Nim's; `ref` parameters written
+  back, assignment to the name included (Nim's `var` likewise now); `~` and
+  `~=` on arrays (append an element, or concatenate); `foreach` over a
+  range, with an index, and `foreach_reverse`; `case a: .. case b:` ranges
+  (libdparse nests the next case inside a range's statements); `case
+  Color.red` as the enum member's pattern; a struct literal without a
+  constructor by field; `super(...)` as the base constructor; `$` inside an
+  index; `assert` as a thrown AssertError.
+
 ## Haxe on a real library: Heaps (2026-12-08)
 
 [Heaps](https://github.com/HeapsIO/heaps) (542 modules under `h2d`, `h3d`,
@@ -205,4 +220,4 @@ own output.
 | Nim | done: the compiler's runtime parser (the old file used `macros`, which only exists at compile time) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, `tuck_names.nim`); on its own source, only proc types as values | done: `nimprobe` and `nimconstructs` match Nim's output | | |
 | Crystal | done: the front end writes XLang itself (the JSON converter is retired) | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case); on its own source and std's `levenshtein.cr`, `base64.cr`, unknown nodes only for `yield` and raw pointers | done: `crprobe` matches Crystal's output; `crconstructs` differs only where a `raise` meets a `rescue` (`.gap`) | | |
 | Haxe | done: a typing macro (`Context.onAfterTyping`) converts the typed AST and writes XLang itself (the JSON converter is retired); `runAll` converts a whole library in one typing pass | done: 0 violations, 0 unknown nodes (probe, constructs case); Heaps, 542 modules: all converted, 0 violations, 0 unknown nodes | done: `HxProbe` and `HxConstructs` match Haxe's output (`haxe --interp`) | | |
-| D | | | | | |
+| D | done: rewritten on libdparse 0.25.1 (`d/fetch-libdparse.sh`, pinned) to write XLang itself; the JSON converter is retired | done: 0 violations, 0 unknown nodes (probe, constructs case); on libdparse's own source, 11/11 files valid, unknown nodes for compile-time code (`mixin`, `static if`), `with` and `goto` | done: `dprobe` and `dconstructs` match ldc2's output | | |
