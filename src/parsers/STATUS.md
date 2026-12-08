@@ -100,7 +100,7 @@ Filled in at stage C, per language: the std calls left pending.
 
 | Lang | A Build | B Schema | C Probe | D Library mapping | E Library |
 |---|---|---|---|---|---|
-| Scala | done | | | | |
+| Scala | done | done: 0 violations, 0 dropped fields, 0 unknown nodes (probe, constructs case, TestComprehensive, TestSimple) | | | |
 | TypeScript | front end done | | | | |
 | Nim | | | | | |
 | Crystal | | | | | |

@@ -281,6 +281,7 @@ CSPROJ
     *.php) command -v php >/dev/null 2>&1 || return 2; run=(php "$src") ;;
     *.py) command -v python3 >/dev/null 2>&1 || return 2; run=(python3 "$src") ;;
     *.scala) scala_parser > /dev/null; [ -f "$WORK/scparser.built" ] || return 2
+          mkdir -p "$dir/classes"   # scalac does not make it
           java -cp "$(scala_cp)" scala.tools.nsc.Main -usejavacp -d "$dir/classes" "$src" \
             > "$dir/ref.log" 2>&1 || return 1
           # the object that holds `def main`
