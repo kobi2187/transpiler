@@ -312,9 +312,12 @@ These limit what reaches the backend from real sources; none is the backend's.
   README). Since then, `self` inside a method folded into its struct arrives
   as `xnkThisExpr`, the receiver, rather than as a name: it read as an
   unknown module (`self.items.len()` became an external call).
-- Python: function bodies arrive empty.
-- TypeScript: `typescript_json_to_xlang.nim` does not compile
-  (`convertTypeParameter` is undeclared).
+- Python: function bodies arrived empty from the original parser; the
+  canonical one (`python_to_xlang_canonical.py`) replaced it, and the older
+  variants are retired.
+- TypeScript, Crystal, Haxe, D: each fed a JSON dialect to a Nim converter
+  that no longer compiled; each front end now writes XLang itself
+  (`src/parsers/STATUS.md`).
 - XLang text format: there is no `+=`, and a prefix operator applies only to
   an atom. (Annotation lists dropping every class member after the first was
   fixed alongside this backend.)

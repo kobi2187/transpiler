@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run script for Kotlin to XLang parser
-# Usage: ./run.sh <kotlin_file_path>
+# Usage: ./run.sh FILE.kt | DIR [OUTDIR]   (src/parsers/README.md)
 
 set -e
 
@@ -12,9 +12,9 @@ if [ ! -f "$JAR_PATH" ]; then
     exit 1
 fi
 
-if [ -z "$1" ]; then
-    echo "Usage: $0 <kotlin_file_path>" >&2
-    exit 1
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "Usage: $0 FILE.kt | DIR [OUTDIR]" >&2
+    exit 2
 fi
 
-java -jar "$JAR_PATH" "$1"
+java -jar "$JAR_PATH" "$@"

@@ -8,19 +8,10 @@ This parser uses Go's standard `go/ast` and `go/parser` packages to parse Go sou
 
 ## Architecture
 
-The parser consists of two stages:
-
-1. **go_to_xlang.go** - Native Go parser that:
-   - Uses `go/ast` and `go/parser` from the Go standard library
-   - Parses `.go` source files into Go's native AST
-   - Converts to intermediate JSON format
-   - Handles all 52+ Go AST node types
-
-2. **go_json_to_xlang.nim** - Nim converter that:
-   - Reads the intermediate JSON from stage 1
-   - Converts to canonical XLang JSON format
-   - Maps Go constructs to XLang node types
-   - Outputs XLang-compatible JSON
+`go_to_xlang.go` uses `go/ast` and `go/parser` from the Go standard library
+and writes canonical XLang JSON itself (the schema in
+`src/core/xlangtypes.nim`); the Nim converter of an earlier intermediate
+JSON is retired.
 
 ## Usage
 
@@ -36,21 +27,18 @@ go build -o go-xlang-parser go_to_xlang.go
 ./go-xlang-parser myfile.go
 ```
 
-This creates `myfile.xlang.json` with the parsed AST.
+This writes `myfile.xljs` beside it: canonical XLang (the schema in
+`src/core/xlangtypes.nim`), ready for the transpiler.
 
 ### Parse a Directory
 
 ```bash
-./go-xlang-parser ./mypackage
+./go-xlang-parser ./mypackage [OUTDIR]
 ```
 
-Recursively processes all `.go` files in the directory.
-
-### Convert to XLang Format (Optional Stage 2)
-
-```bash
-nim c -r go_json_to_xlang.nim myfile.xlang.json > myfile.final.json
-```
+Every `.go` file under the directory, each to `OUTDIR/REL.xljs`; a file
+that fails is logged and the run goes on, with a count at the end. The
+command line is the one every front end shares (`src/parsers/README.md`).
 
 ## Supported Go Constructs
 
@@ -442,7 +430,6 @@ The parser is efficient for large codebases:
 - [ ] Source position preservation in XLang output
 - [ ] Symbol resolution and type information
 - [ ] Cross-reference generation
-- [ ] Direct XLang output (skip intermediate JSON)
 - [ ] Incremental parsing support
 
 ## Contributing
@@ -450,6 +437,5 @@ The parser is efficient for large codebases:
 When adding new Go language features:
 1. Add AST node handling in `convertToXLang()`
 2. Update `go-xlang-mapping.md`
-3. Add test cases to `test_comprehensive.go`
-4. Update Nim converter (`go_json_to_xlang.nim`)
-5. Verify with `./go-xlang-parser test_comprehensive.go`
+3. Add test cases to `test_comprehensive.go`, and a case to `tests/tuck/cases/`
+4. Verify with `./go-xlang-parser test_comprehensive.go` and `tests/tuck/run.sh`
