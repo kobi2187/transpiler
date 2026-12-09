@@ -1,0 +1,10 @@
+Point { x: 1, y: -2 }
+Meters(2.5)
+Circle { center: Point { x: 1, y: -2 }, radius: 1.0 }
+Poly([Point { x: 0, y: 0 }, Point { x: 3, y: 4 }])
+Label("say \"hi\"", '\'')
+Nothing
+Cons(1, Cons(2, Nil))
+Scene { name: "demo", shapes: [Circle { center: Point { x: 1, y: -2 }, radius: 1.0 }, Poly([Point { x: 0, y: 0 }, Point { x: 3, y: 4 }]), Label("say \"hi\"", '\''), Nothing], focus: Some(Point { x: 5, y: 6 }), scale: Meters(0.5), tags: ["a", "b"] }
+None Some(Meters(3.0))
+exit=0

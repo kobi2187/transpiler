@@ -1,0 +1,9 @@
+circle 3.141592653589793
+rect 7
+total 10.141592653589793
+0,1,1,2,3,5,8,13,21,34
+3 2 3
+warmplain
+fib10=55 ok=True
+three
+exit=0

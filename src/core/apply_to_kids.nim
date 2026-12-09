@@ -26,12 +26,14 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     if node.returnType.isSome(): 
       visit node.returnType.get, p
     visit node.body, p
+    for item in node.funcGenericParams.mitems: visit item, p
   of xnkMethodDecl:
     if node.receiver.isSome():
       visit node.receiver.get, p
     for item in node.mparams.mitems: visit item, p
     if node.mreturnType.isSome(): visit node.mreturnType.get, p
     visit node.mbody, p
+    for item in node.methodGenericParams.mitems: visit item, p
 
   of xnkIteratorDecl:
     for item in node.iteratorParams.mitems: visit item, p
@@ -44,6 +46,7 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
 
   of xnkEnumDecl:
     for item in node.enumMembers.mitems: visit item, p
+    for item in node.enumBody.mitems: visit item, p
 
   of xnkVarDecl, xnkLetDecl, xnkConstDecl:
     if node.declType.isSome(): visit node.declType.get, p
@@ -98,6 +101,33 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     visit node.caseBody, p
   of xnkDefaultClause:
     visit node.defaultBody, p
+  of xnkSumTypeDecl:
+    for item in node.sumGenericParams.mitems: visit item, p
+    for item in node.sumVariants.mitems: visit item, p
+  of xnkSumVariant:
+    for item in node.variantFields.mitems: visit item, p
+  of xnkMatchStmt:
+    visit node.matchSubject, p
+    for item in node.matchArms.mitems: visit item, p
+  of xnkMatchArm:
+    visit node.armPattern, p
+    if node.armGuard.isSome(): visit node.armGuard.get, p
+    visit node.armBody, p
+  of xnkBindingPattern:
+    if node.bindSubpattern.isSome(): visit node.bindSubpattern.get, p
+  of xnkVariantPattern:
+    for item in node.patPositional.mitems: visit item, p
+    for item in node.patNamed.mitems: visit item, p
+  of xnkFieldPattern:
+    visit node.fieldPatPattern, p
+  of xnkTuplePattern:
+    for item in node.tuplePatElements.mitems: visit item, p
+  of xnkOrPattern:
+    for item in node.orAlternatives.mitems: visit item, p
+  of xnkPropagateExpr:
+    visit node.propagated, p
+  of xnkInitializerBlock:
+    visit node.initBody, p
   of xnkExternal_ForStmt:
     if node.extForInit.isSome(): visit node.extForInit.get, p
     if node.extForCond.isSome(): visit node.extForCond.get, p
@@ -135,6 +165,10 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
     discard  # label is Option[string], not a node
   of xnkThrowStmt:
     visit node.throwExpr, p
+  of xnkExpressionStmt:
+    visit node.exprStmtExpr, p
+  of xnkDeleteStmt:
+    visit node.deleteTarget, p
   of xnkAssertStmt:
     visit node.assertCond, p
     if node.assertMsg.isSome(): visit node.assertMsg.get, p
@@ -335,11 +369,13 @@ proc visit*(node: var XLangNode, p: proc (x: var XLangNode)) =
   of xnkModuleDecl:
     for item in node.moduleMembers.mitems: visit item, p
   of xnkTypeAlias:
+    for item in node.aliasGenericParams.mitems: visit item, p
     visit node.aliasTarget, p
   of xnkAbstractDecl:
     for item in node.abstractBody.mitems: visit item, p
   of xnkEnumMember:
     if node.enumMemberValue.isSome(): visit node.enumMemberValue.get, p
+    for item in node.enumMemberArgs.mitems: visit item, p
 
   of xnkLibDecl:
     for item in node.libBody.mitems: visit item, p

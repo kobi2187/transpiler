@@ -1,0 +1,20 @@
+top=25 size=4
+cat: 1
+dog: 1
+end: 1
+the: 3
+has cat: true, has cow: false
+[Hello, World] upper=HELLO, WORLD lower=hello, world len=12
+starts=true ends=false contains=true
+Hello, Tuck
+4 parts, joined=a+b++c
+ababab
+khoor, zruog
+[1, 2, 3, 5, 8, 9] min=1 max=9
+[42, 8, 5, 3, 2, 1] contains 8: true
+sum=61
+mean=2.667 sqrt2=1.414214 pow=1024
+abs=7 max=9 min=3
+[0, 0, 0, 0] 4
+removed=20 last=30 left=[10]
+exit=0

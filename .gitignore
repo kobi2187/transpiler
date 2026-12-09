@@ -64,3 +64,4 @@ Thumbs.db
 *.class
 *.jar
 src/parsers/java/lib/
+src/parsers/d/libdparse/

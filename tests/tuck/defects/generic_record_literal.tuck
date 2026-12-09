@@ -1,0 +1,13 @@
+# Tuck defect: a generic record literal with an annotation but no constructor
+#
+# Expected: it builds, as the same literal with `... Map` after it does
+# Actual:   it checks, and the Nim build fails (a tuple of `seq[empty]` where the record was expected)
+# Met:      translated Go maps; the emitter always writes the constructor
+#
+# reproduces: check-accepts-build-fails
+
+type Map[K, V] = {keys: Seq[K], values: Seq[V]}
+
+fn main() -> int:
+  let m: Map[str, int] = {keys: [], values: []}
+  return m.keys.len

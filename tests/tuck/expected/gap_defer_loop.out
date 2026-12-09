@@ -1,0 +1,8 @@
+loop 0
+loop 1
+loop 2
+end of visit
+deferred 2
+deferred 1
+deferred 0
+exit=0

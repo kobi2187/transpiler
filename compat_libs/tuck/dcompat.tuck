@@ -1,0 +1,79 @@
+# dcompat.tuck: D's standard library, as far as a translated D program
+# needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are D's (Phobos').
+
+import xlcore
+import str
+
+# One more in the last place of a run of decimal digits: "1299" is "1300";
+# all nines carry out to a longer run ("999" is "1000").
+fn dDigitsUp({ds: str}) -> str:
+  var out = ""
+  var carry = true
+  var i = ds.len - 1
+  for i >= 0:
+    var d = ({t: ds, index: i} byteAt ^int) - 48
+    if carry:
+      d += 1
+      carry = d == 10
+      if carry:
+        d = 0
+    out = d.toStr + out
+    i -= 1
+  if carry:
+    out = "1" + out
+  return out
+
+# D's text of a double (`writeln`, `to!string`, `format("%s")`): C's `%g`,
+# six significant digits rounded from the exact binary value, half to even,
+# trailing zeros dropped, an exponent when the leading digit's is below -4
+# or at least 6 (`7`, `0.333333`, `3.5`, `1e+06`, `1.5e-05`), and `inf`,
+# `-inf`, `nan`.
+fn dFloatStr({x: f64}) -> str:
+  let s = x.toStr
+  if s == "nan" or s == "-nan":
+    return "nan"
+  if s == "inf" or s == "-inf":
+    return s
+  let neg = ({t: s, index: 0} charAt) == "-"
+  let sign = if neg: "-" else: ""
+  let y = if x < 0.0: 0.0 - x else: x
+  if y == 0.0:
+    return sign + "0"
+  let v = {x: y} floatExact
+  var ds = v.fxDigits
+  # the leading digit's place: ds holds the value times 10^fxPoint
+  var e = ds.len - v.fxPoint - 1
+  if ds.len > 6:
+    let next = ({t: ds, index: 6} byteAt ^int) - 48
+    var rest = false
+    for i in 7 .. (ds.len - 1):
+      if ({t: ds, index: i} charAt) != "0":
+        rest = true
+    let last = ({t: ds, index: 5} byteAt ^int) - 48
+    let up = next > 5 or (next == 5 and (rest or last % 2 == 1))
+    ds = {s: ds, lo: 0, hi: 6} strSlice
+    if up:
+      ds = {ds: ds} dDigitsUp
+      if ds.len > 6:
+        ds = {s: ds, lo: 0, hi: 6} strSlice
+        e += 1
+  var n = ds.len
+  for n > 1 and ({t: ds, index: n - 1} charAt) == "0":
+    n -= 1
+  ds = {s: ds, lo: 0, hi: n} strSlice
+  if e < -4 or e >= 6:
+    var m = {t: ds, index: 0} charAt
+    if n > 1:
+      m = m + "." + ({s: ds, lo: 1, hi: n} strSlice)
+    let ea = if e < 0: 0 - e else: e
+    let es = if e < 0: "-" else: "+"
+    let pad = if ea < 10: "0" else: ""
+    return sign + m + "e" + es + pad + ea.toStr
+  if e < 0:
+    return sign + "0." + ({n: 0 - e - 1} strZeros) + ds
+  if e + 1 >= n:
+    return sign + ds + ({n: e + 1 - n} strZeros)
+  return sign + ({s: ds, lo: 0, hi: e + 1} strSlice) + "." + ({s: ds, lo: e + 1, hi: n} strSlice)

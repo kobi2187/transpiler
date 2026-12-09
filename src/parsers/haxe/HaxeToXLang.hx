@@ -1,1165 +1,770 @@
 /**
- * Comprehensive Haxe to XLang Parser
+ * Haxe to XLang: a compiler macro. Haxe types the input module, and this
+ * converts its typed AST (exact types: Int and Float apart, every field and
+ * call resolved) into the XLang JSON that src/core/xlangtypes.nim defines,
+ * each kind's fields as named there and each operator as the schema spells
+ * it (`add`, `lt`).
  *
- * This parser converts Haxe source code to XLang JSON format using Haxe's
- * typed macro API. It handles all Haxe language constructs exhaustively.
+ * How Haxe's constructs are written in XLang:
+ * - A class is a class: its `var`s fields, its constructor's `super(...)`
+ *   its base call, its statics static. An interface is an interface.
+ * - An enum is a sum type (a constructor's arguments its variant's fields),
+ *   or, when no constructor takes arguments, an enum. A `switch` over one,
+ *   which Haxe types as a switch on the constructor's index with its
+ *   arguments read off in the case, is a match of variant patterns again.
+ * - `if`, `switch` and blocks are values: one in an expression is
+ *   assigned in each branch (an `if` of two plain values is a ternary).
+ * - `/` is true division (Int / Int is a Float in Haxe); `a...b` is the
+ *   range to b - 1; `Null<T>` is an Option; a structure type (`{x:Int}`) a
+ *   data class, and an object literal its construction.
+ * - `Sys.println(x)` prints x's text; `trace(x)` prints "File.hx:line: x".
  *
- * Usage: haxe --run HaxeToXLang <input_file.hx>
- * Output: <input_file.hx>.xlang.json
+ * Usage (from the input's directory):
+ *   haxe -cp . -cp <this dir> --main Module --no-output --macro "HaxeToXLang.run('Module')"
+ * prints the XLang JSON on stdout.
  */
 
-import haxe.macro.Compiler;
 import haxe.macro.Context;
 import haxe.macro.Expr;
 import haxe.macro.Type;
 import haxe.Json;
-import sys.io.File;
-import sys.FileSystem;
 
-using StringTools;
-
-typedef XLangNode = Dynamic;
+using Lambda;
 
 class HaxeToXLang {
-    // Entry point
-    static function main() {
-        var args = Sys.args();
-        if (args.length < 1) {
-            Sys.println("Usage: haxe --run HaxeToXLang <input_file.hx>");
-            Sys.exit(1);
-        }
+    static var shapes:Map<String, String> = new Map();
+    /** The modules whose types the module being converted uses: its imports,
+     *  so a project tells apart two types of one name (h2d.col.Point,
+     *  h3d.col.Point). */
+    static var usedModules:Map<String, Bool> = new Map();
+    /** A structure typedef's shape key → its name, over every module typed. */
+    static var typedefShapes:Map<String, String> = new Map();
+    /** The typer's temporaries met in this module: id → name. */
+    static var temps:Map<Int, String> = new Map();
+    static var extra:Array<Dynamic> = [];
+    static var tempCount = 0;
 
-        var inputFile = args[0];
-        if (!FileSystem.exists(inputFile)) {
-            Sys.println('Error: File not found: $inputFile');
-            Sys.exit(1);
-        }
-
-        try {
-            var outputFile = inputFile + ".xlang.json";
-            var result = parseFile(inputFile);
-            var jsonOutput = Json.stringify(result, null, "  ");
-            File.saveContent(outputFile, jsonOutput);
-            Sys.println('Successfully generated: $outputFile');
-        } catch (e:Dynamic) {
-            Sys.println('Error: $e');
-            Sys.exit(1);
-        }
+    public static function run(module:String) {
+        Context.onAfterTyping(function(types:Array<ModuleType>) {
+            var mods = convertModules(types, m -> m == module);
+            for (m in mods.keys()) Sys.println(Json.stringify(mods.get(m)));
+        });
     }
 
-    static function parseFile(filePath:String):XLangNode {
-        // Read and parse the file content
-        var content = File.getContent(filePath);
+    static var SKIPPED_DIRS = ["node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"];
 
-        // Use Context to parse into typed AST
-        // For now, create a module structure
-        var fileName = haxe.io.Path.withoutDirectory(filePath);
-
-        return {
-            kind: "xnkFile",
-            fileName: fileName,
-            moduleDecls: []
-        };
+    /** Every module whose file is under `root` (outside hidden, dependency and
+     *  build directories), each to `outDir/PATH.xljs`, PATH its module path
+     *  (`a.b.C` is a/b/C): a library's whole source in one typing pass. With
+     *  `only`, that one file (REL) alone. A module the converter cannot
+     *  finish is logged and counted (src/parsers/README.md); haxe_to_xlang.sh
+     *  is the command line around this. */
+    public static function runAll(outDir:String, root:String, ?only:String) {
+        Context.onAfterTyping(function(types:Array<ModuleType>) {
+            var full = haxe.io.Path.addTrailingSlash(sys.FileSystem.fullPath(root));
+            function relOf(file:String):Null<String> {
+                var f = sys.FileSystem.fullPath(file);
+                if (f == null || !StringTools.startsWith(f, full)) return null;
+                var rel = f.substr(full.length);
+                for (part in rel.split("/").slice(0, -1))
+                    if (StringTools.startsWith(part, ".") || SKIPPED_DIRS.indexOf(part) >= 0) return null;
+                return only == null || rel == only ? rel : null;
+            }
+            var failures = new Map<String, String>();
+            var mods = convertModules(types, null, f -> relOf(f) != null, failures);
+            var relOfModule = new Map<String, String>();
+            for (t in types) {
+                var mf = moduleOf(t);
+                var rel = relOf(mf.file);
+                if (rel != null) relOfModule.set(mf.module, rel);
+            }
+            var rels = [for (m in relOfModule.keys()) relOfModule.get(m)];
+            rels.sort((a, b) -> a < b ? -1 : a > b ? 1 : 0);
+            var failed:Array<String> = [];
+            for (m in mods.keys()) {
+                // a module's path is its name (`h2d.col.Point` is h2d/col/Point):
+                // the same as its file's for most, and apart for the modules a
+                // file holds besides (a `@:generic` class's instances) and for
+                // a platform file (`System.js.hx` is module hxd.System)
+                var dest = outDir + "/" + m.split(".").join("/") + ".xljs";
+                sys.FileSystem.createDirectory(haxe.io.Path.directory(dest));
+                sys.io.File.saveContent(dest, Json.stringify(mods.get(m)));
+            }
+            for (m in failures.keys()) {
+                failed.push(relOfModule.get(m) + ": " + failures.get(m));
+                Sys.stderr().writeString("FAIL " + failed[failed.length - 1] + "\n");
+            }
+            failed.sort((a, b) -> a < b ? -1 : a > b ? 1 : 0);
+            Sys.stderr().writeString(rels.length + " files: " + (rels.length - failed.length) + " converted, "
+                                     + failed.length + " failed\n");
+            for (f in failed) Sys.stderr().writeString("  " + f + "\n");
+        });
     }
 
-    //
-    // Module Type Converters
-    //
-
-    static function convertModuleType(m:ModuleType):XLangNode {
-        return switch (m) {
-            case TClassDecl(c):
-                convertClassType(c.get());
-            case TEnumDecl(e):
-                convertEnumType(e.get());
-            case TTypeDecl(t):
-                convertDefType(t.get());
-            case TAbstract(a):
-                convertAbstractType(a.get());
+    static function moduleOf(t:ModuleType):{module:String, file:String} {
+        var b:BaseType = switch (t) {
+            case TClassDecl(c): c.get();
+            case TEnumDecl(e): e.get();
+            case TTypeDecl(d): d.get();
+            case TAbstract(a): a.get();
         };
+        return {module: b.module, file: Context.getPosInfos(b.pos).file};
     }
 
-    static function convertClassType(c:ClassType):XLangNode {
-        var members:Array<XLangNode> = [];
-
-        // Convert instance fields
-        for (field in c.fields.get()) {
-            members.push(convertClassField(field, false));
+    static function convertModules(types:Array<ModuleType>, ?wantModule:String->Bool, ?wantFile:String->Bool,
+                                   ?failures:Map<String, String>):Map<String, Dynamic> {
+        var byModule = new Map<String, Array<ModuleType>>();
+        var files = new Map<String, String>();
+        // a structure literal is typed by its fields, not by the typedef it
+        // was written for: it takes that typedef's name wherever one matches
+        typedefShapes = new Map();
+        for (t in types) switch (t) {
+            case TTypeDecl(d):
+                var dt = d.get();
+                if (dt.params.length == 0) switch (Context.follow(dt.type)) {
+                    case TAnonymous(a):
+                        var key = shapeKey(a.get());
+                        if (!typedefShapes.exists(key)) typedefShapes.set(key, dt.name);
+                    default:
+                }
+            default:
         }
-
-        // Convert static fields
-        for (field in c.statics.get()) {
-            members.push(convertClassField(field, true));
+        for (t in types) {
+            var mf = moduleOf(t);
+            if (wantModule != null && !wantModule(mf.module)) continue;
+            if (wantFile != null && !wantFile(mf.file)) continue;
+            if (!byModule.exists(mf.module)) byModule.set(mf.module, []);
+            byModule.get(mf.module).push(t);
+            files.set(mf.module, mf.file);
         }
-
-        // Add constructor if present
-        if (c.constructor != null) {
-            members.push(convertConstructor(c.constructor.get()));
-        }
-
-        var result:XLangNode = {
-            kind: c.isInterface ? "xnkInterfaceDecl" : "xnkClassDecl",
-            typeNameDecl: c.name,
-            baseTypes: [],
-            members: members,
-            isPrivate: c.isPrivate,
-            isFinal: c.isFinal,
-            isAbstract: c.isAbstract
-        };
-
-        // Add superclass
-        if (c.superClass != null) {
-            result.baseTypes.push(convertTypeRef(c.superClass.t.get()));
-        }
-
-        // Add interfaces
-        for (iface in c.interfaces) {
-            result.baseTypes.push(convertTypeRef(iface.t.get()));
-        }
-
-        // Add type parameters
-        if (c.params.length > 0) {
-            result.typeParams = [for (p in c.params) convertTypeParameter(p)];
-        }
-
-        // Add metadata
-        if (c.meta.get().length > 0) {
-            result.metadata = convertMetadata(c.meta);
-        }
-
-        return result;
-    }
-
-    static function convertEnumType(e:EnumType):XLangNode {
-        var constructors:Array<XLangNode> = [];
-
-        for (name => field in e.constructs) {
-            constructors.push(convertEnumField(field));
-        }
-
-        var result:XLangNode = {
-            kind: "xnkEnumDecl",
-            enumName: e.name,
-            enumMembers: constructors,
-            isPrivate: e.isPrivate
-        };
-
-        // Add type parameters
-        if (e.params.length > 0) {
-            result.typeParams = [for (p in e.params) convertTypeParameter(p)];
-        }
-
-        // Add metadata
-        if (e.meta.get().length > 0) {
-            result.metadata = convertMetadata(e.meta);
-        }
-
-        return result;
-    }
-
-    static function convertDefType(t:DefType):XLangNode {
-        var result:XLangNode = {
-            kind: "xnkTypeDecl",
-            typeDefName: t.name,
-            typeDefBody: convertType(t.type),
-            isPrivate: t.isPrivate
-        };
-
-        // Add type parameters
-        if (t.params.length > 0) {
-            result.typeParams = [for (p in t.params) convertTypeParameter(p)];
-        }
-
-        // Add metadata
-        if (t.meta.get().length > 0) {
-            result.metadata = convertMetadata(t.meta);
-        }
-
-        return result;
-    }
-
-    static function convertAbstractType(a:AbstractType):XLangNode {
-        var result:XLangNode = {
-            kind: "xnkAbstractDecl",
-            abstractName: a.name,
-            abstractType: convertType(a.type),
-            isPrivate: a.isPrivate,
-            fromTypes: [for (t in a.from) convertType(t)],
-            toTypes: [for (t in a.to) convertType(t)]
-        };
-
-        // Add implementation if present
-        if (a.impl != null) {
-            result.abstractImpl = convertClassType(a.impl.get());
-        }
-
-        // Add type parameters
-        if (a.params.length > 0) {
-            result.typeParams = [for (p in a.params) convertTypeParameter(p)];
-        }
-
-        // Add metadata
-        if (a.meta.get().length > 0) {
-            result.metadata = convertMetadata(a.meta);
-        }
-
-        return result;
-    }
-
-    //
-    // Class Member Converters
-    //
-
-    static function convertClassField(field:ClassField, isStatic:Bool):XLangNode {
-        var kind = switch (field.kind) {
-            case FVar(_, _): "xnkFieldDecl";
-            case FMethod(_): "xnkMethodDecl";
-        };
-
-        var result:XLangNode = {
-            kind: kind,
-            name: field.name,
-            type: convertType(field.type),
-            isStatic: isStatic,
-            isPublic: field.isPublic,
-            isFinal: field.isFinal
-        };
-
-        // Add field expression if available
-        if (field.expr() != null) {
-            result.expr = convertTypedExpr(field.expr());
-        }
-
-        // Add metadata
-        if (field.meta.get().length > 0) {
-            result.metadata = convertMetadata(field.meta);
-        }
-
-        // Check for overrides
-        for (meta in field.meta.get()) {
-            if (meta.name == ":override") {
-                result.isOverride = true;
-                break;
+        var out = new Map<String, Dynamic>();
+        for (m in byModule.keys()) {
+            shapes = new Map();
+            temps = new Map();
+            usedModules = new Map();
+            extra = [];
+            try {
+                var decls:Array<Dynamic> = [];
+                for (t in byModule.get(m)) {
+                    switch (t) {
+                        case TClassDecl(c): decls.push(classDecl(c.get()));
+                        case TEnumDecl(e): decls.push(enumDecl(e.get()));
+                        case TTypeDecl(d):
+                            var td = typedefDecl(d.get());
+                            if (td != null) decls.push(td);
+                        default:
+                    }
+                }
+                var imports:Array<Dynamic> = [];
+                var used = [for (u in usedModules.keys()) if (u != m) u];
+                used.sort((a, b) -> a < b ? -1 : a > b ? 1 : 0);
+                for (u in used) imports.push({kind: "xnkImport", importPath: u});
+                out.set(m, {kind: "xnkFile", fileName: haxe.io.Path.withoutDirectory(files.get(m)),
+                            sourceLang: "haxe", moduleDecls: imports.concat(extra).concat(decls)});
+            } catch (e:Dynamic) {
+                var st = haxe.CallStack.exceptionStack();
+                var where = [for (c in st.slice(st.length - 14)) Std.string(c)].join(" < ");
+                if (failures != null) failures.set(m, "converter crashed: " + Std.string(e) + " at " + where);
+                else throw e;
             }
         }
-
-        return result;
+        return out;
     }
 
-    static function convertConstructor(field:ClassField):XLangNode {
-        var result:XLangNode = {
-            kind: "xnkConstructorDecl",
-            constructorParams: [],
-            constructorBody: null
-        };
+    // =========================================================================
+    // Builders
+    // =========================================================================
 
-        // Extract parameters and body from function type
-        switch (field.type) {
-            case TFun(args, ret):
-                result.constructorParams = [for (arg in args) {
-                    kind: "xnkParameter",
-                    paramName: arg.name,
-                    paramType: convertType(arg.t),
-                    paramOptional: arg.opt
-                }];
-            case _:
+    static function ident(n:String):Dynamic return {kind: "xnkIdentifier", identName: n};
+    static function named(n:String):Dynamic return {kind: "xnkNamedType", typeName: n};
+    static function block(s:Array<Dynamic>):Dynamic return {kind: "xnkBlockStmt", blockBody: s};
+    static function ret(v:Dynamic):Dynamic return {kind: "xnkReturnStmt", returnExpr: v};
+    static function asgn(l:Dynamic, r:Dynamic):Dynamic return {kind: "xnkAsgn", asgnLeft: l, asgnRight: r};
+    static function member(e:Dynamic, n:String):Dynamic
+        return {kind: "xnkMemberAccessExpr", memberExpr: e, memberName: n};
+    static function call(c:Dynamic, args:Array<Dynamic>, ctor = false):Dynamic
+        return {kind: "xnkCallExpr", callee: c, args: args, isConstructor: ctor};
+    static function binary(op:String, l:Dynamic, r:Dynamic):Dynamic
+        return {kind: "xnkBinaryExpr", binaryOp: op, binaryLeft: l, binaryRight: r};
+    static function intLit(v:String):Dynamic return {kind: "xnkIntLit", literalValue: v};
+    static function strLit(v:String):Dynamic return {kind: "xnkStringLit", literalValue: v};
+    static function generic(n:String, args:Array<Dynamic>):Dynamic
+        return {kind: "xnkGenericType", genericTypeName: n, genericBase: null, genericArgs: args};
+    static function ifStmt(c:Dynamic, body:Dynamic, els:Dynamic):Dynamic
+        return {kind: "xnkIfStmt", ifCondition: c, ifBody: body, elifBranches: [], elseBody: els};
+    static function toInt(x:Dynamic):Dynamic return {kind: "xnkCastExpr", castExpr: x, castType: named("int")};
+    /** The Float under `x`, `(cast x)` or `x` itself, else null. */
+    static function floatUnder(x:TypedExpr):Null<TypedExpr> {
+        return switch (x.expr) {
+            case TParenthesis(i), TMeta(_, i), TCast(i, null): floatUnder(i);
+            default: isFloat(x.t) ? x : null;
         }
+    }
 
-        // Add body if available
-        if (field.expr() != null) {
-            result.constructorBody = convertTypedExpr(field.expr());
+    static function isFloat(t:Type):Bool
+        return switch (Context.followWithAbstracts(t)) { case TAbstract(a, _): a.get().name == "Float"; default: false; };
+    static function unknown(what:String):Dynamic return {kind: "xnkUnknown", unknownData: what};
+
+    // =========================================================================
+    // Types
+    // =========================================================================
+
+    static function local(v:TVar):String {
+        // the typer's own temporaries (`for` over an array, inlined calls)
+        // are all named "`": each one is a distinct variable
+        // (numbered per module: the typer's ids move with everything it read)
+        if (v.name.length > 0 && v.name.charAt(0) != "`") return v.name;
+        if (!temps.exists(v.id)) temps.set(v.id, "hx" + (Lambda.count(temps) + 1));
+        return temps.get(v.id);
+    }
+
+    static function typeOf(t:Type):Dynamic {
+        switch (t) {
+            case TAbstract(a, params):
+                var at = a.get();
+                switch (at.name) {
+                    case "Int", "UInt": return named("int");
+                    case "Float": return named("float64");
+                    case "Bool": return named("bool");
+                    case "Void": return named("void");
+                    case "Null": return generic("Option", [typeOf(params[0])]);
+                    case "Map", "IMap":
+                        if (params.length == 2)
+                            return {kind: "xnkMapType", keyType: typeOf(params[0]), valueType: typeOf(params[1])};
+                    default:
+                }
+                // an abstract over a type is that type at run time: its
+                // methods are already static calls taking `this`
+                if (!at.meta.has(":coreType"))
+                    return typeOf(haxe.macro.TypeTools.applyTypeParameters(at.type, at.params, params));
+                return named(at.name);
+            case TInst(c, params):
+                var ct = c.get();
+                switch (ct.name) {
+                    case "String": return named("string");
+                    case "Array": return generic("Array", [typeOf(params[0])]);
+                    default:
+                }
+                if (ct.kind.match(KTypeParameter(_))) return named(ct.name);
+                usedModules.set(ct.module, true);
+                return named(ct.name);
+            case TEnum(e, _):
+                usedModules.set(e.get().module, true);
+                return named(e.get().name);
+            case TType(d, params):
+                var dt = d.get();
+                switch (Context.follow(t)) {
+                    case TAnonymous(_): return named(dt.name);
+                    default: return typeOf(Context.follow(t));
+                }
+            case TAnonymous(a): return named(shapeClass(a.get()));
+            case TFun(args, r):
+                return {kind: "xnkFuncType", funcParams: [for (a in args) typeOf(a.t)], funcReturnType: typeOf(r)};
+            case TMono(m):
+                var inner = m.get();
+                return inner == null ? named("Any") : typeOf(inner);
+            case TLazy(f): return typeOf(f());
+            default: return named("Any");
         }
-
-        return result;
     }
 
-    static function convertEnumField(field:EnumField):XLangNode {
-        var result:XLangNode = {
-            kind: "xnkEnumMember",
-            enumMemberName: field.name
-        };
+    static function shapeKey(a:AnonType):String {
+        var fields = a.fields.copy();
+        fields.sort((x, y) -> x.name < y.name ? -1 : 1);
+        return [for (f in fields) f.name + ":" + haxe.macro.TypeTools.toString(f.type)].join(",");
+    }
 
-        // Handle enum constructors with parameters
-        switch (field.type) {
-            case TFun(args, _):
-                result.enumMemberParams = [for (arg in args) {
-                    paramName: arg.name,
-                    paramType: convertType(arg.t)
-                }];
-            case _:
-                result.enumMemberValue = null;
+    /** A structure type (`{x:Int, y:Int}`): a data class, one per shape. */
+    static function shapeClass(a:AnonType):String {
+        var key = shapeKey(a);
+        if (typedefShapes.exists(key)) return typedefShapes.get(key);
+        if (shapes.exists(key)) return shapes.get(key);
+        var name = "Shape" + (Lambda.count(shapes) + 1);
+        shapes.set(key, name);
+        extra.push(classNode(name, [], [for (f in a.fields) field(f.name, typeOf(f.type), null, false)], false));
+        return name;
+    }
+
+    // =========================================================================
+    // Declarations
+    // =========================================================================
+
+    static function field(name:String, t:Dynamic, init:Dynamic, isStatic:Bool, isFinal = false):Dynamic {
+        return {kind: "xnkFieldDecl", fieldName: name, fieldType: t, fieldInitializer: init,
+                fieldIsStatic: isStatic, fieldIsFinal: isFinal, fieldIsVolatile: false, fieldIsTransient: false,
+                fieldIsPrivate: false, fieldIsProtected: false, fieldIsPublic: true};
+    }
+
+    static function classNode(name:String, bases:Array<Dynamic>, members:Array<Dynamic>, isInterface:Bool,
+                              isAbstract = false):Dynamic {
+        return {kind: isInterface ? "xnkInterfaceDecl" : "xnkClassDecl", typeNameDecl: name, baseTypes: bases,
+                members: members, typeIsStatic: false, typeIsFinal: false, typeIsAbstract: isInterface || isAbstract,
+                typeIsPrivate: false, typeIsProtected: false, typeIsPublic: true};
+    }
+
+    static function params(f:TFunc):Array<Dynamic> {
+        return [for (a in f.args) {kind: "xnkParameter", paramName: local(a.v), paramType: typeOf(a.v.t),
+                                   defaultValue: a.value == null ? null : expr(a.value)}];
+    }
+
+    static function method(cf:ClassField, isStatic:Bool, isInterface:Bool):Dynamic {
+        var e = cf.expr();
+        var ps:Array<Dynamic> = [];
+        var rt:Dynamic = named("void");
+        var body = block([]);
+        switch (Context.follow(cf.type)) {
+            case TFun(args, r):
+                rt = typeOf(r);
+                if (e == null) ps = [for (a in args) {kind: "xnkParameter", paramName: a.name, paramType: typeOf(a.t), defaultValue: null}];
+            default:
         }
-
-        // Add metadata
-        if (field.meta.get().length > 0) {
-            result.metadata = convertMetadata(field.meta);
+        if (e != null) switch (e.expr) {
+            case TFunction(f):
+                ps = params(f);
+                body = blockOf(f.expr);
+            default:
         }
-
-        return result;
+        return {kind: "xnkMethodDecl", receiver: null, methodName: cf.name, mparams: ps, mreturnType: rt,
+                mbody: body, methodGenericParams: [], methodIsAsync: false, methodIsStatic: isStatic,
+                methodIsAbstract: isInterface || e == null, methodIsFinal: false, methodIsPrivate: false,
+                methodIsProtected: false, methodIsPublic: true};
     }
 
-    //
-    // Type Converters
-    //
-
-    static function convertType(t:Type):XLangNode {
-        return switch (t) {
-            case TMono(ref):
-                var inner = ref.get();
-                if (inner != null) convertType(inner) else {
-                    kind: "xnkNamedType",
-                    typeName: "Dynamic"
-                };
-
-            case TEnum(ref, params):
-                if (params.length > 0) {
-                    kind: "xnkGenericType",
-                    genericBase: {kind: "xnkNamedType", typeName: ref.get().name},
-                    genericArgs: [for (p in params) convertType(p)]
-                } else {
-                    kind: "xnkNamedType",
-                    typeName: ref.get().name
-                };
-
-            case TInst(ref, params):
-                if (params.length > 0) {
-                    kind: "xnkGenericType",
-                    genericBase: {kind: "xnkNamedType", typeName: ref.get().name},
-                    genericArgs: [for (p in params) convertType(p)]
-                } else {
-                    kind: "xnkNamedType",
-                    typeName: ref.get().name
-                };
-
-            case TType(ref, params):
-                if (params.length > 0) {
-                    kind: "xnkGenericType",
-                    genericBase: {kind: "xnkNamedType", typeName: ref.get().name},
-                    genericArgs: [for (p in params) convertType(p)]
-                } else {
-                    kind: "xnkNamedType",
-                    typeName: ref.get().name
-                };
-
-            case TFun(args, ret):
-                {
-                    kind: "xnkFuncType",
-                    funcTypeParams: [for (arg in args) {
-                        kind: "xnkParameter",
-                        paramName: arg.name,
-                        paramType: convertType(arg.t),
-                        paramOptional: arg.opt
-                    }],
-                    funcTypeReturn: convertType(ret)
-                };
-
-            case TAnonymous(ref):
-                {
-                    kind: "xnkStructDecl",
-                    typeNameDecl: "",
-                    members: [for (field in ref.get().fields) convertAnonField(field)],
-                    isAnonymous: true
-                };
-
-            case TDynamic(inner):
-                if (inner != null) {
-                    kind: "xnkDynamicType",
-                    dynamicConstraint: convertType(inner)
-                } else {
-                    kind: "xnkDynamicType",
-                    dynamicConstraint: null
-                };
-
-            case TLazy(f):
-                convertType(f());
-
-            case TAbstract(ref, params):
-                if (params.length > 0) {
-                    kind: "xnkGenericType",
-                    genericBase: {kind: "xnkAbstractType", abstractName: ref.get().name},
-                    genericArgs: [for (p in params) convertType(p)]
-                } else {
-                    kind: "xnkAbstractType",
-                    abstractName: ref.get().name
-                };
-        };
-    }
-
-    static function convertAnonField(field:ClassField):XLangNode {
-        return {
-            kind: "xnkFieldDecl",
-            fieldName: field.name,
-            fieldType: convertType(field.type)
-        };
-    }
-
-    static function convertTypeRef(c:ClassType):XLangNode {
-        return {
-            kind: "xnkNamedType",
-            typeName: c.name
-        };
-    }
-
-    static function convertTypeParameter(p:TypeParameter):XLangNode {
-        var result:XLangNode = {
-            kind: "xnkGenericParameter",
-            genericParamName: p.name
-        };
-
-        if (p.constraints.length > 0) {
-            result.genericParamConstraints = [for (c in p.constraints) convertType(c)];
+    static function classDecl(c:ClassType):Dynamic {
+        var members:Array<Dynamic> = [];
+        for (cf in c.fields.get()) {
+            switch (cf.kind) {
+                case FVar(_, _):
+                    var e = cf.expr();
+                    members.push(field(cf.name, typeOf(cf.type), e == null ? null : expr(e), false));
+                case FMethod(_):
+                    members.push(method(cf, false, c.isInterface));
+            }
         }
-
-        return result;
+        for (cf in c.statics.get()) {
+            switch (cf.kind) {
+                case FVar(read, _):
+                    // `static inline var` is a constant: the typer has
+                    // already put its value at every read
+                    var e = cf.expr();
+                    members.push(field(cf.name, typeOf(cf.type), e == null ? null : expr(e), true,
+                                       cf.isFinal || read.match(AccInline)));
+                case FMethod(_):
+                    members.push(method(cf, true, false));
+            }
+        }
+        if (c.constructor != null) members.push(constructor(c.constructor.get()));
+        var bases:Array<Dynamic> = [];
+        if (c.superClass != null) bases.push(named(c.superClass.t.get().name));
+        for (i in c.interfaces) bases.push(named(i.t.get().name));
+        return classNode(c.name, bases, members, c.isInterface, c.isAbstract);
     }
 
-    //
-    // Typed Expression Converters - Complete Coverage of TypedExprDef
-    //
+    /** `new(...)`: a `super(...)` in it is its base call. */
+    static function constructor(cf:ClassField):Dynamic {
+        var ps:Array<Dynamic> = [];
+        var inits:Array<Dynamic> = [];
+        var body:Array<Dynamic> = [];
+        var e = cf.expr();
+        if (e != null) switch (e.expr) {
+            case TFunction(f):
+                ps = params(f);
+                for (s in statementsOf(f.expr)) {
+                    switch (s.expr) {
+                        case TCall({expr: TConst(TSuper)}, args):
+                            inits.push({kind: "xnkBaseCall", arguments: [for (a in args) expr(a)]});
+                        default:
+                            body = body.concat(stmt(s));
+                    }
+                }
+            default:
+        }
+        return {kind: "xnkConstructorDecl", constructorParams: ps, constructorInitializers: inits,
+                constructorBody: block(body), constructorIsPrivate: false, constructorIsProtected: false,
+                constructorIsPublic: true};
+    }
 
-    static function convertTypedExpr(e:TypedExpr):XLangNode {
-        if (e == null) return null;
+    static function enumDecl(e:EnumType):Dynamic {
+        var hasArgs = false;
+        for (n in e.names) switch (e.constructs.get(n).type) {
+            case TFun(_, _): hasArgs = true;
+            default:
+        }
+        if (!hasArgs) {
+            return {kind: "xnkEnumDecl", enumName: e.name,
+                    enumMembers: [for (n in e.names) {kind: "xnkEnumMember", enumMemberName: n, enumMemberValue: null,
+                                                      enumMemberArgs: []}],
+                    enumBody: [], enumIsPrivate: false, enumIsProtected: false, enumIsPublic: true};
+        }
+        var variants:Array<Dynamic> = [];
+        for (n in e.names) {
+            var fields:Array<Dynamic> = [];
+            switch (e.constructs.get(n).type) {
+                case TFun(args, _):
+                    for (a in args) fields.push(field(a.name, typeOf(a.t), null, false));
+                default:
+            }
+            variants.push({kind: "xnkSumVariant", variantName: n, variantFields: fields, variantIsTuple: false});
+        }
+        return {kind: "xnkSumTypeDecl", sumName: e.name, sumGenericParams: [], sumVariants: variants,
+                sumIsPublic: true};
+    }
 
+    static function typedefDecl(d:DefType):Dynamic {
+        switch (Context.follow(d.type)) {
+            case TAnonymous(a):
+                var af = a.get();
+                return classNode(d.name, [], [for (f in af.fields) field(f.name, typeOf(f.type), null, false)], false);
+            default:
+                return {kind: "xnkTypeAlias", aliasName: d.name, aliasGenericParams: [], aliasTarget: typeOf(d.type)};
+        }
+    }
+
+    // =========================================================================
+    // Statements; a value handed to a sink
+    // =========================================================================
+
+    static function statementsOf(e:TypedExpr):Array<TypedExpr> {
+        if (e == null) return [];
         return switch (e.expr) {
-            // Literals and constants
+            case TBlock(el): el;
+            case TMeta(_, inner): statementsOf(inner);
+            default: [e];
+        }
+    }
+
+    static function blockOf(e:TypedExpr):Dynamic {
+        var out:Array<Dynamic> = [];
+        for (s in statementsOf(e)) out = out.concat(stmt(s));
+        return block(out);
+    }
+
+    static function isSimple(e:TypedExpr):Bool {
+        return switch (e.expr) {
+            case TBlock(el): el.length == 1 && isSimple(el[0]);
+            case TIf(_, a, b): b != null && isSimple(a) && isSimple(b);
+            case TSwitch(_, _, _), TTry(_, _), TWhile(_, _, _), TFor(_, _, _), TReturn(_), TThrow(_): false;
+            case TParenthesis(i), TMeta(_, i): isSimple(i);
+            default: true;
+        }
+    }
+
+    static function single(e:TypedExpr):TypedExpr {
+        return switch (e.expr) {
+            case TBlock([one]): single(one);
+            case TParenthesis(i), TMeta(_, i): single(i);
+            default: e;
+        }
+    }
+
+    /** The statements that compute `e` and hand its value to `sink`. */
+    static function valueStmts(e:TypedExpr, sink:Dynamic->Dynamic):Array<Dynamic> {
+        switch (e.expr) {
+            case TIf(c, a, b) if (b != null && (!isSimple(e) || enumTest(c) != null)):
+                var t = enumTest(c);
+                if (t != null) return [enumIf(t, a, b, x -> block(valueBlock(x, sink)))];
+                return [ifStmt(expr(c), block(valueBlock(a, sink)), block(valueBlock(b, sink)))];
+            case TSwitch(_, _, _): return [switchStmt(e, sink)];
+            case TBlock(el) if (el.length != 1):
+                return valueBlock(e, sink);
+            case TParenthesis(i), TMeta(_, i): return valueStmts(i, sink);
+            case TReturn(_), TThrow(_), TBreak, TContinue: return stmt(e);
+            default: return [sink(expr(e))];
+        }
+    }
+
+    static function valueBlock(e:TypedExpr, sink:Dynamic->Dynamic):Array<Dynamic> {
+        var ss = statementsOf(e);
+        var out:Array<Dynamic> = [];
+        for (i in 0...ss.length) out = out.concat(i == ss.length - 1 ? valueStmts(ss[i], sink) : stmt(ss[i]));
+        return out;
+    }
+
+    static function stmt(e:TypedExpr):Array<Dynamic> {
+        switch (e.expr) {
+            case TBlock(el):
+                var out:Array<Dynamic> = [];
+                for (s in el) out = out.concat(stmt(s));
+                return [block(out)];
+            case TVar(v, init):
+                if (init != null && !isSimple(init)) {
+                    var decl:Dynamic = {kind: "xnkVarDecl", declName: local(v), declType: typeOf(v.t), initializer: null};
+                    var out:Array<Dynamic> = [decl];
+                    return out.concat(valueStmts(init, x -> asgn(ident(local(v)), x)));
+                }
+                return [{kind: "xnkVarDecl", declName: local(v), declType: typeOf(v.t),
+                         initializer: init == null ? null : expr(init)}];
+            case TIf(c, a, b):
+                var t = enumTest(c);
+                if (t != null) return [enumIf(t, a, b, blockOf)];
+                return [ifStmt(expr(c), blockOf(a), b == null ? null : blockOf(b))];
+            case TWhile(c, body, normal):
+                if (normal) return [{kind: "xnkWhileStmt", whileCondition: expr(c), whileBody: blockOf(body)}];
+                return [{kind: "xnkDoWhileStmt", whileCondition: expr(c), whileBody: blockOf(body)}];
+            case TFor(v, it, body):
+                return [{kind: "xnkForeachStmt", foreachVar: ident(local(v)), foreachIter: iterOf(it),
+                         foreachBody: blockOf(body)}];
+            case TSwitch(_, _, _): return [switchStmt(e, null)];
+            case TReturn(v):
+                // `return switch ...` / `return if ...`: each arm returns
+                if (v == null) return [ret(null)];
+                return valueStmts(v, x -> ret(x));
+            case TBreak: return [{kind: "xnkBreakStmt", label: null}];
+            case TContinue: return [{kind: "xnkContinueStmt", label: null}];
+            case TThrow(v): return [{kind: "xnkThrowStmt", throwExpr: expr(v)}];
+            case TTry(body, catches):
+                return [{kind: "xnkTryStmt", tryBody: blockOf(body),
+                         catchClauses: [for (c in catches) {kind: "xnkCatchStmt", catchType: typeOf(c.v.t),
+                                                             catchVar: local(c.v), catchBody: blockOf(c.expr)}],
+                         finallyClause: null}];
+            case TBinop(OpAssign, l, r) if (!isSimple(r)):
+                var target = expr(l);
+                return valueStmts(r, x -> asgn(target, x));
+            case TMeta(_, inner), TParenthesis(inner): return stmt(inner);
+            default: return [expr(e)];
+        }
+    }
+
+    /** `0...n`: the range to n - 1; an array or anything else as it is. */
+    static function iterOf(it:TypedExpr):Dynamic {
+        switch (it.expr) {
+            case TBinop(OpInterval, a, b): return binary("range", expr(a), binary("sub", expr(b), intLit("1")));
+            case TNew(c, _, [a, b]) if (c.get().name == "IntIterator"):
+                return binary("range", expr(a), binary("sub", expr(b), intLit("1")));
+            case TParenthesis(i), TMeta(_, i): return iterOf(i);
+            default: return expr(it);
+        }
+    }
+
+    /** A `switch`: a match. Over an enum, which Haxe types as a switch on the
+     *  constructor's index with its arguments read in the case, the case is
+     *  a variant pattern binding those arguments. */
+    static function switchStmt(e:TypedExpr, sink:Dynamic->Dynamic):Dynamic {
+        var body = (x:TypedExpr) -> sink == null ? blockOf(x) : block(valueBlock(x, sink));
+        switch (e.expr) {
+            case TSwitch(subj, cases, edef):
+                var en:EnumType = null;
+                var target = subj;
+                switch (stripMeta(subj).expr) {
+                    case TEnumIndex(x):
+                        target = x;
+                        switch (Context.follow(x.t)) {
+                            case TEnum(r, _): en = r.get();
+                            default:
+                        }
+                    default:
+                }
+                var arms:Array<Dynamic> = [];
+                for (c in cases) {
+                    var alts:Array<Dynamic> = [];
+                    var caseBody = c.expr;
+                    for (v in c.values) {
+                        if (en != null) {
+                            var idx = switch (stripMeta(v).expr) { case TConst(TInt(i)): i; default: -1; };
+                            var arm = variantArm(en, idx, caseBody);
+                            caseBody = arm.rest;
+                            alts.push(arm.pat);
+                        } else {
+                            alts.push(expr(v));
+                        }
+                    }
+                    var pat:Dynamic = alts.length == 1 ? alts[0] : {kind: "xnkOrPattern", orAlternatives: alts};
+                    arms.push({kind: "xnkMatchArm", armPattern: pat, armGuard: null, armBody: body(caseBody)});
+                }
+                if (edef != null) arms.push({kind: "xnkMatchArm", armPattern: {kind: "xnkWildcardPattern"},
+                                             armGuard: null, armBody: body(edef)});
+                return {kind: "xnkMatchStmt", matchSubject: expr(target), matchArms: arms};
+            default:
+                return unknown("switch");
+        }
+    }
+
+    /** The pattern for constructor `idx` of `en`: the case's leading `var x =
+     *  <argument i>`s are its bindings, and the rest of the case its body. */
+    static function variantArm(en:EnumType, idx:Int, body:TypedExpr):{pat:Dynamic, rest:TypedExpr} {
+        var name = idx >= 0 && idx < en.names.length ? en.names[idx] : "?";
+        var ctor = en.constructs.get(name);
+        var nargs = ctor == null ? 0 : switch (ctor.type) { case TFun(a, _): a.length; default: 0; };
+        var subs:Array<Dynamic> = [for (_ in 0...nargs) {kind: "xnkWildcardPattern"}];
+        var rest:Array<TypedExpr> = [];
+        var leading = true;
+        for (s in statementsOf(body)) {
+            switch (s.expr) {
+                case TVar(bv, {expr: TEnumParameter(_, _, i)}) if (leading && i < nargs):
+                    subs[i] = {kind: "xnkBindingPattern", bindName: local(bv), bindSubpattern: null};
+                default:
+                    leading = false;
+                    rest.push(s);
+            }
+        }
+        var pat = {kind: "xnkVariantPattern", patTypeName: en.name, patVariantName: name,
+                   patPositional: nargs > 0 ? subs : [], patNamed: [], patHasRest: false};
+        return {pat: pat, rest: {expr: TBlock(rest), t: body.t, pos: body.pos}};
+    }
+
+    /** `x.index == k` on an enum value: how Haxe types a switch of one
+     *  constructor, and `x.match(Foo(_))`. */
+    static function enumTest(c:TypedExpr):{x:TypedExpr, en:EnumType, idx:Int} {
+        switch (stripMeta(c).expr) {
+            case TBinop(OpEq, a, b):
+                var ia = stripMeta(a), ib = stripMeta(b);
+                switch [ia.expr, ib.expr] {
+                    case [TEnumIndex(x), TConst(TInt(k))], [TConst(TInt(k)), TEnumIndex(x)]:
+                        switch (Context.follow(x.t)) {
+                            case TEnum(r, _): return {x: x, en: r.get(), idx: k};
+                            default:
+                        }
+                    default:
+                }
+            default:
+        }
+        return null;
+    }
+
+    /** `if (x.index == k) a else b`: a match of that constructor, else `b`. */
+    static function enumIf(t:{x:TypedExpr, en:EnumType, idx:Int}, a:TypedExpr, b:TypedExpr,
+                           body:TypedExpr->Dynamic):Dynamic {
+        var arm = variantArm(t.en, t.idx, a);
+        var arms:Array<Dynamic> = [{kind: "xnkMatchArm", armPattern: arm.pat, armGuard: null, armBody: body(arm.rest)}];
+        arms.push({kind: "xnkMatchArm", armPattern: {kind: "xnkWildcardPattern"}, armGuard: null,
+                   armBody: b == null ? block([]) : body(b)});
+        return {kind: "xnkMatchStmt", matchSubject: expr(t.x), matchArms: arms};
+    }
+
+    static function stripMeta(e:TypedExpr):TypedExpr {
+        return switch (e.expr) {
+            case TMeta(_, i), TParenthesis(i): stripMeta(i);
+            default: e;
+        }
+    }
+
+    // =========================================================================
+    // Expressions
+    // =========================================================================
+
+    static function binop(op:Binop):String {
+        return switch (op) {
+            case OpAdd: "add"; case OpSub: "sub"; case OpMult: "mul"; case OpDiv: "div"; case OpMod: "mod";
+            case OpEq: "eq"; case OpNotEq: "neq"; case OpLt: "lt"; case OpLte: "le"; case OpGt: "gt";
+            case OpGte: "ge"; case OpBoolAnd: "and"; case OpBoolOr: "or"; case OpAnd: "bitand";
+            case OpOr: "bitor"; case OpXor: "bitxor"; case OpShl: "shl"; case OpShr: "shr"; case OpUShr: "shru";
+            case OpNullCoal: "nullcoalesce";
+            default: null;
+        }
+    }
+
+    static function expr(e:TypedExpr):Dynamic {
+        switch (e.expr) {
             case TConst(c):
-                convertTConstant(c);
-
-            // Variable references
-            case TLocal(v):
-                {
-                    kind: "xnkIdentifier",
-                    identName: v.name
+                return switch (c) {
+                    case TInt(i): intLit(Std.string(i));
+                    case TFloat(s): {kind: "xnkFloatLit", literalValue: s.indexOf(".") >= 0 || s.indexOf("e") >= 0 ? s : s + ".0"};
+                    case TString(s): strLit(s);
+                    case TBool(b): {kind: "xnkBoolLit", boolValue: b};
+                    case TNull: {kind: "xnkNilLit"};
+                    case TThis: {kind: "xnkThisExpr"};
+                    case TSuper: {kind: "xnkBaseExpr"};
                 };
-
-            // Array access: e1[e2]
-            case TArray(e1, e2):
-                {
-                    kind: "xnkIndexExpr",
-                    indexTarget: convertTypedExpr(e1),
-                    indexValue: convertTypedExpr(e2)
-                };
-
-            // Binary operations: e1 op e2
-            case TBinop(op, e1, e2):
-                {
-                    kind: "xnkBinaryExpr",
-                    binaryOp: binopToString(op),
-                    binaryLeft: convertTypedExpr(e1),
-                    binaryRight: convertTypedExpr(e2)
-                };
-
-            // Field access: e.field
-            case TField(e1, fa):
-                {
-                    kind: "xnkMemberAccessExpr",
-                    memberObject: convertTypedExpr(e1),
-                    memberName: fieldAccessName(fa)
-                };
-
-            // Type expression
-            case TTypeExpr(m):
-                {
-                    kind: "xnkNamedType",
-                    typeName: moduleTypeName(m)
-                };
-
-            // Parenthesized expression - transparent
-            case TParenthesis(e1):
-                convertTypedExpr(e1);
-
-            // Object declaration: {field: value, ...}
+            case TLocal(v): return ident(local(v));
+            case TIdent(s): return ident(s);
+            case TParenthesis(i), TMeta(_, i): return expr(i);
+            case TCast(i, _): return expr(i);
+            case TTypeExpr(m): return ident(moduleTypeName(m));
+            case TArray(a, i): return {kind: "xnkIndexExpr", indexExpr: expr(a), indexArgs: [expr(i)]};
+            case TArrayDecl(el): return {kind: "xnkSequenceLiteral", elements: [for (x in el) expr(x)], collectionType: null};
             case TObjectDecl(fields):
-                {
-                    kind: "xnkDictExpr",
-                    dictEntries: [for (field in fields) {
-                        key: {kind: "xnkStringLit", stringValue: field.name},
-                        value: convertTypedExpr(field.expr)
-                    }]
+                var t = typeOf(e.t);
+                return call(t, [for (f in fields) {kind: "xnkArgument", argName: f.name, argValue: expr(f.expr)}], true);
+            case TBinop(OpAssign, l, r): return asgn(expr(l), expr(r));
+            case TBinop(OpAssignOp(op), l, r): return binary(binop(op) + "a", expr(l), expr(r));
+            case TBinop(OpInterval, a, b): return binary("range", expr(a), binary("sub", expr(b), intLit("1")));
+            case TBinop(OpOr, l, {expr: TConst(TInt(0))}) if (floatUnder(l) != null):
+                // `Std.int(x)` as the JS target inlines it, `(cast x) | 0`:
+                // truncation
+                return toInt(expr(floatUnder(l)));
+            case TBinop(op, l, r):
+                var o = binop(op);
+                return o == null ? unknown(Std.string(op)) : binary(o, expr(l), expr(r));
+            case TUnop(op, post, x):
+                var o = switch (op) {
+                    case OpIncrement: post ? "postinc" : "preinc";
+                    case OpDecrement: post ? "postdec" : "predec";
+                    case OpNot: "not"; case OpNeg: "neg"; case OpNegBits: "bitnot";
+                    default: null;
                 };
-
-            // Array declaration: [e1, e2, ...]
-            case TArrayDecl(elements):
-                {
-                    kind: "xnkArrayLiteral",
-                    arrayElements: [for (elem in elements) convertTypedExpr(elem)]
-                };
-
-            // Function call: e(args)
-            case TCall(e1, args):
-                {
-                    kind: "xnkCallExpr",
-                    callExpr: convertTypedExpr(e1),
-                    callArgs: [for (arg in args) convertTypedExpr(arg)]
-                };
-
-            // Constructor call: new Type(args)
+                return o == null ? unknown("unop") : {kind: "xnkUnaryExpr", unaryOp: o, unaryOperand: expr(x)};
+            case TField(obj, fa): return fieldExpr(obj, fa);
+            case TCall(f, args): return callExpr(f, args, e);
             case TNew(c, params, args):
-                {
-                    kind: "xnkCallExpr",
-                    callExpr: {
-                        kind: "xnkNamedType",
-                        typeName: c.get().name
-                    },
-                    callArgs: [for (arg in args) convertTypedExpr(arg)]
-                };
-
-            // Unary operations: op e or e op
-            case TUnop(op, postFix, e1):
-                {
-                    kind: "xnkUnaryExpr",
-                    unaryOp: unopToString(op),
-                    unaryOperand: convertTypedExpr(e1),
-                    isPostfix: postFix
-                };
-
-            // Function/lambda expression
-            case TFunction(tf):
-                {
-                    kind: "xnkLambdaExpr",
-                    lambdaParams: [for (arg in tf.args) {
-                        kind: "xnkParameter",
-                        paramName: arg.v.name,
-                        paramType: convertType(arg.v.t)
-                    }],
-                    lambdaBody: convertTypedExpr(tf.expr),
-                    lambdaReturnType: convertType(tf.t)
-                };
-
-            // Variable declaration: var x = e
-            case TVar(v, expr):
-                {
-                    kind: "xnkVarDecl",
-                    declName: v.name,
-                    declType: convertType(v.t),
-                    declInit: expr != null ? convertTypedExpr(expr) : null
-                };
-
-            // Block statement: {e1; e2; ...}
-            case TBlock(exprs):
-                {
-                    kind: "xnkBlockStmt",
-                    blockBody: [for (expr in exprs) convertTypedExpr(expr)]
-                };
-
-            // For loop: for (v in e1) e2
-            case TFor(v, e1, e2):
-                {
-                    kind: "xnkForeachStmt",
-                    foreachVar: {kind: "xnkIdentifier", identName: v.name},
-                    foreachIter: convertTypedExpr(e1),
-                    foreachBody: convertTypedExpr(e2)
-                };
-
-            // If statement: if (cond) eif else eelse
-            case TIf(econd, eif, eelse):
-                {
-                    kind: "xnkIfStmt",
-                    ifCondition: convertTypedExpr(econd),
-                    ifThen: convertTypedExpr(eif),
-                    ifElse: eelse != null ? convertTypedExpr(eelse) : null
-                };
-
-            // While/Do-while loop
-            case TWhile(econd, ebody, normalWhile):
-                if (normalWhile) {
-                    {
-                        kind: "xnkWhileStmt",
-                        whileCondition: convertTypedExpr(econd),
-                        whileBody: convertTypedExpr(ebody)
-                    }
-                } else {
-                    {
-                        kind: "xnkDoWhileStmt",
-                        doWhileCondition: convertTypedExpr(econd),
-                        doWhileBody: convertTypedExpr(ebody)
-                    }
-                };
-
-            // Switch/pattern matching
-            case TSwitch(e1, cases, edef):
-                {
-                    kind: "xnkSwitchStmt",
-                    switchExpr: convertTypedExpr(e1),
-                    switchCases: [for (c in cases) {
-                        kind: "xnkSwitchCase",
-                        caseConditions: [for (v in c.values) convertTypedExpr(v)],
-                        caseBody: convertTypedExpr(c.expr)
-                    }],
-                    switchDefault: edef != null ? convertTypedExpr(edef) : null
-                };
-
-            // Try-catch
-            case TTry(ebody, catches):
-                {
-                    kind: "xnkTryStmt",
-                    tryBody: convertTypedExpr(ebody),
-                    tryCatches: [for (c in catches) {
-                        kind: "xnkCatchStmt",
-                        catchType: convertType(c.v.t),
-                        catchName: c.v.name,
-                        catchBody: convertTypedExpr(c.expr)
-                    }]
-                };
-
-            // Return statement
-            case TReturn(e1):
-                {
-                    kind: "xnkReturnStmt",
-                    returnExpr: e1 != null ? convertTypedExpr(e1) : null
-                };
-
-            // Break statement
-            case TBreak:
-                {kind: "xnkBreakStmt"};
-
-            // Continue statement
-            case TContinue:
-                {kind: "xnkContinueStmt"};
-
-            // Throw statement
-            case TThrow(e1):
-                {
-                    kind: "xnkThrowStmt",
-                    throwExpr: convertTypedExpr(e1)
-                };
-
-            // Type cast
-            case TCast(e1, m):
-                {
-                    kind: "xnkCastExpr",
-                    castExpr: convertTypedExpr(e1),
-                    castType: m != null ? {kind: "xnkNamedType", typeName: moduleTypeName(m)} : null
-                };
-
-            // Metadata
-            case TMeta(m, e1):
-                {
-                    kind: "xnkMetadata",
-                    metadataName: m.name,
-                    metadataArgs: m.params != null ? [for (p in m.params) convertExpr(p)] : [],
-                    metadataExpr: convertTypedExpr(e1)
-                };
-
-            // Enum parameter access
-            case TEnumParameter(e1, ef, index):
-                {
-                    kind: "xnkMemberAccessExpr",
-                    memberObject: convertTypedExpr(e1),
-                    memberName: ef.name + "_" + index
-                };
-
-            // Enum index access
-            case TEnumIndex(e1):
-                {
-                    kind: "xnkCallExpr",
-                    callExpr: {kind: "xnkIdentifier", identName: "enumIndex"},
-                    callArgs: [convertTypedExpr(e1)]
-                };
-
-            // Identifier (rare in typed AST)
-            case TIdent(s):
-                {
-                    kind: "xnkIdentifier",
-                    identName: s
-                };
-        };
-    }
-
-    //
-    // Untyped Expression Converters - For macro/compile-time expressions
-    //
-
-    static function convertExpr(e:Expr):XLangNode {
-        if (e == null) return null;
-
-        return switch (e.expr) {
-            case EConst(c):
-                convertConstant(c);
-
-            case EArray(e1, e2):
-                {
-                    kind: "xnkIndexExpr",
-                    indexTarget: convertExpr(e1),
-                    indexValue: convertExpr(e2)
-                };
-
-            case EBinop(op, e1, e2):
-                {
-                    kind: "xnkBinaryExpr",
-                    binaryOp: binopToString(op),
-                    binaryLeft: convertExpr(e1),
-                    binaryRight: convertExpr(e2)
-                };
-
-            case EField(e1, field):
-                {
-                    kind: "xnkMemberAccessExpr",
-                    memberObject: convertExpr(e1),
-                    memberName: field
-                };
-
-            case EParenthesis(e1):
-                convertExpr(e1);
-
-            case EObjectDecl(fields):
-                {
-                    kind: "xnkDictExpr",
-                    dictEntries: [for (field in fields) {
-                        key: {kind: "xnkStringLit", stringValue: field.field},
-                        value: convertExpr(field.expr)
-                    }]
-                };
-
-            case EArrayDecl(values):
-                {
-                    kind: "xnkArrayLiteral",
-                    arrayElements: [for (v in values) convertExpr(v)]
-                };
-
-            case ECall(e1, params):
-                {
-                    kind: "xnkCallExpr",
-                    callExpr: convertExpr(e1),
-                    callArgs: [for (p in params) convertExpr(p)]
-                };
-
-            case ENew(t, params):
-                {
-                    kind: "xnkCallExpr",
-                    callExpr: convertTypePath(t),
-                    callArgs: [for (p in params) convertExpr(p)]
-                };
-
-            case EUnop(op, postFix, e1):
-                {
-                    kind: "xnkUnaryExpr",
-                    unaryOp: unopToString(op),
-                    unaryOperand: convertExpr(e1),
-                    isPostfix: postFix
-                };
-
-            case EVars(vars):
-                if (vars.length == 1) {
-                    convertVarDecl(vars[0]);
-                } else {
-                    {
-                        kind: "xnkBlockStmt",
-                        blockBody: [for (v in vars) convertVarDecl(v)]
-                    };
-                };
-
-            case EFunction(kind, f):
-                convertFunction(kind, f);
-
-            case EBlock(exprs):
-                {
-                    kind: "xnkBlockStmt",
-                    blockBody: [for (expr in exprs) convertExpr(expr)]
-                };
-
-            case EFor(it, expr):
-                convertForExpr(it, expr);
-
-            case EIf(econd, eif, eelse):
-                {
-                    kind: "xnkIfStmt",
-                    ifCondition: convertExpr(econd),
-                    ifThen: convertExpr(eif),
-                    ifElse: eelse != null ? convertExpr(eelse) : null
-                };
-
-            case EWhile(econd, e1, normalWhile):
-                if (normalWhile) {
-                    {
-                        kind: "xnkWhileStmt",
-                        whileCondition: convertExpr(econd),
-                        whileBody: convertExpr(e1)
-                    }
-                } else {
-                    {
-                        kind: "xnkDoWhileStmt",
-                        doWhileCondition: convertExpr(econd),
-                        doWhileBody: convertExpr(e1)
-                    }
-                };
-
-            case ESwitch(e1, cases, edef):
-                {
-                    kind: "xnkSwitchStmt",
-                    switchExpr: convertExpr(e1),
-                    switchCases: [for (c in cases) {
-                        kind: "xnkSwitchCase",
-                        caseConditions: [for (v in c.values) convertExpr(v)],
-                        caseGuard: c.guard != null ? convertExpr(c.guard) : null,
-                        caseBody: c.expr != null ? convertExpr(c.expr) : null
-                    }],
-                    switchDefault: edef != null && edef.expr != null ? convertExpr(edef.expr) : null
-                };
-
-            case ETry(e1, catches):
-                {
-                    kind: "xnkTryStmt",
-                    tryBody: convertExpr(e1),
-                    tryCatches: [for (c in catches) {
-                        kind: "xnkCatchStmt",
-                        catchType: convertComplexType(c.type),
-                        catchName: c.name,
-                        catchBody: convertExpr(c.expr)
-                    }]
-                };
-
-            case EReturn(e1):
-                {
-                    kind: "xnkReturnStmt",
-                    returnExpr: e1 != null ? convertExpr(e1) : null
-                };
-
-            case EBreak:
-                {kind: "xnkBreakStmt"};
-
-            case EContinue:
-                {kind: "xnkContinueStmt"};
-
-            case EUntyped(e1):
-                convertExpr(e1); // Transparent
-
-            case EThrow(e1):
-                {
-                    kind: "xnkThrowStmt",
-                    throwExpr: convertExpr(e1)
-                };
-
-            case ECast(e1, t):
-                {
-                    kind: "xnkCastExpr",
-                    castExpr: convertExpr(e1),
-                    castType: t != null ? convertComplexType(t) : null
-                };
-
-            case EDisplay(e1, _):
-                convertExpr(e1); // Ignore display info
-
-            case ETernary(econd, eif, eelse):
-                {
-                    kind: "xnkTernaryExpr",
-                    ternaryCondition: convertExpr(econd),
-                    ternaryThen: convertExpr(eif),
-                    ternaryElse: convertExpr(eelse)
-                };
-
-            case ECheckType(e1, t):
-                {
-                    kind: "xnkCastExpr",
-                    castExpr: convertExpr(e1),
-                    castType: convertComplexType(t)
-                };
-
-            case EMeta(m, e1):
-                {
-                    kind: "xnkMetadata",
-                    metadataName: m.name,
-                    metadataArgs: m.params != null ? [for (p in m.params) convertExpr(p)] : [],
-                    metadataExpr: convertExpr(e1)
-                };
-
-            case EIs(e1, t):
-                {
-                    kind: "xnkBinaryExpr",
-                    binaryOp: "is",
-                    binaryLeft: convertExpr(e1),
-                    binaryRight: convertComplexType(t)
-                };
-        };
-    }
-
-    //
-    // Helper converters
-    //
-
-    static function convertTConstant(c:TConstant):XLangNode {
-        return switch (c) {
-            case TInt(i): {kind: "xnkIntLit", intValue: i};
-            case TFloat(s): {kind: "xnkFloatLit", floatValue: Std.parseFloat(s)};
-            case TString(s): {kind: "xnkStringLit", stringValue: s};
-            case TBool(b): {kind: "xnkBoolLit", boolValue: b};
-            case TNull: {kind: "xnkNilLit"};
-            case TThis: {kind: "xnkThisExpr"};
-            case TSuper: {kind: "xnkBaseExpr"};
-        };
-    }
-
-    static function convertConstant(c:Constant):XLangNode {
-        return switch (c) {
-            case CInt(v): {kind: "xnkIntLit", intValue: Std.parseInt(v)};
-            case CFloat(f): {kind: "xnkFloatLit", floatValue: Std.parseFloat(f)};
-            case CString(s, _): {kind: "xnkStringLit", stringValue: s};
-            case CIdent(s):
-                switch (s) {
-                    case "true": {kind: "xnkBoolLit", boolValue: true};
-                    case "false": {kind: "xnkBoolLit", boolValue: false};
-                    case "null": {kind: "xnkNilLit"};
-                    case "this": {kind: "xnkThisExpr"};
-                    case "super": {kind: "xnkBaseExpr"};
-                    case _: {kind: "xnkIdentifier", identName: s};
-                };
-            case CRegexp(r, opt): {kind: "xnkStringLit", stringValue: r}; // Approximate
-        };
-    }
-
-    static function convertVarDecl(v:{name:String, type:Null<ComplexType>, expr:Null<Expr>}):XLangNode {
-        return {
-            kind: "xnkVarDecl",
-            declName: v.name,
-            declType: v.type != null ? convertComplexType(v.type) : null,
-            declInit: v.expr != null ? convertExpr(v.expr) : null
-        };
-    }
-
-    static function convertFunction(kind:Null<FunctionKind>, f:Function):XLangNode {
-        var funcName = switch (kind) {
-            case FNamed(name, _): name;
-            case FArrow: null;
-            case FAnonymous: null;
-        };
-
-        if (funcName != null) {
-            return {
-                kind: "xnkFuncDecl",
-                funcName: funcName,
-                params: [for (arg in f.args) {
-                    kind: "xnkParameter",
-                    paramName: arg.name,
-                    paramType: arg.type != null ? convertComplexType(arg.type) : null,
-                    paramOptional: arg.opt,
-                    paramDefault: arg.value != null ? convertExpr(arg.value) : null
-                }],
-                returnType: f.ret != null ? convertComplexType(f.ret) : null,
-                funcBody: f.expr != null ? convertExpr(f.expr) : null
-            };
-        } else {
-            return {
-                kind: "xnkLambdaExpr",
-                lambdaParams: [for (arg in f.args) {
-                    kind: "xnkParameter",
-                    paramName: arg.name,
-                    paramType: arg.type != null ? convertComplexType(arg.type) : null,
-                    paramOptional: arg.opt,
-                    paramDefault: arg.value != null ? convertExpr(arg.value) : null
-                }],
-                lambdaReturnType: f.ret != null ? convertComplexType(f.ret) : null,
-                lambdaBody: f.expr != null ? convertExpr(f.expr) : null
-            };
+                var ct = c.get();
+                var t = ct.name == "Array" ? generic("Array", [for (p in params) typeOf(p)]) : named(ct.name);
+                return call(t, [for (a in args) expr(a)], true);
+            case TFunction(f):
+                return {kind: "xnkLambdaExpr", lambdaParams: params(f), lambdaReturnType: typeOf(f.t),
+                        lambdaBody: blockOf(f.expr)};
+            case TIf(c, a, b) if (b != null && isSimple(a) && isSimple(b)):
+                return {kind: "xnkExternal_Ternary", extTernaryCondition: expr(c),
+                        extTernaryThen: expr(single(a)), extTernaryElse: expr(single(b))};
+            case TBlock([one]): return expr(one);
+            case TEnumIndex(x): return call(member(expr(x), "index"), []);
+            case TBlock(_), TVar(_, _), TIf(_, _, _), TWhile(_, _, _), TFor(_, _, _), TSwitch(_, _, _),
+                 TReturn(_), TBreak, TContinue, TThrow(_), TTry(_, _):
+                // a statement where a value is read: its statements as a block
+                var ss = stmt(e);
+                return ss.length == 1 ? ss[0] : block(ss);
+            default:
+                // a kind neither reading handles (an enum argument read outside
+                // a switch's bindings): named, never bounced back to `stmt`
+                return unknown(Std.string(e.expr).split("(")[0]);
         }
-    }
-
-    static function convertForExpr(it:Expr, expr:Expr):XLangNode {
-        // Haxe for loops are iterator-based
-        return {
-            kind: "xnkForeachStmt",
-            foreachVar: convertExpr(it),
-            foreachBody: convertExpr(expr)
-        };
-    }
-
-    static function convertComplexType(t:ComplexType):XLangNode {
-        return switch (t) {
-            case TPath(p):
-                convertTypePath(p);
-
-            case TFunction(args, ret):
-                {
-                    kind: "xnkFuncType",
-                    funcTypeParams: [for (arg in args) convertComplexType(arg)],
-                    funcTypeReturn: convertComplexType(ret)
-                };
-
-            case TAnonymous(fields):
-                {
-                    kind: "xnkStructDecl",
-                    typeNameDecl: "",
-                    members: [for (field in fields) convertField(field)],
-                    isAnonymous: true
-                };
-
-            case TParent(t1):
-                convertComplexType(t1); // Transparent
-
-            case TExtend(p, fields):
-                {
-                    kind: "xnkStructDecl",
-                    typeNameDecl: "",
-                    baseTypes: [for (path in p) convertTypePath(path)],
-                    members: [for (field in fields) convertField(field)],
-                    isAnonymous: true
-                };
-
-            case TOptional(t1):
-                {
-                    kind: "xnkGenericType",
-                    genericBase: {kind: "xnkNamedType", typeName: "Null"},
-                    genericArgs: [convertComplexType(t1)]
-                };
-
-            case TNamed(n, t1):
-                convertComplexType(t1); // Named types in function parameters
-
-            case TIntersection(types):
-                {
-                    kind: "xnkIntersectionType",
-                    typeMembers: [for (t in types) convertComplexType(t)]
-                };
-        };
-    }
-
-    static function convertTypePath(p:TypePath):XLangNode {
-        if (p.params != null && p.params.length > 0) {
-            return {
-                kind: "xnkGenericType",
-                genericBase: {kind: "xnkNamedType", typeName: p.name},
-                genericArgs: [for (param in p.params) convertTypeParam(param)]
-            };
-        } else {
-            return {
-                kind: "xnkNamedType",
-                typeName: (p.pack.length > 0 ? p.pack.join(".") + "." : "") + p.name
-            };
-        }
-    }
-
-    static function convertTypeParam(p:TypeParam):XLangNode {
-        return switch (p) {
-            case TPType(t): convertComplexType(t);
-            case TPExpr(e): convertExpr(e);
-        };
-    }
-
-    static function convertField(f:Field):XLangNode {
-        var kind = switch (f.kind) {
-            case FVar(t, e): "xnkFieldDecl";
-            case FFun(func): "xnkMethodDecl";
-            case FProp(get, set, t, e): "xnkPropertyDecl";
-        };
-
-        var result:XLangNode = {
-            kind: kind,
-            name: f.name,
-            isPublic: f.access != null && f.access.indexOf(APublic) != -1,
-            isStatic: f.access != null && f.access.indexOf(AStatic) != -1,
-            isFinal: f.access != null && f.access.indexOf(AFinal) != -1
-        };
-
-        switch (f.kind) {
-            case FVar(t, e):
-                result.fieldType = t != null ? convertComplexType(t) : null;
-                result.fieldInit = e != null ? convertExpr(e) : null;
-
-            case FFun(func):
-                result.params = [for (arg in func.args) {
-                    kind: "xnkParameter",
-                    paramName: arg.name,
-                    paramType: arg.type != null ? convertComplexType(arg.type) : null
-                }];
-                result.returnType = func.ret != null ? convertComplexType(func.ret) : null;
-                result.funcBody = func.expr != null ? convertExpr(func.expr) : null;
-
-            case FProp(get, set, t, e):
-                result.propType = t != null ? convertComplexType(t) : null;
-                result.propGetter = get;
-                result.propSetter = set;
-                result.propInit = e != null ? convertExpr(e) : null;
-        }
-
-        // Add metadata
-        if (f.meta != null && f.meta.length > 0) {
-            result.metadata = {
-                kind: "xnkMetadata",
-                metadataEntries: [for (m in f.meta) {
-                    name: m.name,
-                    args: m.params != null ? [for (p in m.params) convertExpr(p)] : []
-                }]
-            };
-        }
-
-        return result;
-    }
-
-    static function convertMetadata(meta:MetaAccess):XLangNode {
-        var entries = meta.get();
-        if (entries.length == 0) return null;
-
-        return {
-            kind: "xnkMetadata",
-            metadataEntries: [for (m in entries) {
-                name: m.name,
-                args: m.params != null ? [for (p in m.params) convertExpr(p)] : [],
-                pos: m.pos
-            }]
-        };
-    }
-
-    //
-    // Operator conversion utilities
-    //
-
-    static function binopToString(op:Binop):String {
-        return switch (op) {
-            case OpAdd: "+";
-            case OpMult: "*";
-            case OpDiv: "/";
-            case OpSub: "-";
-            case OpAssign: "=";
-            case OpEq: "==";
-            case OpNotEq: "!=";
-            case OpGt: ">";
-            case OpGte: ">=";
-            case OpLt: "<";
-            case OpLte: "<=";
-            case OpAnd: "&";
-            case OpOr: "|";
-            case OpXor: "^";
-            case OpBoolAnd: "&&";
-            case OpBoolOr: "||";
-            case OpShl: "<<";
-            case OpShr: ">>";
-            case OpUShr: ">>>";
-            case OpMod: "%";
-            case OpAssignOp(op): binopToString(op) + "=";
-            case OpInterval: "...";
-            case OpArrow: "=>";
-            case OpIn: "in";
-            case OpNullCoal: "??";
-        };
-    }
-
-    static function unopToString(op:Unop):String {
-        return switch (op) {
-            case OpIncrement: "++";
-            case OpDecrement: "--";
-            case OpNot: "!";
-            case OpNeg: "-";
-            case OpNegBits: "~";
-            case OpSpread: "...";
-        };
-    }
-
-    static function fieldAccessName(fa:FieldAccess):String {
-        return switch (fa) {
-            case FInstance(_, _, cf): cf.get().name;
-            case FStatic(_, cf): cf.get().name;
-            case FAnon(cf): cf.get().name;
-            case FDynamic(s): s;
-            case FClosure(_, cf): cf.get().name;
-            case FEnum(_, ef): ef.name;
-        };
     }
 
     static function moduleTypeName(m:ModuleType):String {
+        switch (m) {
+            case TClassDecl(c): usedModules.set(c.get().module, true);
+            case TEnumDecl(e): usedModules.set(e.get().module, true);
+            default:
+        }
         return switch (m) {
             case TClassDecl(c): c.get().name;
             case TEnumDecl(e): e.get().name;
             case TTypeDecl(t): t.get().name;
             case TAbstract(a): a.get().name;
         };
+    }
+
+    static function fieldExpr(obj:TypedExpr, fa:FieldAccess):Dynamic {
+        switch (fa) {
+            case FInstance(_, _, cf), FClosure(_, cf): return member(expr(obj), cf.get().name);
+            case FStatic(c, cf):
+                usedModules.set(c.get().module, true);
+                return member(ident(c.get().name), cf.get().name);
+            case FAnon(cf): return member(expr(obj), cf.get().name);
+            case FDynamic(s): return member(expr(obj), s);
+            case FEnum(en, ef): return member(ident(en.get().name), ef.name);
+        }
+    }
+
+    static function callExpr(f:TypedExpr, args:Array<TypedExpr>, whole:TypedExpr):Dynamic {
+        var xs = [for (a in args) expr(a)];
+        switch (stripMeta(f).expr) {
+            case TField(_, FStatic(c, cf)):
+                var cn = c.get().name;
+                var fn = cf.get().name;
+                if (cn == "Std" && fn == "int" && xs.length == 1) return toInt(xs[0]);
+                if (cn == "Sys" && (fn == "println" || fn == "print")) return call(ident(fn == "println" ? "println" : "print"), xs);
+                if (cn == "Log" && fn == "trace") {
+                    // `trace(x)`: "File.hx:line: x"
+                    var info = Context.getPosInfos(whole.pos);
+                    var file = haxe.io.Path.withoutDirectory(info.file);
+                    var lineNo = sys.io.File.getContent(info.file).substr(0, info.min).split("\n").length;
+                    var text = binary("add", strLit(file + ":" + lineNo + ": "), xs[0]);
+                    return call(ident("println"), [text]);
+                }
+            case TConst(TSuper):
+                return {kind: "xnkBaseCall", arguments: xs};
+            default:
+        }
+        return call(expr(f), xs);
     }
 }

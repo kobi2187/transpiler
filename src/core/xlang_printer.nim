@@ -102,6 +102,7 @@ proc unaryOpStr(op: UnaryOp): string =
   of opSpread: "..."
   of opIndexFromEnd: "^"
   of opChannelReceive: "<-"
+  of opDelete: "delete"
 
 # =============================================================================
 # Main Print Function
@@ -259,7 +260,10 @@ proc printNode(node: XLangNode, indent: int): string =
     result = i & "type " & node.typeDefName & " = " & printNode(node.typeDefBody, 0)
 
   of xnkTypeAlias:
-    result = i & "alias " & node.aliasName & " = " & printNode(node.aliasTarget, 0)
+    result = i & "alias " & node.aliasName
+    if node.aliasGenericParams.len > 0:
+      result &= "[" & seqNodes(node.aliasGenericParams, 0, ", ") & "]"
+    result &= " = " & printNode(node.aliasTarget, 0)
 
   of xnkAbstractDecl:
     result = i & "abstract " & node.abstractName & "\n"
@@ -351,6 +355,71 @@ proc printNode(node: XLangNode, indent: int): string =
       result &= "\n" & i & "else:\n"
       result &= printNode(node.elseBody.get, indent + 1)
 
+  of xnkSumTypeDecl:
+    result = i & "sum " & node.sumName
+    if node.sumGenericParams.len > 0:
+      result &= "[" & seqNodes(node.sumGenericParams, 0, ", ") & "]"
+    result &= "\n"
+    for v in node.sumVariants:
+      result &= printNode(v, indent + 1) & "\n"
+
+  of xnkSumVariant:
+    result = i & "| " & node.variantName
+    if node.variantFields.len > 0:
+      var parts: seq[string]
+      for f in node.variantFields: parts.add printNode(f, 0)
+      result &= (if node.variantIsTuple: "(" else: " { ") & parts.join(", ") &
+                (if node.variantIsTuple: ")" else: " }")
+
+  of xnkMatchStmt:
+    result = i & "match " & printNode(node.matchSubject, 0) & ":\n"
+    for a in node.matchArms:
+      result &= printNode(a, indent + 1) & "\n"
+
+  of xnkMatchArm:
+    result = i & "| " & printNode(node.armPattern, 0)
+    if node.armGuard.isSome:
+      result &= " if " & printNode(node.armGuard.get, 0)
+    result &= " =>\n" & printNode(node.armBody, indent + 1)
+
+  of xnkWildcardPattern:
+    result = i & "_"
+
+  of xnkBindingPattern:
+    result = i & node.bindName
+    if node.bindSubpattern.isSome:
+      result &= " @ " & printNode(node.bindSubpattern.get, 0)
+
+  of xnkVariantPattern:
+    result = i & (if node.patTypeName.len > 0: node.patTypeName & "::" else: "") &
+             node.patVariantName
+    if node.patPositional.len > 0 or (node.patNamed.len == 0 and node.patHasRest):
+      var parts: seq[string]
+      for p in node.patPositional: parts.add printNode(p, 0)
+      if node.patHasRest: parts.add ".."
+      result &= "(" & parts.join(", ") & ")"
+    elif node.patNamed.len > 0:
+      var parts: seq[string]
+      for p in node.patNamed: parts.add printNode(p, 0)
+      if node.patHasRest: parts.add ".."
+      result &= " { " & parts.join(", ") & " }"
+
+  of xnkFieldPattern:
+    result = i & node.fieldPatName & ": " & printNode(node.fieldPatPattern, 0)
+
+  of xnkTuplePattern:
+    result = i & "(" & seqNodes(node.tuplePatElements, 0, ", ") & ")"
+
+  of xnkOrPattern:
+    result = i & seqNodes(node.orAlternatives, 0, " | ")
+
+  of xnkPropagateExpr:
+    result = i & printNode(node.propagated, 0) & "?"
+
+  of xnkInitializerBlock:
+    result = i & (if node.initIsStatic: "static init:\n" else: "init:\n") &
+             printNode(node.initBody, indent + 1)
+
   of xnkSwitchStmt:
     result = i & "match " & printNode(node.switchExpr, 0) & "\n"
     for c in node.switchCases:
@@ -417,6 +486,12 @@ proc printNode(node: XLangNode, indent: int): string =
 
   of xnkThrowStmt:
     result = i & "throw " & printNode(node.throwExpr, 0)
+
+  of xnkExpressionStmt:
+    result = i & printNode(node.exprStmtExpr, 0)
+
+  of xnkDeleteStmt:
+    result = i & "delete " & printNode(node.deleteTarget, 0)
 
   of xnkRaiseStmt:
     result = i & "raise"

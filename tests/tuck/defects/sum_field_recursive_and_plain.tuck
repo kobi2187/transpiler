@@ -1,0 +1,25 @@
+# Tuck defect: a sum field name that recurs in one variant and is plain in another
+#
+# Expected: it builds: field names are per variant
+# Actual:   it checks, and the Nim build fails with a type mismatch
+# Met:      Rust enums with positional fields (`Num(i64)`, `Neg(Box<Expr>)`, both `v0`); the emitter renames the recursive one `v0Expr`
+#
+# reproduces: check-accepts-build-fails
+
+type Expr:
+  | Num({v0: int})
+  | Neg({v0: Expr})
+
+fn eval({e: Expr}) -> int:
+  match e:
+    Num:
+      return e.v0
+    Neg:
+      let inner = {e: e.v0} eval
+      return 0 - inner
+
+fn main() -> int:
+  let five = {v0: 5} Expr.Num
+  let x = {v0: five} Expr.Neg
+  let r = {e: x} eval
+  return r + 10

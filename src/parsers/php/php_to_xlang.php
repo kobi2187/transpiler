@@ -27,7 +27,6 @@ use PhpParser\NodeDumper;
 // ---------------------------------------------------------------------------
 $constructStats  = [];
 $constructErrors = [];
-$errorLog        = [];
 $currentFilePath = '';
 
 function trackUnknown(string $context, Node $node): array
@@ -63,130 +62,115 @@ function trackUnknown(string $context, Node $node): array
 // ---------------------------------------------------------------------------
 function main(array $argv): void
 {
-    if (count($argv) < 2) {
-        fwrite(STDERR, "Usage:\n");
-        fwrite(STDERR, "  Single file: php php_to_xlang.php <file.php>\n");
-        fwrite(STDERR, "  Directory:   php php_to_xlang.php <directory>\n");
-        exit(1);
+    if (count($argv) < 2 || count($argv) > 3) {
+        fwrite(STDERR, "Usage: php php_to_xlang.php FILE.php | DIR [OUTDIR]\n");
+        exit(2);
     }
-
     $path = $argv[1];
-
     if (is_dir($path)) {
-        batchProcessDirectory($path);
-    } elseif (is_file($path)) {
-        processSingleFile($path, outputToConsole: true);
-    } else {
-        fwrite(STDERR, "Error: Path not found: $path\n");
+        exit(batchProcessDirectory($path, $argv[2] ?? $path));
+    }
+    if (!is_file($path)) {
+        fwrite(STDERR, "$path: no such file or directory\n");
+        exit(2);
+    }
+    try {
+        echo convertPath($path) . "\n";
+    } catch (\Throwable $e) {
+        fwrite(STDERR, "$path: " . failureReason($e) . "\n");
         exit(1);
     }
 }
 
-function batchProcessDirectory(string $dir): void
+/** A hidden, dependency or build output directory: not entered (src/parsers/README.md). */
+function skippedDir(string $name): bool
 {
-    global $constructStats, $constructErrors, $errorLog;
+    return ($name !== '.' && $name !== '..' && str_starts_with($name, '.'))
+        || in_array($name, ['node_modules', 'vendor', 'target', 'build', 'obj', 'bin', 'out', '__pycache__'], true);
+}
 
-    $files        = glob("$dir/**/*.php") ?: [];
-    // Also get files in the root
-    $rootFiles    = glob("$dir/*.php") ?: [];
-    $files        = array_unique(array_merge($rootFiles, $files));
-    // Use recursive iterator for deep nesting
-    $iter         = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS)
-    );
+function failureReason(\Throwable $e): string
+{
+    $m = $e->getMessage();
+    return str_replace("\n", ' ', $m === '' ? get_class($e) : $m);
+}
+
+/** Every .php file under $dir, each to $out/REL.xljs. A file that fails is
+ *  logged and counted; the run goes on. Returns the exit status. */
+function batchProcessDirectory(string $dir, string $out): int
+{
+    global $constructStats, $constructErrors;
+    $dir = rtrim($dir, '/');
+    $iter = new RecursiveIteratorIterator(new RecursiveCallbackFilterIterator(
+        new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS),
+        fn ($f) => !($f->isDir() && skippedDir($f->getFilename()))
+    ));
     $files = [];
     foreach ($iter as $file) {
         if ($file->isFile() && $file->getExtension() === 'php') {
-            $files[] = $file->getPathname();
+            $files[] = substr($file->getPathname(), strlen($dir) + 1);
         }
     }
+    sort($files, SORT_STRING);
 
-    echo "Found " . count($files) . " PHP files to process in: $dir\n\n";
-
-    $successCount = 0;
-    $errorCount   = 0;
-
-    foreach ($files as $phpFile) {
+    $failures = [];
+    foreach ($files as $rel) {
         try {
-            echo "Processing: $phpFile\n";
-            processSingleFile($phpFile, outputToConsole: false);
-            $successCount++;
+            $json = convertPath("$dir/$rel");
+            $dest = rtrim($out, '/') . '/' . preg_replace('/\.php$/', '.xljs', $rel);
+            if (!is_dir(dirname($dest)) && !mkdir(dirname($dest), 0777, true) && !is_dir(dirname($dest))) {
+                throw new \RuntimeException('cannot create ' . dirname($dest));
+            }
+            if (file_put_contents($dest, $json) === false) {
+                throw new \RuntimeException("cannot write $dest");
+            }
         } catch (\Throwable $e) {
-            $errorCount++;
-            $msg       = "Error processing $phpFile: " . $e->getMessage();
-            $errorLog[] = $msg;
-            fwrite(STDERR, "$msg\n");
+            $msg = "$rel: " . failureReason($e);
+            fwrite(STDERR, "FAIL $msg\n");
+            $failures[] = $msg;
         }
     }
-
-    echo "\n=== BATCH PROCESSING SUMMARY ===\n";
-    echo "Total files: " . count($files) . "\n";
-    echo "Successfully processed: $successCount\n";
-    echo "Errors: $errorCount\n\n";
 
     if (!empty($constructStats)) {
         arsort($constructStats);
-        echo "=== MISSING/UNKNOWN CONSTRUCTS ===\n";
+        fwrite(STDERR, "Constructs not converted:\n");
         foreach ($constructStats as $key => $count) {
-            echo "$key: $count occurrences\n";
-        }
-        echo "\n=== DETAILED ERROR SAMPLES ===\n";
-        $i = 0;
-        foreach ($constructStats as $key => $count) {
-            if (++$i > 10) break;
-            echo "\n--- $key ($count total occurrences) ---\n";
-            if (isset($constructErrors[$key])) {
-                $sampleNum = 1;
-                foreach (array_slice($constructErrors[$key], 0, 3) as $err) {
-                    echo "\nSample #$sampleNum:\n";
-                    echo "  File: {$err['file']}:{$err['line']}\n";
-                    echo "  Source:\n";
-                    foreach (explode("\n", $err['source']) as $line) {
-                        echo "    $line\n";
-                    }
-                    $sampleNum++;
-                }
-            }
-        }
-        echo "\n";
-    }
-
-    if (!empty($errorLog)) {
-        echo "=== ERROR LOG ===\n";
-        foreach ($errorLog as $e) {
-            echo "$e\n";
+            $first = $constructErrors[$key][0] ?? null;
+            $at = $first ? " (first at {$first['file']}:{$first['line']})" : '';
+            fwrite(STDERR, "  $key: $count$at\n");
         }
     }
+    $n = count($files);
+    $f = count($failures);
+    fwrite(STDERR, "$n files: " . ($n - $f) . " converted, $f failed\n");
+    foreach ($failures as $m) {
+        fwrite(STDERR, "  $m\n");
+    }
+    return $f > 0 ? 1 : 0;
 }
 
-function processSingleFile(string $filePath, bool $outputToConsole): void
+/** One file's XLang text; a parse error is thrown as the file's failure. */
+function convertPath(string $filePath): string
 {
     global $currentFilePath;
     $currentFilePath = $filePath;
 
     $sourceCode = file_get_contents($filePath);
-    $parser     = (new ParserFactory())->createForNewestSupportedVersion();
-
+    if ($sourceCode === false) {
+        throw new \RuntimeException('cannot read');
+    }
+    $parser = (new ParserFactory())->createForNewestSupportedVersion();
     try {
         $ast = $parser->parse($sourceCode);
     } catch (Error $error) {
-        throw new \RuntimeException("Parse error in $filePath: " . $error->getMessage());
+        throw new \RuntimeException('parse error: ' . $error->getMessage());
     }
-
     if ($ast === null) {
-        throw new \RuntimeException("Parser returned null for $filePath");
+        throw new \RuntimeException('the parser returned nothing');
     }
-
     $xlangNode = convertFile($ast, $filePath);
-    $json      = json_encode($xlangNode, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-
-    if ($outputToConsole) {
-        echo $json . "\n";
-    } else {
-        $outputPath = preg_replace('/\.php$/', '.xljs', $filePath);
-        file_put_contents($outputPath, $json);
-        echo "  -> Written to: $outputPath\n";
-    }
+    return json_encode($xlangNode, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+                                   | JSON_THROW_ON_ERROR);
 }
 
 // ===========================================================================
@@ -284,7 +268,7 @@ function convertStmt(Node $node): ?array
     }
     // Expression statement
     if ($node instanceof Stmt\Expression) {
-        return convertExpr($node->expr);
+        return convertStmtExpr($node->expr);
     }
     // Return
     if ($node instanceof Stmt\Return_) {
@@ -517,6 +501,21 @@ function convertGroupUse(Stmt\GroupUse $groupUse): array
 // ===========================================================================
 function convertClass(Stmt\Class_ $cls): array
 {
+    // `self::`, `static::` and `parent::` inside it name these classes
+    $savedClass = $GLOBALS['phpClass'] ?? null;
+    $savedParent = $GLOBALS['phpParent'] ?? null;
+    $GLOBALS['phpClass'] = $cls->name !== null ? $cls->name->toString() : null;
+    $GLOBALS['phpParent'] = $cls->extends !== null ? $cls->extends->toString() : null;
+    try {
+        return convertClassBody($cls);
+    } finally {
+        $GLOBALS['phpClass'] = $savedClass;
+        $GLOBALS['phpParent'] = $savedParent;
+    }
+}
+
+function convertClassBody(Stmt\Class_ $cls): array
+{
     $members = [];
     foreach ($cls->stmts as $stmt) {
         $docComments = extractDocComments($stmt);
@@ -710,6 +709,75 @@ function convertEnumCase(Stmt\EnumCase $case): array
 // ===========================================================================
 // Function declaration
 // ===========================================================================
+// ===========================================================================
+// Local declarations: PHP declares a local by assigning it. The first
+// assignment to a name the function has not seen (no parameter, no earlier
+// assignment, no foreach variable) is emitted as an xnkVarDecl.
+// ===========================================================================
+$GLOBALS['phpScopes'] = [];
+
+function enterScope(array $params): void
+{
+    $names = [];
+    foreach ($params as $p) {
+        if ($p->var instanceof Expr\Variable && is_string($p->var->name)) {
+            $names[$p->var->name] = true;
+        }
+    }
+    $GLOBALS['phpScopes'][] = $names;
+}
+
+function scopedBlock(array $params, array $stmts): array
+{
+    enterScope($params);
+    $b = convertBlock($stmts);
+    leaveScope();
+    return $b;
+}
+
+function leaveScope(): void
+{
+    array_pop($GLOBALS['phpScopes']);
+}
+
+/** Records `name` as declared; true when it was not already. */
+function declareLocal(string $name): bool
+{
+    $n = count($GLOBALS['phpScopes']);
+    if ($n === 0 || $name === 'this') return false;
+    if (isset($GLOBALS['phpScopes'][$n - 1][$name])) return false;
+    $GLOBALS['phpScopes'][$n - 1][$name] = true;
+    return true;
+}
+
+/** An expression in statement position: a first assignment declares. */
+function convertStmtExpr(Node\Expr $expr): array
+{
+    if ($expr instanceof Expr\Assign && $expr->var instanceof Expr\Variable &&
+        is_string($expr->var->name) && declareLocal($expr->var->name)) {
+        return [
+            'kind'        => 'xnkVarDecl',
+            'declName'    => $expr->var->name,
+            'declType'    => null,
+            'initializer' => convertExpr($expr->expr),
+        ];
+    }
+    if ($expr instanceof Expr\Assign && $expr->var instanceof Expr\ArrayDimFetch &&
+        $expr->var->dim === null) {
+        // `$xs[] = v`: an append
+        return [
+            'kind'   => 'xnkCallExpr',
+            'callee' => [
+                'kind'       => 'xnkMemberAccessExpr',
+                'memberExpr' => convertExpr($expr->var->var),
+                'memberName' => 'append',
+            ],
+            'args'   => [convertExpr($expr->expr)],
+        ];
+    }
+    return convertExpr($expr);
+}
+
 function convertFunction(Stmt\Function_ $func): array
 {
     $params = [];
@@ -722,7 +790,7 @@ function convertFunction(Stmt\Function_ $func): array
         'funcName'       => $func->name->toString(),
         'params'         => $params,
         'returnType'     => $func->returnType !== null ? convertTypeNode($func->returnType) : null,
-        'body'           => convertBlock($func->stmts),
+        'body'           => scopedBlock($func->params, $func->stmts),
         'isAsync'        => false,
         'funcVisibility' => 'public',
         'funcIsStatic'   => false,
@@ -750,7 +818,7 @@ function convertClassMethod(Stmt\ClassMethod $method): array
     if ($name === '__destruct') {
         return [
             'kind'           => 'xnkDestructorDecl',
-            'destructorBody' => $method->stmts !== null ? convertBlock($method->stmts) : null,
+            'destructorBody' => $method->stmts !== null ? scopedBlock([], $method->stmts) : null,
         ];
     }
 
@@ -760,7 +828,7 @@ function convertClassMethod(Stmt\ClassMethod $method): array
     $isFinal    = (bool)($method->flags & Stmt\Class_::MODIFIER_FINAL);
 
     // Body may be null for abstract methods
-    $body = $method->stmts !== null ? convertBlock($method->stmts) : [
+    $body = $method->stmts !== null ? scopedBlock($method->params, $method->stmts) : [
         'kind'      => 'xnkBlockStmt',
         'blockBody' => [],
     ];
@@ -805,7 +873,7 @@ function convertConstructor(Stmt\ClassMethod $method, array $params): array
         }
     }
 
-    $body = $method->stmts !== null ? convertBlock($method->stmts) : [
+    $body = $method->stmts !== null ? scopedBlock($method->params, $method->stmts) : [
         'kind'      => 'xnkBlockStmt',
         'blockBody' => [],
     ];
@@ -870,7 +938,7 @@ function convertProperty(Stmt\Property $prop): array
     return [
         'kind'             => 'xnkFieldDecl',
         'fieldName'        => $firstProp->name->toString(),
-        'fieldType'        => $prop->type !== null ? convertTypeNode($prop->type) : ['kind' => 'xnkNamedType', 'typeName' => 'mixed'],
+        'fieldType'        => $prop->type !== null ? convertTypeNode($prop->type) : inferredPropertyType($prop, $firstProp->default),
         'fieldInitializer' => $firstProp->default !== null ? convertExpr($firstProp->default) : null,
         'fieldIsStatic'    => false,
         'fieldIsFinal'     => $isReadonly,
@@ -1026,10 +1094,10 @@ function convertFor(Stmt\For_ $forStmt): array
     $init = null;
     if (!empty($forStmt->init)) {
         $init = count($forStmt->init) === 1
-            ? convertExpr($forStmt->init[0])
+            ? convertStmtExpr($forStmt->init[0])
             : [
                 'kind'      => 'xnkBlockStmt',
-                'blockBody' => array_map(fn($e) => convertExpr($e), $forStmt->init),
+                'blockBody' => array_map(fn($e) => convertStmtExpr($e), $forStmt->init),
             ];
     }
 
@@ -1071,6 +1139,10 @@ function convertFor(Stmt\For_ $forStmt): array
 // ===========================================================================
 function convertForeach(Stmt\Foreach_ $forEach): array
 {
+    // the loop's variables are declared by the loop
+    foreach ([$forEach->keyVar, $forEach->valueVar] as $v) {
+        if ($v instanceof Expr\Variable && is_string($v->name)) declareLocal($v->name);
+    }
     $varNode = convertExpr($forEach->valueVar);
 
     // If there's a key, wrap as a tuple
@@ -1714,7 +1786,7 @@ function convertCast(Expr\Cast $cast): array
 function convertFuncCall(Expr\FuncCall $call): array
 {
     $callee = $call->name instanceof Name
-        ? convertNameNode($call->name)
+        ? ['kind' => 'xnkIdentifier', 'identName' => $call->name->toString()]
         : convertExpr($call->name);
 
     return [
@@ -1902,9 +1974,10 @@ function convertNew(Expr\New_ $new): array
             : convertExpr($new->class));
 
     return [
-        'kind'   => 'xnkCallExpr',
-        'callee' => $callee,
-        'args'   => convertArgList($new->args),
+        'kind'          => 'xnkCallExpr',
+        'callee'        => $callee,
+        'args'          => convertArgList($new->args),
+        'isConstructor' => true,
     ];
 }
 
@@ -2070,7 +2143,7 @@ function convertClosure(Expr\Closure $closure): array
         'kind'             => 'xnkLambdaExpr',
         'lambdaParams'     => $params,
         'lambdaReturnType' => $closure->returnType !== null ? convertTypeNode($closure->returnType) : null,
-        'lambdaBody'       => convertBlock($closure->stmts),
+        'lambdaBody'       => scopedBlock(array_merge($closure->params, $closure->uses), $closure->stmts),
     ];
 
     // Track use() variables
@@ -2255,12 +2328,40 @@ function convertTypeNode(Node $type): array
 // ===========================================================================
 function convertNameNode(Name $name): array
 {
-    return ['kind' => 'xnkNamedType', 'typeName' => $name->toString()];
+    return ['kind' => 'xnkNamedType', 'typeName' => nameToString($name)];
 }
 
 function nameToString(Name $name): string
 {
-    return $name->toString();
+    $n = $name->toString();
+    $lower = strtolower($n);
+    if (($lower === 'self' || $lower === 'static') && !empty($GLOBALS['phpClass'])) {
+        return $GLOBALS['phpClass'];
+    }
+    if ($lower === 'parent' && !empty($GLOBALS['phpParent'])) {
+        return $GLOBALS['phpParent'];
+    }
+    return $n;
+}
+
+/** The type of an untyped property: its `@var` tag, else its default's. */
+function inferredPropertyType(Stmt\Property $prop, $default): array
+{
+    $doc = $prop->getDocComment();
+    if ($doc !== null && preg_match('/@var\s+\??([A-Za-z_\\\\][A-Za-z0-9_\\\\]*(\[\])?)\s/', $doc->getText() . ' ', $m)) {
+        $t = ltrim($m[1], '\\');
+        if (str_ends_with($t, '[]')) {
+            return ['kind' => 'xnkArrayType', 'elementType' => ['kind' => 'xnkNamedType', 'typeName' => substr($t, 0, -2)], 'arraySize' => null];
+        }
+        return ['kind' => 'xnkNamedType', 'typeName' => $t];
+    }
+    if ($default instanceof Scalar\String_) return ['kind' => 'xnkNamedType', 'typeName' => 'string'];
+    if ($default instanceof Scalar\LNumber || $default instanceof Scalar\Int_) return ['kind' => 'xnkNamedType', 'typeName' => 'int'];
+    if ($default instanceof Scalar\DNumber || $default instanceof Scalar\Float_) return ['kind' => 'xnkNamedType', 'typeName' => 'float'];
+    if ($default instanceof Expr\ConstFetch && in_array(strtolower($default->name->toString()), ['true', 'false'])) {
+        return ['kind' => 'xnkNamedType', 'typeName' => 'bool'];
+    }
+    return ['kind' => 'xnkNamedType', 'typeName' => 'mixed'];
 }
 
 // ===========================================================================

@@ -1,0 +1,2 @@
+# how the source runs in its own language, from src/
+python3 -B main.py   # -B: no __pycache__ in the case

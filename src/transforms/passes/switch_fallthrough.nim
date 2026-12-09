@@ -6,6 +6,7 @@
 import core/xlangtypes
 import transforms/transform_context
 import options
+import switch_breaks
 
 proc mergeBlocks(body1, body2: XLangNode): XLangNode =
   ## Merge two block statements into one
@@ -65,47 +66,52 @@ proc buildOrCondition(switchExpr: XLangNode, values: seq[XLangNode]): XLangNode 
   result = condition
 
 proc transformSwitchFallthrough*(node: XLangNode, ctx: TransformContext): XLangNode =
-  ## Transform switch statements with fallthrough into if-elif chains
+  ## A switch whose cases fall through becomes an if-chain (Nim's `case`
+  ## has no fallthrough). Either way, a `break` inside a case keeps leaving
+  ## the switch: a trailing one is the case's end and goes, any other
+  ## becomes `break L` out of a block labelled L around it.
   if node.kind != xnkSwitchStmt:
     return node
 
-  # Check if any case has fallthrough
   var hasFallthrough = false
   for caseNode in node.switchCases:
     if caseNode.kind == xnkCaseClause and caseNode.caseFallthrough:
       hasFallthrough = true
-      break
 
-  # If no fallthrough, Nim's case can handle it directly
+  let label = freshSwitchLabel()
   if not hasFallthrough:
-    return node
+    # Nim's `case` can hold it; its breaks still leave only the switch
+    var retargeted = 0
+    for c in node.switchCases:
+      if c.kind == xnkCaseClause:
+        c.caseBody = withoutTrailingBreak(c.caseBody)
+        retargeted += retargetBreaks(c.caseBody, label)
+      elif c.kind == xnkDefaultClause:
+        c.defaultBody = withoutTrailingBreak(c.defaultBody)
+        retargeted += retargetBreaks(c.defaultBody, label)
+    if retargeted == 0: return node
+    return labelledBlock(label, node)
 
-  # Build if-elif chain
   var ifNodes: seq[XLangNode] = @[]
   var defaultBody: Option[XLangNode] = none(XLangNode)
+  var retargeted = 0
 
-  # Process each case
   var i = 0
   while i < node.switchCases.len:
     let caseNode = node.switchCases[i]
-
     if caseNode.kind == xnkDefaultClause:
-      defaultBody = some(caseNode.defaultBody)
+      let d = withoutTrailingBreak(caseNode.defaultBody)
+      retargeted += retargetBreaks(d, label)
+      defaultBody = some(d)
       i += 1
       continue
-
     if caseNode.kind != xnkCaseClause:
       i += 1
       continue
-
-    # Build condition for this case
     let condition = buildOrCondition(node.switchExpr, caseNode.caseValues)
-
-    # Collect body - include next case's body if fallthrough
+    # a case that falls through runs the next case's body too, and so on
     var body = caseNode.caseBody
-
     if caseNode.caseFallthrough:
-      # Merge with subsequent case bodies until we hit one without fallthrough
       var j = i + 1
       while j < node.switchCases.len:
         let nextCase = node.switchCases[j]
@@ -113,38 +119,25 @@ proc transformSwitchFallthrough*(node: XLangNode, ctx: TransformContext): XLangN
           body = mergeBlocks(body, nextCase.caseBody)
           if not nextCase.caseFallthrough:
             break
+        elif nextCase.kind == xnkDefaultClause:
+          body = mergeBlocks(body, nextCase.defaultBody)
+          break
         j += 1
-
-    # Create if/elif node
-    ifNodes.add(XLangNode(
-      kind: xnkIfStmt,
-      ifCondition: condition,
-      ifBody: body,
-      elseBody: none(XLangNode)
-    ))
-
+    body = withoutTrailingBreak(body)
+    retargeted += retargetBreaks(body, label)
+    ifNodes.add(XLangNode(kind: xnkIfStmt, ifCondition: condition, ifBody: body,
+                          elseBody: none(XLangNode)))
     i += 1
 
-  # Build the if-elif-else chain
   if ifNodes.len == 0:
-    # Only had default clause?
-    return if defaultBody.isSome: defaultBody.get else: node
+    return if defaultBody.isSome: defaultBody.get else: XLangNode(kind: xnkBlockStmt)
 
-  # Start with first if
   result = ifNodes[0]
-
-  # Chain the rest as elif (elseBody containing next if)
   var current = result
-  for i in 1..<ifNodes.len:
-    current.elseBody = some(ifNodes[i])
-    current = ifNodes[i]
-
-  # Add default clause as final else
+  for k in 1..<ifNodes.len:
+    current.elseBody = some(ifNodes[k])
+    current = ifNodes[k]
   if defaultBody.isSome:
     current.elseBody = some(defaultBody.get)
-
-  # Wrap in block to ensure it's a statement, not expression
-  result = XLangNode(
-    kind: xnkBlockStmt,
-    blockBody: @[result]
-  )
+  result = if retargeted > 0: labelledBlock(label, result)
+           else: XLangNode(kind: xnkBlockStmt, blockBody: @[result])

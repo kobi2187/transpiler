@@ -200,6 +200,20 @@ type
     # Legacy (deprecated - renamed to *Literal):
     xnkListExpr, xnkSetExpr, xnkDictExpr, xnkArrayLit
 
+    # Sum types and pattern matching (Rust's enums and `match`; Swift's and
+    # the ML family's alike). A target without sums lowers them; one with
+    # them (Tuck) maps them directly.
+    xnkSumTypeDecl, xnkSumVariant
+    xnkMatchStmt, xnkMatchArm
+    # Patterns. A literal or a range (`1 .. 5`, a `range` binary) is an
+    # ordinary expression node in pattern position.
+    xnkWildcardPattern, xnkBindingPattern, xnkVariantPattern, xnkFieldPattern,
+    xnkTuplePattern, xnkOrPattern
+    # Rust's `e?`: unwraps an Option/Result, or returns its absence/error
+    xnkPropagateExpr
+    # A class's initializer block: Java's `static { }` / `{ }`, Kotlin's `init { }`
+    xnkInitializerBlock
+
     # ==========================================================================
     # External/Source-Specific Kinds (xnkExternal_*)
     # ==========================================================================
@@ -314,6 +328,7 @@ type
       isAsync*: bool
       funcIsStatic*: bool  # Static functions don't get self parameter
       funcVisibility*: string  # "public", "private", "internal", "protected", etc.
+      funcGenericParams*: seq[XLangNode]  # xnkGenericParameter: `fn f<T>(...)`
 
     of xnkMethodDecl:
       receiver*: Option[XLangNode]       # <- method-specific field
@@ -321,6 +336,7 @@ type
       mparams*: seq[XLangNode]
       mreturnType*: Option[XLangNode]
       mbody*: XLangNode
+      methodGenericParams*: seq[XLangNode]  # xnkGenericParameter: `<T> T m(...)`
       methodIsAsync*: bool
       methodIsStatic*: bool
       methodIsAbstract*: bool
@@ -348,6 +364,7 @@ type
     of xnkEnumDecl:
       enumName*: string
       enumMembers*: seq[XLangNode]
+      enumBody*: seq[XLangNode]   ## methods, fields, constructors (Java, Kotlin)
       enumIsPrivate*: bool
       enumIsProtected*: bool
       enumIsPublic*: bool
@@ -397,6 +414,57 @@ type
       ifBody*: XLangNode
       elifBranches*: seq[tuple[condition: XLangNode, body: XLangNode]]
       elseBody*: Option[XLangNode]
+    of xnkSumTypeDecl:
+      sumName*: string
+      sumGenericParams*: seq[XLangNode]
+      sumVariants*: seq[XLangNode]       # xnkSumVariant, in declaration order
+      sumIsPublic*: bool
+    of xnkSumVariant:
+      variantName*: string
+      variantFields*: seq[XLangNode]     # xnkFieldDecl; none for a unit variant.
+                                         # A positional field is named by its
+                                         # index ("0", "1", ...), as `.0` reads it
+      variantIsTuple*: bool              # `Circle(f64)`, not `Rect { w: f64 }`
+    of xnkMatchStmt:
+      ## The first arm whose pattern matches (and whose guard holds) runs; no
+      ## fallthrough. A `break` or `continue` in an arm is the enclosing
+      ## loop's, unlike in a C switch. Source languages make it exhaustive.
+      matchSubject*: XLangNode
+      matchArms*: seq[XLangNode]         # xnkMatchArm, tried in order
+    of xnkMatchArm:
+      armPattern*: XLangNode
+      armGuard*: Option[XLangNode]       # `if cond` after the pattern
+      armBody*: XLangNode
+    of xnkWildcardPattern:
+      discard
+    of xnkBindingPattern:
+      bindName*: string                  # matches anything, bound to the name
+      bindSubpattern*: Option[XLangNode] # `name @ pattern`: must also match
+    of xnkVariantPattern:
+      ## A path: a variant (`Shape::Circle(r)`, `Rect { w, .. }`, `None`), or,
+      ## with no sub-patterns, a constant the subject must equal.
+      patTypeName*: string               # the sum type as written; "" if bare
+      patVariantName*: string
+      patPositional*: seq[XLangNode]     # a tuple variant's sub-patterns
+      patNamed*: seq[XLangNode]          # xnkFieldPattern
+      patHasRest*: bool                  # `..`: the other fields match anything
+    of xnkFieldPattern:
+      fieldPatName*: string
+      fieldPatPattern*: XLangNode
+    of xnkTuplePattern:
+      tuplePatElements*: seq[XLangNode]
+    of xnkOrPattern:
+      orAlternatives*: seq[XLangNode]    # matches when any one does
+    of xnkPropagateExpr:
+      ## The success value of `propagated` (an Option that holds one, a
+      ## Result that is Ok); otherwise the enclosing function returns at once
+      ## with its absence or its error.
+      propagated*: XLangNode
+    of xnkInitializerBlock:
+      ## Statements a class runs once when it is loaded (`initIsStatic`), or
+      ## at the start of each constructor (an instance initializer).
+      initBody*: XLangNode
+      initIsStatic*: bool
     of xnkSwitchStmt:
       switchExpr*: XLangNode
       switchCases*: seq[XLangNode]       # Contains xnkCaseClause and xnkDefaultClause nodes
@@ -448,7 +516,7 @@ type
     of xnkThrowStmt:
       throwExpr*: XLangNode
     of xnkExpressionStmt:
-      expr*: XLangNode  # Expression used as a statement
+      exprStmtExpr*: XLangNode  # Expression used as a statement
     of xnkDeleteStmt:
       deleteTarget*: XLangNode  # Target to delete (property, array element, etc.)
     of xnkAssertStmt:
@@ -539,9 +607,13 @@ type
     of xnkSequenceLiteral, xnkSetLiteral, xnkArrayLiteral, xnkTupleExpr:
       ## Collection literals: [1,2,3], {1,2,3}, (1,2,3)
       elements*: seq[XLangNode]
+      collectionType*: Option[XLangNode]  ## The literal's own type when the source
+                                          ## writes one (Go `[]int{}`, C# `new int[] {}`):
+                                          ## an empty literal has no other
     of xnkMapLiteral:
       ## Map/dictionary literal: {"a": 1, "b": 2}
       entries*: seq[XLangNode]  # seq of xnkDictEntry
+      mapLiteralType*: Option[XLangNode]  ## The map type when written (Go `map[K]V{}`)
     # Legacy (deprecated - use unified *Literal nodes):
     of xnkListExpr, xnkSetExpr:
       legacyElements*: seq[XLangNode]
@@ -705,6 +777,7 @@ type
       moduleMembers*: seq[XLangNode]
     of xnkTypeAlias:
       aliasName*: string
+      aliasGenericParams*: seq[XLangNode]   # xnkGenericParameter: `type R<T> = ...`
       aliasTarget*: XLangNode
     of xnkAbstractDecl:
       abstractName*: string
@@ -712,6 +785,7 @@ type
     of xnkEnumMember:
       enumMemberName*: string
       enumMemberValue*: Option[XLangNode]
+      enumMemberArgs*: seq[XLangNode]  ## its constructor's arguments (Java `RED(1, "r")`)
     of xnkLibDecl:
       libName*: string
       libBody*: seq[XLangNode]
@@ -1079,6 +1153,7 @@ type
     # Go type switch: switch x.(type) { }
     of xnkExternal_GoTypeSwitch:
       extGoTypeSwitchExpr*: XLangNode    # the expression being switched on
+      extGoTypeSwitchBind*: string       # `v` of `switch v := x.(type)`; "" if none
       extGoTypeSwitchCases*: seq[XLangNode]  # type cases
 
     # Go type case clause
@@ -1165,6 +1240,19 @@ proc `$`*(node: XLangNode): string =
     result &= "(" & node.typeNameDecl & ")"
   of xnkEnumDecl:
     result &= "(" & node.enumName & ")"
+  of xnkSumTypeDecl:
+    result &= "(" & node.sumName & ")"
+  of xnkSumVariant:
+    result &= "(" & node.variantName & ")"
+  of xnkBindingPattern:
+    result &= "(" & node.bindName & ")"
+  of xnkVariantPattern:
+    result &= "(" & node.patVariantName & ")"
+  of xnkFieldPattern:
+    result &= "(" & node.fieldPatName & ")"
+  of xnkMatchStmt, xnkMatchArm, xnkWildcardPattern, xnkTuplePattern, xnkOrPattern,
+     xnkPropagateExpr, xnkInitializerBlock:
+    discard
   of xnkVarDecl, xnkLetDecl, xnkConstDecl:
     result &= "(" & node.declName & ")"
   of xnkTypeDecl:

@@ -23,6 +23,8 @@ type
     useStdout*: bool
     sameDir*: bool
     xlangOutput*: bool
+    targetLang*: string    ## "nim" or "tuck"
+    project*: bool         ## Tuck: the input directory as one project (tuck_project.nim)
 
 # =============================================================================
 # File Collection Helpers
@@ -63,11 +65,12 @@ proc collectXljsFiles(path: string): seq[string] =
 # =============================================================================
 
 proc parseTargetLanguage(langStr: string): string =
-  ## Validate target language (currently only nim)
+  ## Validate the target language
   case langStr.toLowerAscii()
   of "nim": "nim"
+  of "tuck": "tuck"
   else:
-    quit("Unknown target language: " & langStr & "\nSupported: nim")
+    quit("Unknown target language: " & langStr & "\nSupported: nim, tuck")
 
 proc initDefaultOptions(): CliOptions =
   ## Create default CLI options
@@ -80,7 +83,8 @@ proc initDefaultOptions(): CliOptions =
     outputJson: false,
     useStdout: false,
     sameDir: false,
-    xlangOutput: false
+    xlangOutput: false,
+    targetLang: "nim"
   )
 
 proc applyArgument(opts: var CliOptions, arg: string) =
@@ -93,11 +97,12 @@ proc applyOption(opts: var CliOptions, key, val: string) =
   of "out", "o", "output": opts.outputDir = val
   of "verbose", "v": opts.verbose = true
   of "skip-transforms": opts.skipTransforms = true
-  of "target-lang", "t": discard parseTargetLanguage(val)  # Validate but ignore (only nim supported)
+  of "target-lang", "t": opts.targetLang = parseTargetLanguage(val)
   of "output-json", "j": opts.outputJson = true
   of "stdout", "s": opts.useStdout = true
   of "same-dir", "d": opts.sameDir = true
   of "xlang": opts.xlangOutput = true
+  of "project": opts.project = true
   else: discard
 
 proc parseCliOptions(): CliOptions =
@@ -161,12 +166,13 @@ proc ensureOutputDirExists(outputDir: string, verbose: bool) =
   elif verbose:
     echo "Using output directory: ", outputDir
 
-proc setupOutputDir(inputPath: string, useStdout, verbose: bool): string =
-  ## Setup and return the output directory path
+proc setupOutputDir(inputPath, given: string, useStdout, verbose: bool): string =
+  ## Setup and return the output directory path: `--out` when given, else
+  ## `transpiler_output/` beside the input
   if useStdout:
     return ""
-  let rootDir = determineOutputRoot(inputPath)
-  result = buildOutputDir(rootDir)
+  result = if given.len > 0: given.absolutePath
+           else: buildOutputDir(determineOutputRoot(inputPath))
   ensureOutputDirExists(result, verbose)
 
 # =============================================================================
@@ -184,8 +190,8 @@ proc printOutputMode(sameDir: bool, outputDir, inputRoot: string) =
     if inputRoot != "":
       echo "Input root: ", inputRoot
 
-proc printTargetLanguage() =
-  echo "Target language: nim"
+proc printTargetLanguage(lang: string) =
+  echo "Target language: ", lang
 
 proc printTransformStatus(skipTransforms: bool) =
   if skipTransforms:
@@ -201,7 +207,7 @@ proc printVerboseConfig(opts: CliOptions, fileCount: int) =
   ## Print verbose configuration info
   printFileCount(fileCount)
   printOutputMode(opts.sameDir, opts.outputDir, opts.inputRoot)
-  printTargetLanguage()
+  printTargetLanguage(opts.targetLang)
   printTransformStatus(opts.skipTransforms)
   printJsonStatus(opts.outputJson)
 
@@ -219,7 +225,8 @@ proc buildPipelineConfig(opts: CliOptions): PipelineConfig =
     outputJson: opts.outputJson,
     useStdout: opts.useStdout,
     sameDir: opts.sameDir,
-    xlangOutput: opts.xlangOutput
+    xlangOutput: opts.xlangOutput,
+    targetLang: opts.targetLang
   )
 
 # =============================================================================
@@ -258,7 +265,7 @@ proc runTranspiler() =
   
   # Setup paths
   opts.inputRoot = determineInputRoot(opts.inputPath)
-  opts.outputDir = setupOutputDir(opts.inputPath, opts.useStdout, opts.verbose)
+  opts.outputDir = setupOutputDir(opts.inputPath, opts.outputDir, opts.useStdout, opts.verbose)
   
   # Verbose output
   if opts.verbose:
@@ -268,13 +275,19 @@ proc runTranspiler() =
   let config = buildPipelineConfig(opts)
   var pipeline = newTranspilationPipeline(config)
   
-  # Process files
-  processAllFiles(pipeline, xljsFiles)
+  # Process files: one at a time, or (Tuck, --project) as one project whose
+  # modules import each other
+  if opts.project and opts.targetLang == "tuck":
+    for e in pipeline.runTuckProject(xljsFiles): allErrors.add e
+  else:
+    processAllFiles(pipeline, xljsFiles)
   
   # Report results
   pipeline.reportResults()
   for error in allErrors:
     echo "ERROR: ", error
+  # a file that failed fails the run, so scripts and reporters can tell
+  if allErrors.len > 0: quit(1)
 
 proc main() =
   ## Entry point

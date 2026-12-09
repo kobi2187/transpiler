@@ -1,0 +1,16 @@
+ok 42
+empty
+bad char x
+5000 over 1000
+ok 42
+bad char y
+is_ok true is_err false
+unwrap 77
+unwrap_or -1
+ok Some(9) err true
+all even 3
+error 3 is odd
+check: 5 is odd
+tree total 21
+true
+exit=0

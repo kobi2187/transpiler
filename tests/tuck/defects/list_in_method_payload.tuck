@@ -1,0 +1,17 @@
+# Tuck defect: a list literal in a method call's payload
+#
+# Expected: it builds, as it does in a free fn's payload
+# Actual:   the Nim lowering stops: "nim lowering ids: id ... is held by two nodes: exkList ..."
+# Met:      translated method calls with a list argument; the emitter binds such an argument to a `let`
+#
+# reproduces: check-accepts-build-fails
+
+object Stack:
+  items: Seq[int]
+
+  fn peek({self: Stack, vs: Seq[int]}) -> int:
+    return vs.len
+
+fn main() -> int:
+  let st = {items: []} Stack
+  return st.peek {vs: [5]}

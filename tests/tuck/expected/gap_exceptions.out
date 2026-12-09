@@ -1,0 +1,8 @@
+parsed 42
+42
+caught: not a digit: x
+parsed 4x2
+-1
+division by zero caught
+still running
+exit=0

@@ -41,6 +41,10 @@ This will:
 
 ## Usage
 
+FILE, or DIR [OUTDIR]: the command line every front end shares
+(`src/parsers/README.md`). A directory converts every `.java` file under it to
+`OUTDIR/REL.xljs`, logging a file that fails and going on.
+
 ### Basic Usage
 
 ```bash

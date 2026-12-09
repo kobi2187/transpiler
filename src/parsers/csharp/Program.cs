@@ -36,165 +36,140 @@ partial class Program
 
     static void Main(string[] args)
     {
-        if (args.Length < 1)
+        if (args.Length < 1 || args.Length > 2)
         {
-            Console.WriteLine("Usage:");
-            Console.WriteLine("  Single file: csharp-to-xlang <file.cs>");
-            Console.WriteLine("  Directory:   csharp-to-xlang <directory>");
-            Environment.Exit(1);
+            Console.Error.WriteLine("Usage: csharp-to-xlang FILE.cs | DIR [OUTDIR]");
+            Environment.Exit(2);
         }
-
         string path = args[0];
-
-        // Auto-detect if it's a directory or file
         if (Directory.Exists(path))
         {
-            BatchProcessDirectory(path);
+            Environment.Exit(BatchProcessDirectory(path, args.Length > 1 ? args[1] : path));
         }
         else if (File.Exists(path))
         {
-            ProcessSingleFile(path, outputToConsole: true);
-        }
-        else
-        {
-            Console.Error.WriteLine($"Error: Path not found: {path}");
-            Environment.Exit(1);
-        }
-    }
-
-    static void BatchProcessDirectory(string directoryPath)
-    {
-        if (!Directory.Exists(directoryPath))
-        {
-            Console.Error.WriteLine($"Error: Directory not found: {directoryPath}");
-            Environment.Exit(1);
-        }
-
-        var csFiles = Directory.GetFiles(directoryPath, "*.cs", SearchOption.AllDirectories);
-        Console.WriteLine($"Found {csFiles.Length} C# files to process in: {directoryPath}");
-        Console.WriteLine();
-
-        int successCount = 0;
-        int errorCount = 0;
-
-        foreach (var csFile in csFiles)
-        {
             try
             {
-                Console.WriteLine($"Processing: {csFile}");
-                ProcessSingleFile(csFile, outputToConsole: false);
-                successCount++;
+                ProcessSingleFile(path, null);
             }
             catch (Exception ex)
             {
-                errorCount++;
-                string errorMsg = $"Error processing {csFile}: {ex.Message}";
-                errorLog.Add(errorMsg);
-                Console.Error.WriteLine(errorMsg);
+                Console.Error.WriteLine($"{path}: {ex.Message}");
+                Environment.Exit(1);
             }
         }
-
-        // Print summary report
-        Console.WriteLine();
-        Console.WriteLine("=== BATCH PROCESSING SUMMARY ===");
-        Console.WriteLine($"Total files: {csFiles.Length}");
-        Console.WriteLine($"Successfully processed: {successCount}");
-        Console.WriteLine($"Errors: {errorCount}");
-        Console.WriteLine();
-
-        if (constructStats.Count > 0)
+        else
         {
-            Console.WriteLine("=== MISSING/UNKNOWN CONSTRUCTS ===");
-            var sortedStats = constructStats.OrderByDescending(kvp => kvp.Value);
-            foreach (var stat in sortedStats)
-            {
-                Console.WriteLine($"{stat.Key}: {stat.Value} occurrences");
-            }
-            Console.WriteLine();
-
-            // Print detailed error samples
-            Console.WriteLine("=== DETAILED ERROR SAMPLES ===");
-            foreach (var stat in sortedStats.Take(10))  // Show top 10 construct types
-            {
-                Console.WriteLine($"\n--- {stat.Key} ({stat.Value} total occurrences) ---");
-                if (constructErrors.ContainsKey(stat.Key))
-                {
-                    int sampleNum = 1;
-                    foreach (var error in constructErrors[stat.Key].Take(3))  // Show up to 3 samples per type
-                    {
-                        Console.WriteLine($"\nSample #{sampleNum}:");
-                        Console.WriteLine($"  File: {error.FilePath}:{error.LineNumber}");
-                        Console.WriteLine($"  Source:");
-                        // Indent each line of source code
-                        foreach (var line in error.SourceSample.Split('\n'))
-                        {
-                            Console.WriteLine($"    {line}");
-                        }
-                        sampleNum++;
-                    }
-                }
-            }
-            Console.WriteLine();
-        }
-
-        if (errorLog.Count > 0)
-        {
-            Console.WriteLine("=== ERROR LOG ===");
-            foreach (var error in errorLog)
-            {
-                Console.WriteLine(error);
-            }
+            Console.Error.WriteLine($"{path}: no such file or directory");
+            Environment.Exit(2);
         }
     }
 
-    static void ProcessSingleFile(string filePath, bool outputToConsole)
+    /// A hidden, dependency or build output directory: not entered
+    /// (src/parsers/README.md).
+    static bool SkippedDir(string name) =>
+        (name.StartsWith(".") && name != "." && name != "..") ||
+        name is "node_modules" or "vendor" or "target" or "build" or "obj" or "bin" or "out" or "__pycache__";
+
+    static void CollectFiles(string dir, List<string> files)
     {
-        currentFilePath = filePath;
-        string sourceCode = File.ReadAllText(filePath);
-        var tree = CSharpSyntaxTree.ParseText(sourceCode);
-        var root = tree.GetRoot();
+        foreach (var f in Directory.GetFiles(dir, "*.cs").OrderBy(x => x, StringComparer.Ordinal)) files.Add(f);
+        foreach (var d in Directory.GetDirectories(dir).OrderBy(x => x, StringComparer.Ordinal))
+            if (!SkippedDir(Path.GetFileName(d))) CollectFiles(d, files);
+    }
 
-        // Create a compilation to enable semantic analysis
-        // Add all .NET framework assemblies for complete type resolution
+    /// Every .cs file under `directoryPath`, each to `outDir/REL.xljs`. A file
+    /// that fails is logged and counted; the run goes on. Returns the exit status.
+    static int BatchProcessDirectory(string directoryPath, string outDir)
+    {
+        var csFiles = new List<string>();
+        CollectFiles(directoryPath, csFiles);
+        csFiles.Sort(StringComparer.Ordinal);
+        foreach (var csFile in csFiles)
+        {
+            string rel = Path.GetRelativePath(directoryPath, csFile);
+            try
+            {
+                ProcessSingleFile(csFile, Path.Combine(outDir, Path.ChangeExtension(rel, ".xljs")));
+            }
+            catch (Exception ex)
+            {
+                string errorMsg = $"{rel}: {ex.Message.Replace('\n', ' ')}";
+                errorLog.Add(errorMsg);
+                Console.Error.WriteLine("FAIL " + errorMsg);
+            }
+        }
+
+        if (constructStats.Count > 0)
+        {
+            Console.Error.WriteLine("Constructs not converted:");
+            foreach (var stat in constructStats.OrderByDescending(kvp => kvp.Value))
+            {
+                var at = constructErrors.ContainsKey(stat.Key) && constructErrors[stat.Key].Count > 0
+                    ? $" (first at {constructErrors[stat.Key][0].FilePath}:{constructErrors[stat.Key][0].LineNumber})" : "";
+                Console.Error.WriteLine($"  {stat.Key}: {stat.Value}{at}");
+            }
+        }
+        Console.Error.WriteLine($"{csFiles.Count} files: {csFiles.Count - errorLog.Count} converted, {errorLog.Count} failed");
+        foreach (var error in errorLog) Console.Error.WriteLine("  " + error);
+        return errorLog.Count > 0 ? 1 : 0;
+    }
+
+    /// The runtime's assemblies, loaded once for every file's compilation.
+    private static List<MetadataReference>? runtimeReferences;
+
+    static List<MetadataReference> RuntimeReferences()
+    {
+        if (runtimeReferences != null) return runtimeReferences;
+        runtimeReferences = new List<MetadataReference>();
         var assemblyPath = Path.GetDirectoryName(typeof(object).Assembly.Location);
-        var references = new List<MetadataReference>();
-
-        // Add all DLL files from the .NET runtime directory
         if (assemblyPath != null)
         {
             foreach (var dll in Directory.GetFiles(assemblyPath, "*.dll"))
             {
-                try
-                {
-                    references.Add(MetadataReference.CreateFromFile(dll));
-                }
-                catch
-                {
-                    // Skip assemblies that can't be loaded
-                }
+                try { runtimeReferences.Add(MetadataReference.CreateFromFile(dll)); }
+                catch { /* an assembly that cannot be loaded is skipped */ }
             }
         }
+        return runtimeReferences;
+    }
 
+    /// One file's XLang: to `outputPath`, or to stdout when that is null. A
+    /// syntax error is the file's failure: Roslyn would parse past it, and
+    /// what it recovered is not the program.
+    static void ProcessSingleFile(string filePath, string? outputPath)
+    {
+        currentFilePath = filePath;
+        string sourceCode = File.ReadAllText(filePath);
+        var tree = CSharpSyntaxTree.ParseText(sourceCode);
+        var syntaxError = tree.GetDiagnostics().FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error);
+        if (syntaxError != null)
+        {
+            var at = syntaxError.Location.GetLineSpan().StartLinePosition;
+            throw new Exception($"syntax error at {at.Line + 1}:{at.Character + 1}: {syntaxError.GetMessage()}");
+        }
+        var root = tree.GetRoot();
+
+        // Create a compilation to enable semantic analysis, against every
+        // .NET runtime assembly for complete type resolution
         var compilation = CSharpCompilation.Create("TempCompilation")
-            .AddReferences(references)
+            .AddReferences(RuntimeReferences())
             .AddSyntaxTrees(tree);
         semanticModel = compilation.GetSemanticModel(tree);
 
         var xlangNode = ConvertToXLang(root, filePath);
         var json = JsonConvert.SerializeObject(xlangNode, Formatting.Indented);
 
-        if (outputToConsole)
+        if (outputPath == null)
         {
             Console.WriteLine(json);
         }
         else
         {
-            // Output to .xljs file with same basename in same directory
-            string outputPath = Path.ChangeExtension(filePath, ".xljs");
-            // Use UTF-8 without BOM for JSON compatibility
-            var utf8NoBom = new System.Text.UTF8Encoding(false);
-            File.WriteAllText(outputPath, json, utf8NoBom);
-            Console.WriteLine($"  -> Written to: {outputPath}");
+            var dir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            // UTF-8 without BOM for JSON compatibility
+            File.WriteAllText(outputPath, json, new System.Text.UTF8Encoding(false));
         }
     }
 
@@ -425,11 +400,7 @@ partial class Program
             ["kind"] = "xnkClassDecl",
             ["typeNameDecl"] = cls.Identifier.Text,
             ["baseTypes"] = cls.BaseList != null
-                ? new JArray(cls.BaseList.Types.Select(t => new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = t.Type.ToString()
-                }))
+                ? new JArray(cls.BaseList.Types.Select(t => LocalType(t.Type)))
                 : new JArray(),
             ["members"] = members,
             // Inline modifier fields
@@ -471,10 +442,6 @@ partial class Program
     {
         // Properly convert types
         // Debug: check what type we're dealing with
-        if (type.ToString().Contains("?"))
-        {
-            Console.Error.WriteLine($"DEBUG: Type '{type}' is {type.GetType().Name}");
-        }
 
         return type switch
         {
@@ -485,11 +452,7 @@ partial class Program
             QualifiedNameSyntax qualifiedName => ConvertQualifiedName(qualifiedName),
             TupleTypeSyntax tupleType => ConvertTupleType(tupleType),
             // Fallback: create a NamedType with the type's string representation
-            _ => new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = type.ToString()
-            }
+            _ => new JObject { ["kind"] = "xnkNamedType", ["typeName"] = type.ToString() }
         };
     }
 
@@ -520,8 +483,7 @@ partial class Program
             ["kind"] = "xnkParameter",
             ["paramName"] = p.Identifier.Text,
             ["paramType"] = p.Type != null ? ConvertType(p.Type) : JValue.CreateNull(),
-            ["defaultValue"] = p.Default != null ? ConvertExpression(p.Default.Value) : JValue.CreateNull(),
-            ["isThis"] = p.Modifiers.Any(m => m.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.ThisKeyword))
+            ["defaultValue"] = p.Default != null ? ConvertExpression(p.Default.Value) : JValue.CreateNull()
         });
 
         if (isExtensionMethod)
@@ -561,7 +523,7 @@ partial class Program
                 ["kind"] = "xnkExternal_ExtensionMethod",
                 ["extExtMethodName"] = method.Identifier.Text,
                 ["extExtMethodParams"] = new JArray(parameters),
-                ["extExtMethodReturnType"] = new JObject { ["kind"] = "xnkNamedType", ["typeName"] = method.ReturnType.ToString() },
+                ["extExtMethodReturnType"] = LocalType(method.ReturnType),
                 ["extExtMethodBody"] = bodyToken,
                 ["extExtMethodIsStatic"] = true,  // Extension methods are always static in C#
                 ["extExtMethodVisibility"] = ExtractVisibility(method.Modifiers)
@@ -604,7 +566,7 @@ partial class Program
                 ["kind"] = "xnkFuncDecl",
                 ["funcName"] = method.Identifier.Text,
                 ["params"] = new JArray(parameters),
-                ["returnType"] = new JObject { ["kind"] = "xnkNamedType", ["typeName"] = method.ReturnType.ToString() },
+                ["returnType"] = LocalType(method.ReturnType),
                 ["body"] = bodyToken,
                 ["isAsync"] = method.Modifiers.Any(m => m.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.AsyncKeyword)),
                 ["funcVisibility"] = ExtractVisibility(method.Modifiers),
@@ -739,7 +701,22 @@ partial class Program
 
         if (literal.Kind() == Microsoft.CodeAnalysis.CSharp.SyntaxKind.NumericLiteralExpression)
         {
-            xlangKind = "xnkNumberLit";
+            // an integer or a float literal, by the value's own type; the
+            // text keeps its spelling (hex, separators) minus any suffix
+            var v = literal.Token.Value;
+            bool isFloat = v is double || v is float || v is decimal;
+            var text = literal.Token.Text;
+            if (isFloat)
+                text = text.TrimEnd('f', 'F', 'd', 'D', 'm', 'M');
+            else if (!(text.StartsWith("0x") || text.StartsWith("0X")))
+                text = text.TrimEnd('u', 'U', 'l', 'L');
+            else
+                text = text.TrimEnd('u', 'U', 'l', 'L');
+            return new JObject
+            {
+                ["kind"] = isFloat ? "xnkFloatLit" : "xnkIntLit",
+                ["literalValue"] = text
+            };
         }
         else
         {
@@ -759,10 +736,10 @@ partial class Program
 
         string HandleUnknownLiteral(Microsoft.CodeAnalysis.CSharp.SyntaxKind kind, LiteralExpressionSyntax lit)
         {
-            Console.WriteLine($"WARNING: Unhandled literal kind: {kind}");
-            Console.WriteLine($"  Token: {lit.Token.Text}");
-            Console.WriteLine($"  Value: {lit.Token.Value}");
-            Console.WriteLine($"  Location: {lit.GetLocation().GetLineSpan()}");
+            Console.Error.WriteLine($"WARNING: Unhandled literal kind: {kind}");
+            Console.Error.WriteLine($"  Token: {lit.Token.Text}");
+            Console.Error.WriteLine($"  Value: {lit.Token.Value}");
+            Console.Error.WriteLine($"  Location: {lit.GetLocation().GetLineSpan()}");
             return "xnkUnknownLit";
         }
 
@@ -827,6 +804,24 @@ partial class Program
 
     static JObject ConvertAssignment(AssignmentExpressionSyntax assignment)
     {
+        var op = assignment.OperatorToken.Text;
+        if (op == "??=")
+            return new JObject
+            {
+                ["kind"] = "xnkBinaryExpr",
+                ["binaryLeft"] = ConvertExpression(assignment.Left),
+                ["binaryRight"] = ConvertExpression(assignment.Right),
+                ["binaryOp"] = "nullcoalescea"
+            };
+        if (op != "=")
+            // `x += 1`: a compound assignment is its own operator
+            return new JObject
+            {
+                ["kind"] = "xnkBinaryExpr",
+                ["binaryLeft"] = ConvertExpression(assignment.Left),
+                ["binaryRight"] = ConvertExpression(assignment.Right),
+                ["binaryOp"] = MapBinaryOpToSemantic(op)
+            };
         return new JObject
         {
             ["kind"] = "xnkAsgn",
@@ -912,18 +907,9 @@ partial class Program
 
     static JObject ConvertObjectCreation(ObjectCreationExpressionSyntax objCreate)
     {
-        return new JObject
-        {
-            ["kind"] = "xnkCallExpr",
-            ["callee"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = objCreate.Type.ToString()
-            },
-            ["args"] = objCreate.ArgumentList != null
-                ? new JArray(objCreate.ArgumentList.Arguments.Select(arg => ConvertExpression(arg.Expression)))
-                : new JArray()
-        };
+        var symbol = semanticModel?.GetTypeInfo(objCreate).Type;
+        return ConvertCreation(ConvertType(objCreate.Type), objCreate.ArgumentList,
+                               objCreate.Initializer, symbol);
     }
 
     // Statement converters
@@ -939,11 +925,7 @@ partial class Program
                 {
                     ["kind"] = "xnkVarDecl",
                     ["declName"] = variable.Identifier.Text,
-                    ["declType"] = new JObject
-                    {
-                        ["kind"] = "xnkNamedType",
-                        ["typeName"] = localDecl.Declaration.Type.ToString()
-                    },
+                    ["declType"] = LocalType(localDecl.Declaration.Type),
                     ["initializer"] = variable.Initializer != null
                         ? ConvertExpression(variable.Initializer.Value)
                         : JValue.CreateNull()
@@ -962,11 +944,7 @@ partial class Program
         {
             ["kind"] = "xnkVarDecl",
             ["declName"] = singleVar.Identifier.Text,
-            ["declType"] = new JObject
-            {
-                ["kind"] = "xnkNamedType",
-                ["typeName"] = localDecl.Declaration.Type.ToString()
-            },
+            ["declType"] = LocalType(localDecl.Declaration.Type),
             ["initializer"] = singleVar.Initializer != null
                 ? ConvertExpression(singleVar.Initializer.Value)
                 : JValue.CreateNull()
@@ -1036,11 +1014,7 @@ partial class Program
                 {
                     ["kind"] = "xnkVarDecl",
                     ["declName"] = firstVar.Identifier.Text,
-                    ["declType"] = new JObject
-                    {
-                        ["kind"] = "xnkNamedType",
-                        ["typeName"] = forStmt.Declaration.Type.ToString()
-                    },
+                    ["declType"] = LocalType(forStmt.Declaration.Type),
                     ["initializer"] = firstVar.Initializer != null ? ConvertExpression(firstVar.Initializer.Value) : JValue.CreateNull()
                 };
             }
@@ -1086,11 +1060,7 @@ partial class Program
             {
                 ["kind"] = "xnkVarDecl",
                 ["declName"] = forEachStmt.Identifier.Text,
-                ["declType"] = new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = forEachStmt.Type.ToString()
-                },
+                ["declType"] = LocalType(forEachStmt.Type),
                 ["initializer"] = JValue.CreateNull()
             },
             ["foreachIter"] = ConvertExpression(forEachStmt.Expression),
@@ -1107,11 +1077,7 @@ partial class Program
             ["catchClauses"] = new JArray(tryStmt.Catches.Select(c => new JObject
             {
                 ["kind"] = "xnkCatchStmt",
-                ["catchType"] = c.Declaration != null ? new JObject
-                {
-                    ["kind"] = "xnkNamedType",
-                    ["typeName"] = c.Declaration.Type.ToString()
-                } : JValue.CreateNull(),
+                ["catchType"] = c.Declaration != null ? LocalType(c.Declaration.Type) : JValue.CreateNull(),
                 ["catchVar"] = c.Declaration != null && !string.IsNullOrEmpty(c.Declaration.Identifier.Text)
                     ? c.Declaration.Identifier.Text
                     : JValue.CreateNull(),
@@ -1277,7 +1243,6 @@ partial class Program
             if (setAccessor != null)
             {
                 result["extPropHasSetter"] = true;
-                result["extPropIsInitOnly"] = false;
 
                 if (setAccessor.Body != null)
                 {
@@ -1299,7 +1264,6 @@ partial class Program
             {
                 // C# 9 init-only setter
                 result["extPropHasSetter"] = true;
-                result["extPropIsInitOnly"] = true;
 
                 if (initAccessor.Body != null)
                 {

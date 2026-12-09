@@ -1,0 +1,348 @@
+# ktcompat.tuck: Kotlin's standard library, as far as a translated Kotlin
+# program needs it. Kotlin runs on the JVM: what it shares with Java is in
+# javacompat.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are Kotlin's.
+#
+# The transpiler finds a library call here by name (tuck_emit, "The source
+# language's library, by convention"):
+#   `x.m(args)`        `<Kind>_m({recv: x, ...})`, Kind the receiver's Kotlin
+#                      type: String (then CharSequence), Char, List (then
+#                      Iterable), Set (then Iterable), Map, Int, Double
+#   `Owner.f(args)`    `<Owner>_f`
+#   `f(args)`          `kotlin_f`
+# A name's variants are `<name>_<Tag>`; the first whose parameter types take
+# the arguments is called. `#:` above a fn says what its result is beyond
+# its Tuck type: `set` (each value once), `sortedset`, `char` (a str that is
+# one Char), `chars` (a list of Chars).
+#
+# A set is a list holding each value once; an iterator is the list of what
+# it has yet to give. The collection operations that take a lambda (`map`,
+# `filter`, `any`, ...) are not here: Tuck has no closures, so the
+# transpiler writes each as a loop in place.
+#
+# What Kotlin throws and a translated program does not catch, ends it here:
+# the message on stderr, exit status 1.
+
+import console
+import str
+import seq
+import sys
+import xlcore
+import javacompat
+import math
+
+fn throwKt({what: str}) -> void [io]:
+  {text: "Exception in thread \"main\" " + what} printError
+  {code: 1} exit
+
+# --- collections ----------------------------------------------------------------
+
+#: set
+fn Iterable_toSet[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqUnique
+
+#: set
+fn Iterable_toHashSet[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqUnique
+
+#: set
+fn Iterable_toMutableSet[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqUnique
+
+#: sortedset
+fn Iterable_toSortedSet[T]({recv: Seq[T]}) -> Seq[T]:
+  let u = {items: recv} seqUnique
+  return {items: u} seqSorted
+
+fn Iterable_distinct[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqUnique
+
+fn Iterable_toList[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+fn Iterable_toMutableList[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+fn Iterable_asList[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+fn Iterable_asSequence[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+fn Iterable_toTypedArray[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+fn Iterable_toIntArray({recv: Seq[int]}) -> Seq[int]:
+  return recv
+
+fn Iterable_toLongArray({recv: Seq[int]}) -> Seq[int]:
+  return recv
+
+fn Iterable_toCharArray[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+# an iterator is the list of what it has yet to give
+fn Iterable_iterator[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+fn Iterable_hasNext[T]({recv: Seq[T]}) -> bool:
+  return recv.len > 0
+
+#: set
+fn Iterable_intersect[T]({recv: Seq[T], other: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in recv:
+    if {items: other, value: x} seqContains:
+      out = out.push {value: x}
+  return {items: out} seqUnique
+
+#: set
+fn Iterable_subtract[T]({recv: Seq[T], other: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in recv:
+    if not ({items: other, value: x} seqContains):
+      out = out.push {value: x}
+  return {items: out} seqUnique
+
+#: set
+fn Iterable_union[T]({recv: Seq[T], other: Seq[T]}) -> Seq[T]:
+  let both = {a: recv, b: other} seqConcat
+  return {items: both} seqUnique
+
+# `xs - ys`: every element of xs that ys does not hold, as a list
+fn Iterable_minus[T]({recv: Seq[T], other: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  for x in recv:
+    if not ({items: other, value: x} seqContains):
+      out = out.push {value: x}
+  return out
+
+fn Iterable_minus_Element[T]({recv: Seq[T], x: T}) -> Seq[T]:
+  var out: Seq[T] = []
+  var gone = false
+  for y in recv:
+    if y == x and not gone:
+      gone = true
+    else:
+      out = out.push {value: y}
+  return out
+
+fn Iterable_plus[T]({recv: Seq[T], other: Seq[T]}) -> Seq[T]:
+  return {a: recv, b: other} seqConcat
+
+fn Iterable_plus_Element[T]({recv: Seq[T], x: T}) -> Seq[T]:
+  var out = recv
+  out = out.push {value: x}
+  return out
+
+fn Iterable_joinToString_Floats({recv: Seq[f64]}) -> str:
+  return {recv: recv, separator: ", "} Iterable_joinToString_FloatsSep
+
+fn Iterable_joinToString_FloatsSep({recv: Seq[f64], separator: str}) -> str:
+  var parts: Seq[str] = []
+  for x in recv:
+    let part = {x: x} jvFloatStr
+    parts = parts.push {value: part}
+  return {parts: parts, sep: separator} joinStr
+
+fn Iterable_joinToString[T]({recv: Seq[T]}) -> str:
+  return {recv: recv, separator: ", "} Iterable_joinToString_Sep
+
+fn Iterable_joinToString_Sep[T]({recv: Seq[T], separator: str}) -> str:
+  var parts: Seq[str] = []
+  for x in recv:
+    let part = {value: x} toStr
+    parts = parts.push {value: part}
+  return {parts: parts, sep: separator} joinStr
+
+fn Iterable_sum_Ints({recv: Seq[int]}) -> int:
+  return {items: recv} seqSumInt
+
+fn Iterable_sum_Floats({recv: Seq[f64]}) -> f64:
+  return {items: recv} seqSumF64
+
+fn Iterable_reversed[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqReversed
+
+fn Iterable_sorted[T]({recv: Seq[T]}) -> Seq[T]:
+  return {items: recv} seqSorted
+
+fn List_first[T]({recv: Seq[T]}) -> T [io]:
+  if recv.len == 0:
+    {what: "java.util.NoSuchElementException: List is empty."} throwKt
+  return recv[0]
+
+fn List_last[T]({recv: Seq[T]}) -> T [io]:
+  if recv.len == 0:
+    {what: "java.util.NoSuchElementException: List is empty."} throwKt
+  return recv[recv.len - 1]
+
+fn Iterable_isEmpty[T]({recv: Seq[T]}) -> bool:
+  return recv.len == 0
+
+fn Iterable_isNotEmpty[T]({recv: Seq[T]}) -> bool:
+  return recv.len > 0
+
+fn Map_isEmpty[K, V]({recv: Map[K, V]}) -> bool:
+  return recv.keys.len == 0
+
+fn Map_isNotEmpty[K, V]({recv: Map[K, V]}) -> bool:
+  return recv.keys.len > 0
+
+# --- String and Char ------------------------------------------------------------
+
+fn CharSequence_isEmpty({recv: str}) -> bool:
+  return recv.len == 0
+
+fn CharSequence_isNotEmpty({recv: str}) -> bool:
+  return recv.len > 0
+
+#: char
+fn CharSequence_first({recv: str}) -> str [io]:
+  if recv.len == 0:
+    {what: "java.util.NoSuchElementException: Char sequence is empty."} throwKt
+  let cs = {s: recv} strChars
+  return cs[0]
+
+#: char
+fn CharSequence_last({recv: str}) -> str [io]:
+  if recv.len == 0:
+    {what: "java.util.NoSuchElementException: Char sequence is empty."} throwKt
+  let cs = {s: recv} strChars
+  return cs[cs.len - 1]
+
+#: chars
+fn CharSequence_toList({recv: str}) -> Seq[str]:
+  return {s: recv} strChars
+
+#: chars
+fn CharSequence_toCharArray({recv: str}) -> Seq[str]:
+  return {s: recv} strChars
+
+#: chars
+fn CharSequence_iterator({recv: str}) -> Seq[str]:
+  return {s: recv} strChars
+
+#: set, chars
+fn CharSequence_toSet({recv: str}) -> Seq[str]:
+  let cs = {s: recv} strChars
+  return {items: cs} seqUnique
+
+#: set, chars
+fn CharSequence_toHashSet({recv: str}) -> Seq[str]:
+  let cs = {s: recv} strChars
+  return {items: cs} seqUnique
+
+#: set, chars
+fn CharSequence_toMutableSet({recv: str}) -> Seq[str]:
+  let cs = {s: recv} strChars
+  return {items: cs} seqUnique
+
+#: sortedset, chars
+fn CharSequence_toSortedSet({recv: str}) -> Seq[str]:
+  let cs = {s: recv} strChars
+  let u = {items: cs} seqUnique
+  return {items: u} seqSorted
+
+fn CharSequence_reversed({recv: str}) -> str:
+  return {s: recv} strReverse
+
+# `"42".toInt()`: a sign and digits, else NumberFormatException
+fn String_toInt({recv: str}) -> int [io]:
+  let r = {s: recv} strAtoi
+  if r.v1 != "":
+    {what: "java.lang.NumberFormatException: For input string: \"" + recv + "\""} throwKt
+  return r.v0
+
+fn String_toLong({recv: str}) -> int [io]:
+  return {recv: recv} String_toInt
+
+fn String_toIntOrNull({recv: str}) -> int?:
+  let r = {s: recv} strAtoi
+  if r.v1 != "":
+    return none
+  return r.v0
+
+fn String_toDouble({recv: str}) -> f64 [io]:
+  let r = {t: recv} parseFloat
+  if r.ok:
+    return r.value
+  {what: "java.lang.NumberFormatException: For input string: \"" + recv + "\""} throwKt
+  return 0.0
+
+# a Char's code: `'a'.code`, `'a'.toInt()`
+fn Char_code({recv: str}) -> int:
+  let r = {s: recv, at: 0} strDecodeRune
+  return r.runeCode
+
+fn Char_toInt({recv: str}) -> int:
+  return {recv: recv} Char_code
+
+fn Char_toLong({recv: str}) -> int:
+  return {recv: recv} Char_code
+
+fn Char_isDigit({recv: str}) -> bool:
+  let c = {recv: recv} Char_code
+  return c >= 48 and c <= 57
+
+fn Char_isLetter({recv: str}) -> bool:
+  let c = {recv: recv} Char_code
+  return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+fn Char_isWhitespace({recv: str}) -> bool:
+  return {s: recv, index: 0} strIsSpace
+
+# --- numbers --------------------------------------------------------------------
+
+fn Int_toInt({recv: int}) -> int:
+  return recv
+
+fn Int_toLong({recv: int}) -> int:
+  return recv
+
+# the low 16 bits, signed
+fn Int_toShort({recv: int}) -> int:
+  let low = recv % 65536
+  let u = if low < 0: low + 65536 else: low
+  if u >= 32768:
+    return u - 65536
+  return u
+
+# the low 8 bits, signed
+fn Int_toByte({recv: int}) -> int:
+  let low = recv % 256
+  let u = if low < 0: low + 256 else: low
+  if u >= 128:
+    return u - 256
+  return u
+
+#: char
+fn Int_toChar({recv: int}) -> str:
+  return {code: recv} strFromRune
+
+fn Int_toDouble({recv: int}) -> f64:
+  return recv ~f64
+
+fn Int_toFloat({recv: int}) -> f64:
+  return recv ~f64
+
+fn Double_toDouble({recv: f64}) -> f64:
+  return recv
+
+fn Double_toFloat({recv: f64}) -> f64:
+  return recv
+
+# toward zero
+fn Double_toInt({recv: f64}) -> int:
+  return recv ~int
+
+fn Double_toLong({recv: f64}) -> int:
+  return recv ~int
+
+fn Double_pow({recv: f64, x: f64}) -> f64:
+  return {base: recv, exp: x} pow
+
+fn Double_pow_Int({recv: f64, n: int}) -> f64:
+  return {base: recv, exp: n ~f64} pow

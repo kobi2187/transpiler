@@ -67,6 +67,12 @@ type TransformPassID* = enum
     tpNormalizeOperators = "normalize-operators"
     tpRecordToStruct = "record-to-struct"
     tpRecordWithToBlock = "record-with-to-block"
+    # Tuck target lowering (passes/to_tuck)
+    tpTuckLabels = "tuck-labels"
+    tpTuckForLoop = "tuck-for-loop"
+    tpTuckDoWhile = "tuck-dowhile"
+    tpTuckInterface = "tuck-interface"
+    tpTuckProperty = "tuck-property"
     # Add more passes here as they are implemented
 
 type TransformPass* = ref object

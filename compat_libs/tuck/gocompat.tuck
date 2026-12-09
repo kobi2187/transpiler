@@ -1,0 +1,182 @@
+# gocompat.tuck: Go's standard library, as far as a translated Go program
+# needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are Go's: byte offsets, -1 for
+# absent, Atoi's error text.
+#
+# The transpiler finds a library call here by name (tuck_emit, "The source
+# language's library, by convention"): `pkg.F(args)` is `pkg_F` (`strings.Index`
+# is `strings_Index`). A name's variants are `<name>_<Tag>`; the first whose
+# parameter types take the arguments is called. A Go `error` is its message
+# here ("" for nil); a function with several results returns a record,
+# `{v0, v1}`. What stays in the emitter: `fmt`'s formats (read off the
+# literal at translation), `sort.Slice` (its less fn is a closure) and
+# `sort.Strings`/`Ints` (they sort their argument in place).
+
+import bits
+import seq
+import str
+import xlcore
+
+# Go's `%v` and `%g` of a float64 (and `fmt.Println`'s)
+fn goFloatStr({x: f64}) -> str:
+  return {x: x, lo: -4, hi: 6, style: 3} floatLayout
+
+# --- strings --------------------------------------------------------------------
+
+fn strings_Contains({s: str, substr: str}) -> bool:
+  return {s: s, sub: substr} strContains
+
+fn strings_ContainsRune({s: str, r: int}) -> bool:
+  let sub = {code: r} strFromRune
+  return {s: s, sub: sub} strContains
+
+fn strings_Index({s: str, substr: str}) -> int:
+  return {s: s, sub: substr} strIndex
+
+fn strings_IndexRune({s: str, r: int}) -> int:
+  let sub = {code: r} strFromRune
+  return {s: s, sub: sub} strIndex
+
+fn strings_LastIndex({s: str, substr: str}) -> int:
+  return {s: s, sub: substr} strLastIndex
+
+fn strings_IndexByte({s: str, c: int}) -> int:
+  return {s: s, b: c} strIndexByte
+
+fn strings_LastIndexByte({s: str, c: int}) -> int:
+  return {s: s, b: c} strLastIndexByte
+
+fn strings_HasPrefix({s: str, prefix: str}) -> bool:
+  return {s: s, prefix: prefix} strHasPrefix
+
+fn strings_HasSuffix({s: str, suffix: str}) -> bool:
+  return {s: s, suffix: suffix} strHasSuffix
+
+# ASCII letters only, as for a str that is ASCII Go's are
+fn strings_ToLower({s: str}) -> str:
+  return {s: s} strToLower
+
+fn strings_ToUpper({s: str}) -> str:
+  return {s: s} strToUpper
+
+fn strings_TrimSpace({s: str}) -> str:
+  return {s: s} strTrimSpace
+
+fn strings_Fields({s: str}) -> Seq[str]:
+  return {s: s} strFields
+
+fn strings_Split({s: str, sep: str}) -> Seq[str]:
+  return {s: s, sep: sep} strSplitAll
+
+fn strings_ReplaceAll({s: str, old: str, repl: str}) -> str:
+  return {s: s, find: old, repl: repl} strReplaceAll
+
+fn strings_Repeat({s: str, count: int}) -> str:
+  return {s: s, count: count} strRepeat
+
+fn strings_Join({elems: Seq[str], sep: str}) -> str:
+  return {parts: elems, sep: sep} joinStr
+
+# the runtime's own byte search, as `strings` reaches it
+fn bytealg_IndexByteString({s: str, c: int}) -> int:
+  return {s: s, b: c} strIndexByte
+
+fn bytealg_LastIndexByteString({s: str, c: int}) -> int:
+  return {s: s, b: c} strLastIndexByte
+
+# --- strconv and errors ---------------------------------------------------------
+
+# `n, err := strconv.Atoi(s)`
+fn strconv_Atoi({s: str}) -> {v0: int, v1: str}:
+  return {s: s} strAtoi
+
+fn strconv_Itoa({i: int}) -> str:
+  return {value: i} toStr
+
+fn errors_New({text: str}) -> str:
+  return text
+
+# an error is its message: the same message is the same error
+fn errors_Is({err: str, target: str}) -> bool:
+  return err == target
+
+# --- math/bits, on 64-bit words (`uint` is 64 bits) -----------------------------
+
+fn bits_TrailingZeros({x: int}) -> int:
+  return {a: x ~u64} trailingZeros
+
+fn bits_TrailingZeros64({x: int}) -> int:
+  return {a: x ~u64} trailingZeros
+
+fn bits_LeadingZeros({x: int}) -> int:
+  return {a: x ~u64} leadingZeros
+
+fn bits_LeadingZeros64({x: int}) -> int:
+  return {a: x ~u64} leadingZeros
+
+fn bits_OnesCount({x: int}) -> int:
+  return {a: x ~u64} popCount
+
+fn bits_OnesCount64({x: int}) -> int:
+  return {a: x ~u64} popCount
+
+fn bits_Len({x: int}) -> int:
+  let z = {a: x ~u64} leadingZeros
+  return 64 - z
+
+fn bits_Len64({x: int}) -> int:
+  let z = {a: x ~u64} leadingZeros
+  return 64 - z
+
+fn bits_ReverseBytes({x: int}) -> int:
+  let r = {a: x ~u64} byteSwap
+  return r ~int
+
+fn bits_ReverseBytes64({x: int}) -> int:
+  let r = {a: x ~u64} byteSwap
+  return r ~int
+
+# a negative count rotates right; rotateLeft takes it modulo 64
+fn bits_RotateLeft({x: int, k: int}) -> int:
+  let r = {a: x ~u64, by: k} rotateLeft
+  return r ~int
+
+fn bits_RotateLeft64({x: int, k: int}) -> int:
+  let r = {a: x ~u64, by: k} rotateLeft
+  return r ~int
+
+
+# --- strings.Builder: a str its calls change ----------------------------------
+
+#: mutates
+fn Builder_WriteString({recv: str, s: str}) -> str:
+  return recv + s
+
+#: mutates
+fn Builder_WriteByte({recv: str, c: int}) -> str:
+  return recv + ({codes: [c]} strFromBytes)
+
+#: mutates
+fn Builder_WriteRune({recv: str, r: int}) -> str:
+  return recv + ({code: r} strFromRune)
+
+#: mutates
+fn Builder_Reset({recv: str}) -> str:
+  return ""
+
+
+# --- sort: the slice it is given, sorted in place -----------------------------
+
+#: mutates
+fn sort_Strings({x: Seq[str]}) -> Seq[str]:
+  return {items: x} seqSorted
+
+#: mutates
+fn sort_Ints({x: Seq[int]}) -> Seq[int]:
+  return {items: x} seqSorted
+
+#: mutates
+fn sort_Float64s({x: Seq[f64]}) -> Seq[f64]:
+  return {items: x} seqSorted

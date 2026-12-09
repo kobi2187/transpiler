@@ -29,6 +29,10 @@ gradle wrapper --gradle-version 8.5
 
 ## Usage
 
+FILE, or DIR [OUTDIR]: the command line every front end shares
+(`src/parsers/README.md`). A directory converts every `.kt` file under it to
+`OUTDIR/REL.xljs`, logging a file that fails and going on.
+
 ```bash
 ./run.sh <kotlin_file_path>
 ```

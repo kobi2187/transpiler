@@ -1,0 +1,9 @@
+{
+  "name": "typescript-to-xlang",
+  "private": true,
+  "description": "The TypeScript front end: typescript_to_xlang.ts, run with tsx",
+  "dependencies": {
+    "tsx": "4.23.15",
+    "typescript": "6.0.2"
+  }
+}

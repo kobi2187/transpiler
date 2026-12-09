@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "dgSpecHash": "e/KvuQRHnaakWHZHnUhBgNYEVAs6l4fcE6y79ZF7FhMo59gsgUIzHh/aVkB9cTS0Kgdpe3BAfB6v2LJj0SbTcQ==",
+  "success": true,
+  "projectFilePath": "/home/user/transpiler/src/parsers/csharp/csharp_to_xlang.csproj",
+  "expectedPackageFiles": [
+    "/root/.nuget/packages/microsoft.codeanalysis.analyzers/3.3.4/microsoft.codeanalysis.analyzers.3.3.4.nupkg.sha512",
+    "/root/.nuget/packages/microsoft.codeanalysis.common/4.8.0/microsoft.codeanalysis.common.4.8.0.nupkg.sha512",
+    "/root/.nuget/packages/microsoft.codeanalysis.csharp/4.8.0/microsoft.codeanalysis.csharp.4.8.0.nupkg.sha512",
+    "/root/.nuget/packages/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg.sha512",
+    "/root/.nuget/packages/system.collections.immutable/7.0.0/system.collections.immutable.7.0.0.nupkg.sha512",
+    "/root/.nuget/packages/system.reflection.metadata/7.0.0/system.reflection.metadata.7.0.0.nupkg.sha512",
+    "/root/.nuget/packages/system.runtime.compilerservices.unsafe/6.0.0/system.runtime.compilerservices.unsafe.6.0.0.nupkg.sha512"
+  ],
+  "logs": []
+}

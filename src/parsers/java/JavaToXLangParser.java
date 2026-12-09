@@ -29,9 +29,6 @@ import java.util.List;
 public class JavaToXLangParser {
     private static final ObjectMapper mapper = new ObjectMapper();
     private static final Map<String, Integer> statistics = new HashMap<>();
-    private static int successCount = 0;
-    private static int failCount = 0;
-    private static List<String> failedFiles = new ArrayList<>();
 
     // Binary operator mapping: Java syntax -> XLang semantic operator
     private static final Map<String, String> BINARY_OP_MAP = new HashMap<>();
@@ -97,73 +94,92 @@ public class JavaToXLangParser {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) {
-            System.err.println("Usage: java JavaToXLangParser <java_file_or_directory>");
-            System.err.println("  For a file: outputs JSON to stdout");
-            System.err.println("  For a directory: recursively creates .xljs files next to each .java file");
-            System.exit(1);
+        if (args.length < 1 || args.length > 2) {
+            System.err.println("Usage: java JavaToXLangParser FILE.java | DIR [OUTDIR]");
+            System.exit(2);
         }
-
-        String inputPath = args[0];
-        File inputFile = new File(inputPath);
-
-        if (!inputFile.exists()) {
-            System.err.println("Error: Path not found: " + inputPath);
-            System.exit(1);
+        File input = new File(args[0]);
+        if (!input.exists()) {
+            System.err.println(args[0] + ": no such file or directory");
+            System.exit(2);
         }
-
-        if (inputFile.isDirectory()) {
-            processDirectory(inputFile);
-            printSummary();
-        } else {
-            processSingleFile(inputFile, true);
+        if (input.isDirectory()) {
+            System.exit(processDirectory(input.toPath(), Path.of(args.length > 1 ? args[1] : args[0])));
+        }
+        try {
+            // UTF-8 whatever the platform's charset: a source's non-ASCII text
+            // must reach the JSON as written
+            System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"));
+            System.out.println(convertFile(input));
+            printStatistics();
+        } catch (Throwable e) {
+            System.err.println(args[0] + ": " + reason(e));
+            System.exit(1);
         }
     }
 
-    private static void processDirectory(File directory) {
-        try {
-            Files.walk(directory.toPath())
-                .filter(path -> path.toString().endsWith(".java"))
-                .forEach(path -> processSingleFile(path.toFile(), false));
-        } catch (IOException e) {
-            System.err.println("Error walking directory: " + e.getMessage());
-        }
+    /** A hidden, dependency or build output directory: not entered (src/parsers/README.md). */
+    private static boolean skippedDir(String name) {
+        return (name.startsWith(".") && !name.equals(".") && !name.equals(".."))
+            || List.of("node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__").contains(name);
     }
 
-    private static void processSingleFile(File javaFile, boolean outputToStdout) {
-        String filePath = javaFile.getAbsolutePath();
-        try {
-            ParseResult<CompilationUnit> parseResult = new JavaParser().parse(new FileInputStream(filePath));
+    private static String reason(Throwable e) {
+        String m = e.getMessage();
+        return (m == null || m.isEmpty() ? e.getClass().getSimpleName() : m).replace('\n', ' ');
+    }
 
-            if (parseResult.isSuccessful() && parseResult.getResult().isPresent()) {
-                CompilationUnit cu = parseResult.getResult().get();
-                ObjectNode xlangAst = convertToXLang(cu, filePath);
-                String json = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(xlangAst);
-
-                if (outputToStdout) {
-                    System.out.println(json);
-                    printStatistics();
-                } else {
-                    // Write to .xljs file next to the .java file
-                    String xljsPath = filePath.replaceAll("\\.java$", ".xljs");
-                    try (FileWriter writer = new FileWriter(xljsPath)) {
-                        writer.write(json);
-                    }
-                    successCount++;
-                    System.err.println("OK: " + javaFile.getName());
-                }
-            } else {
-                failCount++;
-                failedFiles.add(filePath);
-                System.err.println("FAIL: " + javaFile.getName());
-                parseResult.getProblems().forEach(problem ->
-                    System.err.println("  " + problem.getMessage()));
+    /** Every .java file under dir, each to out/REL.xljs. A file that fails is
+     *  logged and counted; the run goes on. Returns the exit status. */
+    private static int processDirectory(Path dir, Path out) throws IOException {
+        List<Path> files = new ArrayList<>();
+        Files.walkFileTree(dir, new java.nio.file.SimpleFileVisitor<Path>() {
+            @Override
+            public java.nio.file.FileVisitResult preVisitDirectory(Path d, java.nio.file.attribute.BasicFileAttributes a) {
+                return !d.equals(dir) && skippedDir(d.getFileName().toString())
+                    ? java.nio.file.FileVisitResult.SKIP_SUBTREE : java.nio.file.FileVisitResult.CONTINUE;
             }
-        } catch (Exception e) {
-            failCount++;
-            failedFiles.add(filePath);
-            System.err.println("FAIL: " + javaFile.getName() + " - " + e.getMessage());
+            @Override
+            public java.nio.file.FileVisitResult visitFile(Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                if (f.toString().endsWith(".java")) files.add(f);
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+        });
+        files.sort(null);
+        List<String> failures = new ArrayList<>();
+        for (Path f : files) {
+            String rel = dir.relativize(f).toString();
+            try {
+                String json = convertFile(f.toFile());
+                Path dest = out.resolve(rel.replaceAll("\\.java$", ".xljs"));
+                Files.createDirectories(dest.getParent());
+                Files.writeString(dest, json);
+            } catch (Throwable e) {
+                String msg = rel + ": " + reason(e);
+                System.err.println("FAIL " + msg);
+                failures.add(msg);
+            }
         }
+        System.err.println(files.size() + " files: " + (files.size() - failures.size()) + " converted, "
+            + failures.size() + " failed");
+        failures.forEach(m -> System.err.println("  " + m));
+        return failures.isEmpty() ? 0 : 1;
+    }
+
+    /** One file's XLang; a parse problem is thrown as the file's failure. */
+    private static String convertFile(File javaFile) throws Exception {
+        String filePath = javaFile.getAbsolutePath();
+        ParseResult<CompilationUnit> parseResult;
+        try (FileInputStream in = new FileInputStream(filePath)) {
+            parseResult = new JavaParser().parse(in);
+        }
+        if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
+            String problem = parseResult.getProblems().isEmpty() ? "parse failed"
+                : parseResult.getProblems().get(0).getVerboseMessage();
+            throw new Exception("parse error: " + problem);
+        }
+        ObjectNode xlangAst = convertToXLang(parseResult.getResult().get(), filePath);
+        return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(xlangAst);
     }
 
     private static void printStatistics() {
@@ -176,19 +192,6 @@ public class JavaToXLangParser {
             System.err.println("-------------------------");
             System.err.println("Total node types: " + statistics.size());
         }
-    }
-
-    private static void printSummary() {
-        System.err.println("\n=================================");
-        System.err.println("Parse Summary");
-        System.err.println("=================================");
-        System.err.println("Success: " + successCount);
-        System.err.println("Failed:  " + failCount);
-        if (!failedFiles.isEmpty()) {
-            System.err.println("\nFailed files:");
-            failedFiles.forEach(f -> System.err.println("  " + f));
-        }
-        printStatistics();
     }
 
     private static void incrementStat(String key) {
@@ -251,7 +254,7 @@ public class JavaToXLangParser {
                 importNode.put("isStatic", true);
             }
             if (imp.isAsterisk()) {
-                importNode.put("isWildcard", true);
+                importNode.put("importKind", "ikNamespace");
             }
             importsArray.add(importNode);
         });
@@ -368,9 +371,18 @@ public class JavaToXLangParser {
                 ObjectNode memberNode = mapper.createObjectNode();
                 memberNode.put("kind", "xnkEnumMember");
                 memberNode.put("enumMemberName", entry.getNameAsString());
+                if (!entry.getArguments().isEmpty()) {
+                    ArrayNode args = mapper.createArrayNode();
+                    entry.getArguments().forEach(a -> args.add(convertExpression(a)));
+                    memberNode.set("enumMemberArgs", args);
+                }
                 enumMembers.add(memberNode);
             });
             node.set("enumMembers", enumMembers);
+            // methods, fields and constructors of a rich enum
+            ArrayNode enumBody = mapper.createArrayNode();
+            enumDecl.getMembers().forEach(member -> enumBody.add(convertClassMember(member)));
+            node.set("enumBody", enumBody);
 
             // Inline visibility fields
             node.put("enumIsPrivate", enumDecl.isPrivate());
@@ -420,9 +432,6 @@ public class JavaToXLangParser {
         if (member instanceof MethodDeclaration) {
             return convertMethodDeclaration((MethodDeclaration) member);
         } else if (member instanceof FieldDeclaration) {
-            // Note: convertFieldDeclaration now returns only the first variable declarator
-            // To handle multiple declarators, we would need to return an array
-            // For now, keeping it simple with first declarator only
             return convertFieldDeclaration((FieldDeclaration) member);
         } else if (member instanceof ConstructorDeclaration) {
             return convertConstructorDeclaration((ConstructorDeclaration) member);
@@ -469,6 +478,9 @@ public class JavaToXLangParser {
 
         node.set("mparams", convertParameters(method.getParameters()));
         node.set("mreturnType", convertType(method.getType()));
+        if (method.getTypeParameters().isNonEmpty()) {
+            node.set("methodGenericParams", convertTypeParameters(method.getTypeParameters()));
+        }
         // mbody is required by xlangtypes - use empty block for abstract methods
         if (method.getBody().isPresent()) {
             node.set("mbody", convertBlockStmt(method.getBody().get()));
@@ -494,23 +506,25 @@ public class JavaToXLangParser {
 
     private static ObjectNode convertFieldDeclaration(FieldDeclaration field) {
         incrementStat("FieldDeclaration");
-
-        // Handle case where there are multiple variable declarators
+        // `int a = 1, b;`: one field each, in a block (the model flattens a
+        // block of members)
         if (field.getVariables().size() > 1) {
-            System.err.println("WARNING: Field has multiple declarators, only first will be captured: " +
-                              field.getVariables().stream()
-                                  .map(v -> v.getNameAsString())
-                                  .reduce((a, b) -> a + ", " + b).orElse(""));
+            ObjectNode block = mapper.createObjectNode();
+            block.put("kind", "xnkBlockStmt");
+            ArrayNode fields = mapper.createArrayNode();
+            for (VariableDeclarator v : field.getVariables()) fields.add(convertFieldDeclarator(field, v));
+            block.set("blockBody", fields);
+            return block;
         }
+        return convertFieldDeclarator(field, field.getVariables().get(0));
+    }
 
+    private static ObjectNode convertFieldDeclarator(FieldDeclaration field, VariableDeclarator var) {
         ObjectNode node = mapper.createObjectNode();
         node.put("kind", "xnkFieldDecl");
-
-        // Field data
-        VariableDeclarator firstVar = field.getVariables().get(0);
-        node.put("fieldName", firstVar.getNameAsString());
-        node.set("fieldType", convertType(firstVar.getType()));
-        firstVar.getInitializer().ifPresent(init ->
+        node.put("fieldName", var.getNameAsString());
+        node.set("fieldType", convertType(var.getType()));
+        var.getInitializer().ifPresent(init ->
             node.set("fieldInitializer", convertExpression(init)));
 
         // Inline modifier fields
@@ -545,11 +559,14 @@ public class JavaToXLangParser {
     private static ObjectNode convertInitializerDeclaration(InitializerDeclaration initializer) {
         incrementStat("InitializerDeclaration");
         ObjectNode node = mapper.createObjectNode();
-        node.put("kind", "xnkBlockStmt");
-        node.put("isStaticInitializer", initializer.isStatic());
+        node.put("kind", "xnkInitializerBlock");
+        node.put("initIsStatic", initializer.isStatic());
+        ObjectNode body = mapper.createObjectNode();
+        body.put("kind", "xnkBlockStmt");
         ArrayNode statements = mapper.createArrayNode();
         initializer.getBody().getStatements().forEach(stmt -> statements.add(convertStatement(stmt)));
-        node.set("blockBody", statements);
+        body.set("blockBody", statements);
+        node.set("initBody", body);
         return node;
     }
 
@@ -748,8 +765,11 @@ public class JavaToXLangParser {
                 entry.getStatements().forEach(s -> statements.add(convertStatement(s)));
                 bodyNode.set("blockBody", statements);
                 entryNode.set("caseBody", bodyNode);
-                // Java has implicit fallthrough unless break is present
-                entryNode.put("caseFallthrough", !hasBreakStatement(entry.getStatements()));
+                // a statement-group case falls into the next one when its
+                // statements can complete normally (JLS 14.22); `case X ->` never does
+                entryNode.put("caseFallthrough",
+                    entry.getType() == SwitchEntry.Type.STATEMENT_GROUP &&
+                    canCompleteNormally(entry.getStatements()));
             } else {
                 entryNode.put("kind", "xnkDefaultClause");
                 ObjectNode bodyNode = mapper.createObjectNode();
@@ -763,6 +783,24 @@ public class JavaToXLangParser {
         });
         node.set("switchCases", entries);
         return node;
+    }
+
+    /** Whether control can run off the end of these statements (a simplified JLS 14.22). */
+    private static boolean canCompleteNormally(NodeList<Statement> statements) {
+        if (statements.isEmpty()) return true;
+        return canCompleteNormally(statements.get(statements.size() - 1));
+    }
+
+    private static boolean canCompleteNormally(Statement stmt) {
+        if (stmt instanceof BreakStmt || stmt instanceof ReturnStmt ||
+            stmt instanceof ThrowStmt || stmt instanceof ContinueStmt) return false;
+        if (stmt instanceof BlockStmt) return canCompleteNormally(((BlockStmt) stmt).getStatements());
+        if (stmt instanceof IfStmt) {
+            IfStmt i = (IfStmt) stmt;
+            return !i.getElseStmt().isPresent() || canCompleteNormally(i.getThenStmt()) ||
+                   canCompleteNormally(i.getElseStmt().get());
+        }
+        return true;
     }
 
     private static boolean hasBreakStatement(NodeList<Statement> statements) {
@@ -1006,12 +1044,8 @@ public class JavaToXLangParser {
         expr.getArguments().forEach(arg -> arguments.add(convertExpression(arg)));
         node.set("args", arguments);
 
-        if (expr.getTypeArguments().isPresent()) {
-            ArrayNode typeArgs = mapper.createArrayNode();
-            expr.getTypeArguments().get().forEach(arg -> typeArgs.add(convertType(arg)));
-            node.set("typeArguments", typeArgs);
-        }
-
+        // Explicit type arguments (`Collections.<String>emptySet()`) have no
+        // place in the schema: the expected type supplies them.
         return node;
     }
 
@@ -1028,7 +1062,7 @@ public class JavaToXLangParser {
         incrementStat("ObjectCreationExpr");
         ObjectNode node = mapper.createObjectNode();
         node.put("kind", "xnkCallExpr");
-        node.put("isNewExpr", true);
+        node.put("isConstructor", true);
         // Callee is the type being constructed
         node.set("callee", convertType(expr.getType()));
         ArrayNode arguments = mapper.createArrayNode();
@@ -1186,7 +1220,7 @@ public class JavaToXLangParser {
     private static ObjectNode convertArrayCreationExpression(ArrayCreationExpr expr) {
         incrementStat("ArrayCreationExpr");
         ObjectNode node = mapper.createObjectNode();
-        // Use xnkCallExpr with isNewExpr for array creation with dimensions
+        // Use xnkCallExpr on an xnkArrayType for array creation with dimensions
         // Use xnkArrayLiteral for initializer-based creation
         if (expr.getInitializer().isPresent()) {
             node.put("kind", "xnkArrayLiteral");
@@ -1194,8 +1228,7 @@ public class JavaToXLangParser {
         } else {
             // Array creation with dimensions: new int[5]
             node.put("kind", "xnkCallExpr");
-            node.put("isNewExpr", true);
-            node.put("isArrayCreation", true);
+            node.put("isConstructor", true);
             ObjectNode arrayType = mapper.createObjectNode();
             arrayType.put("kind", "xnkArrayType");
             arrayType.set("elementType", convertType(expr.getElementType()));
@@ -1278,11 +1311,27 @@ public class JavaToXLangParser {
 
     private static ObjectNode convertVariableDeclarationExpr(VariableDeclarationExpr expr) {
         incrementStat("VariableDeclarationExpr");
+        // `double a = 1, b = 2;`: one declaration each, in a block (as the C#
+        // parser writes it; a block that only declares adds no scope)
+        if (expr.getVariables().size() > 1) {
+            ObjectNode block = mapper.createObjectNode();
+            block.put("kind", "xnkBlockStmt");
+            ArrayNode decls = mapper.createArrayNode();
+            for (VariableDeclarator v : expr.getVariables()) {
+                ObjectNode d = mapper.createObjectNode();
+                d.put("kind", "xnkVarDecl");
+                d.put("declName", v.getNameAsString());
+                d.set("declType", convertType(v.getType()));
+                v.getInitializer().ifPresent(init -> d.set("initializer", convertExpression(init)));
+                decls.add(d);
+            }
+            block.set("blockBody", decls);
+            return block;
+        }
         ObjectNode node = mapper.createObjectNode();
         node.put("kind", "xnkVarDecl");
 
         // xlangtypes expects: declName, declType, initializer
-        // Java can have multiple vars, but xlang expects one per node - use first
         if (expr.getVariables().isNonEmpty()) {
             VariableDeclarator firstVar = expr.getVariables().get(0);
             node.put("declName", firstVar.getNameAsString());
@@ -1329,12 +1378,17 @@ public class JavaToXLangParser {
         ObjectNode node = mapper.createObjectNode();
         if (type.isClassOrInterfaceType()) {
             ClassOrInterfaceType cit = type.asClassOrInterfaceType();
-            node.put("kind", "xnkNamedType");
-            node.put("typeName", cit.getNameAsString());
             if (cit.getTypeArguments().isPresent()) {
+                // `List<Integer>`, or the diamond `ArrayList<>` (no arguments:
+                // the declared type supplies them)
+                node.put("kind", "xnkGenericType");
+                node.put("genericTypeName", cit.getNameAsString());
                 ArrayNode typeArgs = mapper.createArrayNode();
                 cit.getTypeArguments().get().forEach(arg -> typeArgs.add(convertType(arg)));
-                node.set("typeArgs", typeArgs);
+                node.set("genericArgs", typeArgs);
+            } else {
+                node.put("kind", "xnkNamedType");
+                node.put("typeName", cit.getNameAsString());
             }
         } else if (type.isPrimitiveType()) {
             node.put("kind", "xnkNamedType");
@@ -1383,7 +1437,7 @@ public class JavaToXLangParser {
             if (tp.getTypeBound().isNonEmpty()) {
                 ArrayNode bounds = mapper.createArrayNode();
                 tp.getTypeBound().forEach(bound -> bounds.add(convertType(bound)));
-                param.set("genericBounds", bounds);
+                param.set("bounds", bounds);
             }
             params.add(param);
         });

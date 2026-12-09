@@ -1,0 +1,328 @@
+# pycompat.tuck: Python's builtins and standard library, as far as a
+# translated Python program needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are Python's.
+#
+# The transpiler finds a library call here by name (tuck_emit, "The source
+# language's library, by convention"):
+#   `s.m(args)`        `<kind>_m({recv: s, ...})`, kind the receiver's Python
+#                      type: str, list, dict, set (a set is a list here,
+#                      each value once, in first-seen order), int, float
+#   `owner.f(args)`    `<owner>_f` (`dict.fromkeys` is `dict_fromkeys`)
+#   `f(args)`          `builtins_f`
+# A name's variants are `<name>_<Tag>`; the first whose parameter types take
+# the arguments is called. A str goes where a list is taken as its
+# characters, a dict as its keys (Python's iteration).
+#
+# What Python raises and a translated program does not catch, ends it here:
+# the message on stderr, exit status 1.
+
+import console
+import sys
+import seq
+import str
+import xlcore
+
+# Python's `repr` of a list of strs: `['a', 'b']`
+fn pyReprStrs({items: Seq[str]}) -> str:
+  var parts: Seq[str] = []
+  for x in items:
+    let part = "'" + x + "'"
+    parts = parts.push {value: part}
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"
+
+
+# --- builtins -------------------------------------------------------------------
+
+fn builtins_sorted[T]({xs: Seq[T]}) -> Seq[T]:
+  return {items: xs} seqSorted
+
+fn builtins_reversed[T]({xs: Seq[T]}) -> Seq[T]:
+  return {items: xs} seqReversed
+
+fn builtins_sum_Ints({xs: Seq[int]}) -> int:
+  return {items: xs} seqSumInt
+
+fn builtins_sum_Floats({xs: Seq[f64]}) -> f64:
+  return {items: xs} seqSumF64
+
+# a character's code point (a str of one character)
+fn builtins_ord({c: str}) -> int:
+  let r = {s: c, at: 0} strDecodeRune
+  return r.runeCode
+
+fn builtins_chr({i: int}) -> str:
+  return {code: i} strFromRune
+
+fn builtins_range({stop: int}) -> Seq[int]:
+  return {count: stop} seqIota
+
+fn builtins_range_From({start: int, stop: int}) -> Seq[int]:
+  var out: Seq[int] = []
+  var i = start
+  for i < stop:
+    out = out.push {value: i}
+    i = i + 1
+  return out
+
+fn builtins_range_Step({start: int, stop: int, step: int}) -> Seq[int]:
+  var out: Seq[int] = []
+  var i = start
+  if step > 0:
+    for i < stop:
+      out = out.push {value: i}
+      i = i + step
+  elif step < 0:
+    for i > stop:
+      out = out.push {value: i}
+      i = i + step
+  return out
+
+# `int(s)`: surrounding whitespace allowed, a sign, digits
+fn builtins_int_Str({s: str}) -> int [io]:
+  let t = {s: s} strTrimSpace
+  let r = {s: t} strAtoi
+  if r.v1 != "":
+    {text: "ValueError: invalid literal for int() with base 10: '" + s + "'"} printError
+    {code: 1} exit
+  return r.v0
+
+fn builtins_int_Bool({b: bool}) -> int:
+  if b:
+    return 1
+  return 0
+
+fn builtins_max_Ints({xs: Seq[int]}) -> int [io]:
+  let n = {what: "max", count: xs.len} emptyArg
+  var best = xs[0]
+  for x in xs:
+    if x > best:
+      best = x
+  return best
+
+fn builtins_max_Floats({xs: Seq[f64]}) -> f64 [io]:
+  let n = {what: "max", count: xs.len} emptyArg
+  var best = xs[0]
+  for x in xs:
+    if x > best:
+      best = x
+  return best
+
+fn builtins_max_Strs({xs: Seq[str]}) -> str [io]:
+  let n = {what: "max", count: xs.len} emptyArg
+  var best = xs[0]
+  for x in xs:
+    if x > best:
+      best = x
+  return best
+
+fn builtins_min_Ints({xs: Seq[int]}) -> int [io]:
+  let n = {what: "min", count: xs.len} emptyArg
+  var best = xs[0]
+  for x in xs:
+    if x < best:
+      best = x
+  return best
+
+fn builtins_min_Floats({xs: Seq[f64]}) -> f64 [io]:
+  let n = {what: "min", count: xs.len} emptyArg
+  var best = xs[0]
+  for x in xs:
+    if x < best:
+      best = x
+  return best
+
+fn builtins_min_Strs({xs: Seq[str]}) -> str [io]:
+  let n = {what: "min", count: xs.len} emptyArg
+  var best = xs[0]
+  for x in xs:
+    if x < best:
+      best = x
+  return best
+
+# `max(xs)` of an empty list raises
+fn emptyArg({what: str, count: int}) -> int [io]:
+  if count == 0:
+    {text: "ValueError: " + what + "() arg is an empty sequence"} printError
+    {code: 1} exit
+  return count
+
+# `str(x)`, as `print` writes it: `True`; a list as its elements' reprs
+fn builtins_str_Bool({b: bool}) -> str:
+  if b:
+    return "True"
+  return "False"
+
+fn builtins_str_Strs({xs: Seq[str]}) -> str:
+  return {items: xs} pyReprStrs
+
+fn builtins_str_Ints({xs: Seq[int]}) -> str:
+  var parts: Seq[str] = []
+  for x in xs:
+    let part = {value: x} toStr
+    parts = parts.push {value: part}
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"
+
+fn builtins_str_Bools({xs: Seq[bool]}) -> str:
+  var parts: Seq[str] = []
+  for x in xs:
+    let part = {b: x} builtins_str_Bool
+    parts = parts.push {value: part}
+  return "[" + ({parts: parts, sep: ", "} joinStr) + "]"
+
+# --- str ------------------------------------------------------------------------
+
+fn str_lower({recv: str}) -> str:
+  return {s: recv} strToLower
+
+fn str_casefold({recv: str}) -> str:
+  return {s: recv} strToLower
+
+fn str_upper({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+fn str_strip({recv: str}) -> str:
+  return {s: recv} strTrimSpace
+
+fn str_lstrip({recv: str}) -> str:
+  var i = 0
+  for i < recv.len and ({s: recv, index: i} strIsSpace):
+    i = i + 1
+  return {s: recv, lo: i, hi: recv.len} strSlice
+
+fn str_rstrip({recv: str}) -> str:
+  var j = recv.len
+  for j > 0 and ({s: recv, index: j - 1} strIsSpace):
+    j = j - 1
+  return {s: recv, lo: 0, hi: j} strSlice
+
+fn str_startswith({recv: str, prefix: str}) -> bool:
+  return {s: recv, prefix: prefix} strHasPrefix
+
+# `s.startswith(("a", "b"))`: any of them
+fn str_startswith_Any({recv: str, prefixes: Seq[str]}) -> bool:
+  for p in prefixes:
+    if {s: recv, prefix: p} strHasPrefix:
+      return true
+  return false
+
+fn str_endswith({recv: str, suffix: str}) -> bool:
+  return {s: recv, suffix: suffix} strHasSuffix
+
+fn str_endswith_Any({recv: str, suffixes: Seq[str]}) -> bool:
+  for p in suffixes:
+    if {s: recv, suffix: p} strHasSuffix:
+      return true
+  return false
+
+# `s.split()`: runs of whitespace, none at either end
+fn str_split({recv: str}) -> Seq[str]:
+  return {s: recv} strFields
+
+fn str_split_Sep({recv: str, sep: str}) -> Seq[str] [io]:
+  if sep == "":
+    {text: "ValueError: empty separator"} printError
+    {code: 1} exit
+  return {s: recv, sep: sep} strSplitAll
+
+fn str_replace({recv: str, old: str, repl: str}) -> str:
+  return {s: recv, find: old, repl: repl} strReplaceAll
+
+fn str_find({recv: str, sub: str}) -> int:
+  return {s: recv, sub: sub} strIndex
+
+fn str_find_From({recv: str, sub: str, start: int}) -> int:
+  return {s: recv, sub: sub, start: start} strIndexFrom
+
+fn str_count({recv: str, sub: str}) -> int:
+  if sub == "":
+    return recv.len + 1
+  var n = 0
+  var at = {s: recv, sub: sub} strIndex
+  for at >= 0:
+    n = n + 1
+    at = {s: recv, sub: sub, start: at + sub.len} strIndexFrom
+  return n
+
+fn str_join({recv: str, items: Seq[str]}) -> str:
+  return {parts: items, sep: recv} joinStr
+
+# items whose type the translation could not tell (a stub's result): each as
+# its str. Python itself would raise TypeError for anything but strs.
+fn str_join_Values[T]({recv: str, items: Seq[T]}) -> str:
+  var parts: Seq[str] = []
+  for x in items:
+    let part = {value: x} toStr
+    parts = parts.push {value: part}
+  return {parts: parts, sep: recv} joinStr
+
+fn str_isdigit({recv: str}) -> bool:
+  if recv.len == 0:
+    return false
+  for i in 0 .. (recv.len - 1):
+    let b = {t: recv, index: i} byteAt
+    if b < 48 or b > 57:
+      return false
+  return true
+
+fn str_isalpha({recv: str}) -> bool:
+  if recv.len == 0:
+    return false
+  for i in 0 .. (recv.len - 1):
+    let b = {t: recv, index: i} byteAt
+    if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)):
+      return false
+  return true
+
+# --- list -----------------------------------------------------------------------
+
+fn list_index[T]({recv: Seq[T], value: T}) -> int [io]:
+  let i = {items: recv, value: value} seqIndexOf
+  if i < 0:
+    let v = {value: value} toStr
+    {text: "ValueError: " + v + " is not in list"} printError
+    {code: 1} exit
+  return i
+
+fn list_count[T]({recv: Seq[T], value: T}) -> int:
+  var n = 0
+  for x in recv:
+    if x == value:
+      n = n + 1
+  return n
+
+fn list_copy[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+# --- dict -----------------------------------------------------------------------
+
+fn dict_keys[K, V]({recv: Map[K, V]}) -> Seq[K]:
+  return recv.keys
+
+fn dict_values[K, V]({recv: Map[K, V]}) -> Seq[V]:
+  return recv.values
+
+fn dict_get[K, V]({recv: Map[K, V], key: K}) -> V?:
+  let i = {m: recv, key: key} mapIndex
+  if i < 0:
+    return none
+  return recv.values[i]
+
+fn dict_get_Or[K, V]({recv: Map[K, V], key: K, fallback: V}) -> V:
+  return {m: recv, key: key, zero: fallback} mapGet
+
+fn dict_copy[K, V]({recv: Map[K, V]}) -> Map[K, V]:
+  return recv
+
+# `dict.fromkeys(keys, value)`: each key once, in first-seen order
+fn dict_fromkeys[K, V]({keys: Seq[K], value: V}) -> Map[K, V]:
+  let ks = {items: keys} seqUnique
+  let vs = {value: value, count: ks.len} seqFilled
+  return {keys: ks, values: vs} Map
+
+# `dict.fromkeys(keys)`: every value None, which is 0 here
+fn dict_fromkeys_Keys[K]({keys: Seq[K]}) -> Map[K, int]:
+  let ks = {items: keys} seqUnique
+  let vs = {value: 0, count: ks.len} seqFilled
+  return {keys: ks, values: vs} Map

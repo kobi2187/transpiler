@@ -1,0 +1,2 @@
+# how the source runs in its own language, from src/ ($OUT is a scratch dir)
+javac -d "$OUT" $(find . -name '*.java') && java -cp "$OUT" app.Main

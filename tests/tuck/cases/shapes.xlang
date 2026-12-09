@@ -1,0 +1,165 @@
+module shapes
+| source: csharp
+| body:
+  interface Shape
+    | kind: interface
+    | methods:
+      func area
+        | returns: double
+        | body:
+          pass
+
+      func name
+        | returns: string
+        | body:
+          pass
+
+  enum Color
+    | values:
+      Red = 0
+      Green = 1
+      Blue = 2
+
+  class Circle
+    | kind: class
+    | implements: Shape
+    | members:
+      radius: double
+
+      ctor
+        | params:
+          r: double
+        | body:
+          self.radius = r
+
+      func area
+        | returns: double
+        | body:
+          return 3.0 * radius * radius
+
+      func name
+        | returns: string
+        | body:
+          return "circle"
+
+  class Rect
+    | kind: class
+    | implements: Shape
+    | members:
+      w: int
+      h: int
+
+      ctor
+        | params:
+          w: int
+          h: int
+        | body:
+          self.w = w
+          self.h = h
+
+      func area
+        | returns: double
+        | body:
+          return w * h
+
+      func name
+        | returns: string
+        | body:
+          return "rect"
+
+      func grow
+        | params:
+          by: int
+        | body:
+          w = w + by
+          h = h + by
+
+  class Counter
+    | kind: class
+    | members:
+      count: int = 0
+      label: string = "c"
+
+      func bump
+        | body:
+          count = count + 1
+
+      func get
+        | returns: int
+        | body:
+          return count
+
+  static func fib
+    | params:
+      n: int
+    | returns: int
+    | body:
+      if n < 2:
+        return n
+      return fib(n - 1) + fib(n - 2)
+
+  static func describe
+    | params:
+      c: Color
+    | returns: string
+    | body:
+      match c
+        | Color.Red:
+          return "red"
+        | Color.Green:
+          return "green"
+        | _:
+          return "other"
+
+  static func classify
+    | params:
+      n: int
+    | returns: int
+    | body:
+      var r = 0
+      match n
+        | 1, 2:
+          r = 10
+        | 3:
+          r = 30
+        | _:
+          r = -1
+      return r
+
+  func main
+    | returns: int
+    | body:
+      var total = 0
+      let c = Circle(1.0)
+      var r = Rect(2, 3)
+      r.grow(1)
+      let a = r.area()
+      print("rect area " + a)
+      print(c.name(), c.area())
+      var k = Counter()
+      k.bump()
+      k.bump()
+      total = total + k.get()
+      var xs: List<int> = [1, 2, 3]
+      xs.add(4)
+      foreach x in xs:
+        total = total + x
+      var i = 0
+      while i < 5:
+        i = i + 1
+        if i == 2:
+          continue
+        total = total + i
+      total = total + fib(10)
+      print(describe(Color.Green))
+      total = total + classify(2) + classify(3)
+      if total > 100 and fib(3) == 2:
+        print("big")
+      elif total > 50:
+        print("medium")
+      else:
+        print("small")
+      let half = total / 2
+      let avg = a / 2
+      print("half " + half + " avg " + avg)
+      return total % 256
