@@ -6098,6 +6098,9 @@ proc stmt(e: Emitter, n: XLangNode) =
     e.note "constructor chaining (`base(...)`/`super(...)`) not translated"
     e.flush()
     e.line "# untranslated: constructor chaining"
+  of xnkIdentifier, xnkThisExpr, xnkIntLit, xnkFloatLit, xnkStringLit, xnkCharLit,
+     xnkBoolLit, xnkNoneLit, xnkNilLit:
+    discard   # a name or a literal alone (what an inlined call leaves): no effect
   else:
     e.note "statement " & $n.kind & " not translated"
     e.flush()

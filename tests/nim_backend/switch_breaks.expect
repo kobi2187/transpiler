@@ -1,0 +1,7 @@
+# one line per check: `+ text` must appear in the generated Nim, `- text`
+# must not, `N text` must appear N times
++ n == 1 or n == 2 or n == 3
++ if i == 0:\n        total += 1\n        total += 10
++ block xlSwitch
++ break xlSwitch
+- if i == 0:\n        total += 1\n\n      elif

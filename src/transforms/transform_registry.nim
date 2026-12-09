@@ -89,15 +89,15 @@ proc loadExternalTransforms*() =
   ## These are the core lowering passes used by the Nim backend
 
   # Normalization - converts operators to External nodes
-  globalTransformRegistry[tpNormalizeOperators] = newTransformPass(tpNormalizeOperators, toClosure(normalizeOperators), @[])
-  globalTransformRegistry[tpNormalizeSimple] = newTransformPass(tpNormalizeSimple, toClosure(transformNormalizeSimple), @[])
+  globalTransformRegistry[tpNormalizeOperators] = newTransformPass(tpNormalizeOperators, toClosure(normalizeOperators), @[xnkBinaryExpr])
+  globalTransformRegistry[tpNormalizeSimple] = newTransformPass(tpNormalizeSimple, toClosure(transformNormalizeSimple), @[xnkBlockStmt, xnkExternal_Unless, xnkExternal_Until])
 
   # Control flow lowering
   globalTransformRegistry[tpForToWhile] = newTransformPass(tpForToWhile, toClosure(transformForToWhile), @[xnkExternal_ForStmt])
   globalTransformRegistry[tpDoWhileToWhile] = newTransformPass(tpDoWhileToWhile, toClosure(transformDoWhileToWhile), @[xnkExternal_DoWhile])
   globalTransformRegistry[tpTernaryToIf] = newTransformPass(tpTernaryToIf, toClosure(transformTernaryToIf), @[xnkExternal_Ternary])
   globalTransformRegistry[tpSwitchExprToCase] = newTransformPass(tpSwitchExprToCase, toClosure(transformSwitchExprToCase), @[xnkExternal_SwitchExpr])
-  globalTransformRegistry[tpSwitchFallthrough] = newTransformPass(tpSwitchFallthrough, toClosure(transformSwitchFallthrough), @[])
+  globalTransformRegistry[tpSwitchFallthrough] = newTransformPass(tpSwitchFallthrough, toClosure(transformSwitchFallthrough), @[xnkSwitchStmt])
   globalTransformRegistry[tpGoTaglessSwitchToIf] = newTransformPass(tpGoTaglessSwitchToIf, toClosure(transformGoTaglessSwitch), @[xnkExternal_GoTaglessSwitch])
 
   # OOP feature lowering

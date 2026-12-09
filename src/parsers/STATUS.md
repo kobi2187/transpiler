@@ -203,6 +203,24 @@ compiled one file at a time, a type from another file is a stub.
 | Haxe | Heaps (the user's pick), then hscript | (awesome-haxe not found) | MIT | a game engine: abstracts, shaders, `Dynamic` | 542/542 converted, 178/542 check alone (above) |
 | D | libdparse | to confirm on dlang-community/awesome-d | BSL-1.0 | templates, mixins, ranges | after the D front end |
 
+## The reporters over everything (2026-12-09)
+
+`reporters/report.sh --target-lang:tuck` over two corpora:
+
+| Corpus | validate | transform | transpile | `tuck ch` (and run) |
+|---|---|---|---|---|
+| the harness cases, all thirteen languages (68 files, `KEEP=DIR tests/tuck/run.sh`) | 68/68 | 67/68 (Go's channel type, `gap_concurrency`) | 68/68 | 62 of 78 checks; the 16 failures are exactly the known gaps (GAPS.md and the three `.gap` cases) |
+| Heaps (542 modules) and libdparse (11 files) | 553/553 | 553/553 | 553/553 | 186 of 555, each module alone |
+
+The translation-gap tally over the second corpus is led by what one
+module cannot see of another: an external call (477 files), a write to a
+name defined elsewhere (377), an unresolved name (326), and members read
+off a type stubbed as `int` (`x`, `y`, `length`, ...). Translating a
+directory as modules that import each other comes before the stress tests
+for that reason. Then the Tuck gaps: `null` (302 `untranslated null`, 441
+null comparisons folded), exceptions (207 throws), constructor chaining to
+a class in another module (253).
+
 ## How a known gap is kept honest
 
 `expected/NAME.gap` holds what a translation prints while a gap is open;

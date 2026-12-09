@@ -10,17 +10,10 @@ import transforms/transform_context
 import options
 
 proc transformNormalizeSimple*(node: XLangNode, ctx: TransformContext): XLangNode =
-  ## Perform simple normalizations
+  ## Simple normalizations: a block that only holds a block is that block;
+  ## `unless c` is `if not c`, `until c` is `while not c`. (Python's `pass`
+  ## the Nim backend converts itself; `with` is tpWithToDefer's.)
   case node.kind
-  of xnkExternal_Pass:
-    # Python's pass statement → Nim's discard
-    # pass is just a placeholder, discard serves the same purpose
-    result = XLangNode(
-      kind: xnkCallExpr,
-      callee: XLangNode(kind: xnkIdentifier, identName: "discard"),
-      args: @[]
-    )
-
   of xnkBlockStmt:
     # Normalize blocks: remove nested single-statement blocks
     if node.blockBody.len == 1:
@@ -35,24 +28,6 @@ proc transformNormalizeSimple*(node: XLangNode, ctx: TransformContext): XLangNod
       result = node
     else:
       result = node
-
-  of xnkExternal_With:
-    # Python's with statement → defer pattern (simplified version)
-    # with resource as var:
-    #   body
-    # →
-    # let var = resource
-    # defer: var.close()  # Assumption: has close() method
-    # body
-
-    result = XLangNode(
-      kind: xnkBlockStmt,
-      blockBody: @[
-        # TODO: Extract variable binding from withExpr
-        # For now, keep as-is
-        node
-      ]
-    )
 
   of xnkExternal_Unless:
     # Ruby: unless x → if not x

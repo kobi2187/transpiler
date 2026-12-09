@@ -1233,7 +1233,9 @@ proc conv_xnkThisExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
 ## C#: `break;`
 ## Nim: `break`
 proc conv_xnkBreakStmt(node: XLangNode, ctx: TransformContext): MyNimNode =
-  newNimNode(nnkBreakStmt)
+  result = newNimNode(nnkBreakStmt)
+  if node.label.isSome:
+    result.add(newIdentNode(node.label.get))
 
 ## C#: `continue;`
 ## Nim: `continue`
@@ -1684,7 +1686,17 @@ proc conv_xnkAssertStmt(node: XLangNode, ctx: TransformContext): MyNimNode =
 ## C#: `myLabel: statement;` (Nim has no goto/labels)
 ## Nim: (discarded)
 proc conv_xnkLabeledStmt(node: XLangNode, ctx: TransformContext): MyNimNode =
-  convertToNimAST(node.labeledStmt, ctx)  # Just convert the statement, discard label
+  ## `label: stmt` → `block label: stmt`, which `break label` leaves (a
+  ## labelled loop, or a switch the passes lowered: switch_breaks.nim).
+  ## Nim's `continue` takes no label, so `continue label` stays plain.
+  result = newNimNode(nnkBlockStmt)
+  result.add(newIdentNode(node.labelName))
+  var body = convertToNimAST(node.labeledStmt, ctx)
+  if body.kind != nnkStmtList:
+    let list = newStmtList()
+    list.add(body)
+    body = list
+  result.add(body)
 
 ## C#: `goto label;` (Nim has no goto)
 ## Nim: (discarded - should restructure code)
