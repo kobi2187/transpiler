@@ -17,6 +17,7 @@ import main_steps
 import backends/nim/nim_backend
 import backends/nim/nim_constants
 import backends/tuck/tuck_backend
+import backends/tuck/tuck_project
 import transforms/tuck_passes
 
 type
@@ -78,46 +79,53 @@ proc newTranspilationPipeline*(config: PipelineConfig): TranspilationPipeline =
       echo "DEBUG: Registered ", transforms.len, " transform passes for ",
            (if config.targetLang.len > 0: config.targetLang else: "nim")
 
-proc runTuck(pipeline: TranspilationPipeline): PipelineResult =
-  ## The pipeline for the Tuck target: parse, analyse, lower with the Tuck
-  ## passes, emit. The Nim-only steps (enum renaming, Nim identifier
-  ## sanitization, generic syntax, primitive type mapping) do not run: the
-  ## Tuck backend shapes names and types itself.
-  result = PipelineResult(success: false, errors: @[])
-  let inputFile = pipeline.config.inputFile
+proc lowerTuck(pipeline: TranspilationPipeline, inputFile: string,
+               errors: var seq[string]): XLangNode =
+  ## One file parsed, analysed and lowered with the Tuck passes; nil on a
+  ## failure, which is added to `errors`. The Nim-only steps (enum renaming,
+  ## Nim identifier sanitization, generic syntax, primitive type mapping) do
+  ## not run: the Tuck backend shapes names and types itself.
   let verbose = pipeline.config.verbose
-  echo "=== Processing: ", inputFile, " ==="
   var xlangAst: XLangNode
   try:
     xlangAst = stepParseXLang(inputFile, pipeline.errorCollector, verbose)
   except Exception as e:
-    result.errors.add("Failed to parse input file: " & e.msg)
-    return
+    errors.add("Failed to parse input file: " & e.msg)
+    return nil
   var semanticInfo: SemanticInfo
   try:
     semanticInfo = analyzeProgram(xlangAst, @TuckKeywords & @TuckHostKeywords)
   except Exception as e:
-    result.errors.add("Semantic analysis failed: " & e.msg)
-    return
+    errors.add("Semantic analysis failed: " & e.msg)
+    return nil
   if not pipeline.config.skipTransforms:
     try:
       stepTransformPasses(xlangAst, semanticInfo, pipeline.transformManager,
                           inputFile, "tuck", pipeline.infiniteLoopFiles, verbose,
                           pipeline.config.xlangOutput)
     except Exception as e:
-      result.errors.add("Transformation pipeline failed: " & e.msg)
-      return
+      errors.add("Transformation pipeline failed: " & e.msg)
+      return nil
   if pipeline.config.xlangOutput:
     # the lowered tree, for debugging; opt-in so it never overwrites a
     # source `.xlang` of the same name
     let xlangTextPath = inputFile.changeFileExt("lowered.xlang")
     writeFile(xlangTextPath, printXlang(xlangAst))
     echo "✓ Generated lowered XLang text: ", xlangTextPath
+  xlangAst
+
+proc runTuck(pipeline: TranspilationPipeline): PipelineResult =
+  ## The pipeline for the Tuck target, one file: lower it, emit it.
+  result = PipelineResult(success: false, errors: @[])
+  let inputFile = pipeline.config.inputFile
+  echo "=== Processing: ", inputFile, " ==="
+  let xlangAst = pipeline.lowerTuck(inputFile, result.errors)
+  if xlangAst.isNil: return
   try:
     let code = generateTuck(xlangAst, inputFile)
     let path = tuckOutputPath(xlangAst, inputFile, pipeline.config.outputDir,
                               pipeline.config.inputRoot, pipeline.config.sameDir)
-    writeTuck(code, path, pipeline.config.useStdout, verbose)
+    writeTuck(code, path, pipeline.config.useStdout, pipeline.config.verbose)
     if not pipeline.config.useStdout: echo "✓ Generated Tuck: ", path
     result.generatedCode = code
   except Exception as e:
@@ -125,6 +133,37 @@ proc runTuck(pipeline: TranspilationPipeline): PipelineResult =
     return
   result.success = true
   result.xlangAst = xlangAst
+
+proc runTuckProject*(pipeline: TranspilationPipeline, files: seq[string]): seq[string] =
+  ## Project mode (`--project`): every file lowered, then the whole set
+  ## translated as Tuck modules that import each other (tuck_project.nim),
+  ## each written to the output directory. Returns the errors.
+  var lowered: seq[string]
+  var asts: seq[XLangNode]
+  for f in files:
+    echo "=== Lowering: ", f, " ==="
+    var errs: seq[string]
+    let ast = pipeline.lowerTuck(f, errs)
+    if ast.isNil:
+      for e in errs: result.add f & ": " & e
+    else:
+      lowered.add f
+      asts.add ast
+  var notes: seq[string]
+  var modules: seq[ProjectModule]
+  try:
+    modules = translateProject(lowered, asts, pipeline.config.inputRoot, notes,
+      proc (i, n: int, module: string, units: int) =
+        echo "=== Module ", i + 1, "/", n, ": ", module,
+             (if units > 1: " (" & $units & " files, an import cycle)" else: ""), " ===")
+  except Exception as e:
+    result.add "project translation failed: " & e.msg
+    return
+  for n in notes: echo "note: ", n
+  for m in modules:
+    let path = pipeline.config.outputDir / (m.name & ".tuck")
+    writeTuck(m.code, path, pipeline.config.useStdout, pipeline.config.verbose)
+    if not pipeline.config.useStdout: echo "✓ Generated Tuck module: ", path
 
 proc run*(pipeline: TranspilationPipeline): PipelineResult =
   ## Run the complete transpilation pipeline for a single file

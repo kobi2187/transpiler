@@ -1,0 +1,20 @@
+# Tuck defect: an interface used across modules, with std console imported
+#
+# Expected: it checks and builds, as it does without `import console`
+# Actual:   "finished library 'console' imports 'iface_variants', which is partial"
+#           (TK-PO03): the module Tuck generates for interface variants
+#           (compiler/iface_hoist.nim) has no error policy, and a strict std
+#           library is made to import it
+# Met:      project mode (tuck_project.nim), a Java interface in one file and
+#           its implementation in another; project mode keeps an interface
+#           and the objects that satisfy it in one module until this is fixed
+#
+# reproduces: check-refuses
+
+import console
+import shape
+import square
+
+fn main() [io]:
+  let s: Shape = {side: 3} Sq
+  {text: "area"} printLine

@@ -24,6 +24,7 @@ type
     sameDir*: bool
     xlangOutput*: bool
     targetLang*: string    ## "nim" or "tuck"
+    project*: bool         ## Tuck: the input directory as one project (tuck_project.nim)
 
 # =============================================================================
 # File Collection Helpers
@@ -101,6 +102,7 @@ proc applyOption(opts: var CliOptions, key, val: string) =
   of "stdout", "s": opts.useStdout = true
   of "same-dir", "d": opts.sameDir = true
   of "xlang": opts.xlangOutput = true
+  of "project": opts.project = true
   else: discard
 
 proc parseCliOptions(): CliOptions =
@@ -273,8 +275,12 @@ proc runTranspiler() =
   let config = buildPipelineConfig(opts)
   var pipeline = newTranspilationPipeline(config)
   
-  # Process files
-  processAllFiles(pipeline, xljsFiles)
+  # Process files: one at a time, or (Tuck, --project) as one project whose
+  # modules import each other
+  if opts.project and opts.targetLang == "tuck":
+    for e in pipeline.runTuckProject(xljsFiles): allErrors.add e
+  else:
+    processAllFiles(pipeline, xljsFiles)
   
   # Report results
   pipeline.reportResults()

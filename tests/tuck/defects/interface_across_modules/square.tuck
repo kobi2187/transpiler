@@ -1,0 +1,8 @@
+import shape
+
+object Sq:
+  satisfies Shape
+  side: int
+
+  fn area({self: Sq}) -> int:
+    return self.side * self.side

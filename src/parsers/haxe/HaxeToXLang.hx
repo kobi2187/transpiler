@@ -33,6 +33,10 @@ using Lambda;
 
 class HaxeToXLang {
     static var shapes:Map<String, String> = new Map();
+    /** The modules whose types the module being converted uses: its imports,
+     *  so a project tells apart two types of one name (h2d.col.Point,
+     *  h3d.col.Point). */
+    static var usedModules:Map<String, Bool> = new Map();
     /** A structure typedef's shape key → its name, over every module typed. */
     static var typedefShapes:Map<String, String> = new Map();
     /** The typer's temporaries met in this module: id → name. */
@@ -50,8 +54,8 @@ class HaxeToXLang {
     static var SKIPPED_DIRS = ["node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"];
 
     /** Every module whose file is under `root` (outside hidden, dependency and
-     *  build directories), each to `outDir/REL.xljs`, REL the file's path
-     *  under `root`: a library's whole source in one typing pass. With
+     *  build directories), each to `outDir/PATH.xljs`, PATH its module path
+     *  (`a.b.C` is a/b/C): a library's whole source in one typing pass. With
      *  `only`, that one file (REL) alone. A module the converter cannot
      *  finish is logged and counted (src/parsers/README.md); haxe_to_xlang.sh
      *  is the command line around this. */
@@ -78,7 +82,11 @@ class HaxeToXLang {
             rels.sort((a, b) -> a < b ? -1 : a > b ? 1 : 0);
             var failed:Array<String> = [];
             for (m in mods.keys()) {
-                var dest = outDir + "/" + haxe.io.Path.withoutExtension(relOfModule.get(m)) + ".xljs";
+                // a module's path is its name (`h2d.col.Point` is h2d/col/Point):
+                // the same as its file's for most, and apart for the modules a
+                // file holds besides (a `@:generic` class's instances) and for
+                // a platform file (`System.js.hx` is module hxd.System)
+                var dest = outDir + "/" + m.split(".").join("/") + ".xljs";
                 sys.FileSystem.createDirectory(haxe.io.Path.directory(dest));
                 sys.io.File.saveContent(dest, Json.stringify(mods.get(m)));
             }
@@ -133,6 +141,7 @@ class HaxeToXLang {
         for (m in byModule.keys()) {
             shapes = new Map();
             temps = new Map();
+            usedModules = new Map();
             extra = [];
             try {
                 var decls:Array<Dynamic> = [];
@@ -146,8 +155,12 @@ class HaxeToXLang {
                         default:
                     }
                 }
+                var imports:Array<Dynamic> = [];
+                var used = [for (u in usedModules.keys()) if (u != m) u];
+                used.sort((a, b) -> a < b ? -1 : a > b ? 1 : 0);
+                for (u in used) imports.push({kind: "xnkImport", importPath: u});
                 out.set(m, {kind: "xnkFile", fileName: haxe.io.Path.withoutDirectory(files.get(m)),
-                            sourceLang: "haxe", moduleDecls: extra.concat(decls)});
+                            sourceLang: "haxe", moduleDecls: imports.concat(extra).concat(decls)});
             } catch (e:Dynamic) {
                 var st = haxe.CallStack.exceptionStack();
                 var where = [for (c in st.slice(st.length - 14)) Std.string(c)].join(" < ");
@@ -233,8 +246,11 @@ class HaxeToXLang {
                     default:
                 }
                 if (ct.kind.match(KTypeParameter(_))) return named(ct.name);
+                usedModules.set(ct.module, true);
                 return named(ct.name);
-            case TEnum(e, _): return named(e.get().name);
+            case TEnum(e, _):
+                usedModules.set(e.get().module, true);
+                return named(e.get().name);
             case TType(d, params):
                 var dt = d.get();
                 switch (Context.follow(t)) {
@@ -704,6 +720,11 @@ class HaxeToXLang {
     }
 
     static function moduleTypeName(m:ModuleType):String {
+        switch (m) {
+            case TClassDecl(c): usedModules.set(c.get().module, true);
+            case TEnumDecl(e): usedModules.set(e.get().module, true);
+            default:
+        }
         return switch (m) {
             case TClassDecl(c): c.get().name;
             case TEnumDecl(e): e.get().name;
@@ -715,7 +736,9 @@ class HaxeToXLang {
     static function fieldExpr(obj:TypedExpr, fa:FieldAccess):Dynamic {
         switch (fa) {
             case FInstance(_, _, cf), FClosure(_, cf): return member(expr(obj), cf.get().name);
-            case FStatic(c, cf): return member(ident(c.get().name), cf.get().name);
+            case FStatic(c, cf):
+                usedModules.set(c.get().module, true);
+                return member(ident(c.get().name), cf.get().name);
             case FAnon(cf): return member(expr(obj), cf.get().name);
             case FDynamic(s): return member(expr(obj), s);
             case FEnum(en, ef): return member(ident(en.get().name), ef.name);

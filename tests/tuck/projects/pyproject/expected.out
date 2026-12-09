@@ -1,0 +1,4 @@
+rect 2x5 area 10
+rect 6x15 area 90
+scale 3
+exit=0

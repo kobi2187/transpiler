@@ -182,3 +182,7 @@ proc fresh*(s: var NameSet, base: string): string =
     result = base & $n
     inc n
   s.incl result
+
+const TuckStdModules* = ["bits", "console", "fs", "hash", "math", "net", "random",
+                         "scheduler", "seq", "str", "sys", "time"]
+  ## Tuck's std modules: a project module takes none of these names

@@ -27,7 +27,7 @@ CLASSPATH="$CLASSPATH:$LIB_DIR/jackson-core-${JACKSON_VERSION}.jar"
 CLASSPATH="$CLASSPATH:$LIB_DIR/jackson-annotations-${JACKSON_VERSION}.jar"
 
 # Check if compiled
-if [ ! -f "JavaToXLangParser.class" ]; then
+if [ ! -f "JavaToXLangParser.class" ] || [ JavaToXLangParser.java -nt JavaToXLangParser.class ]; then
     echo "Parser not compiled. Running build.sh..." >&2
     ./build.sh >&2
 fi

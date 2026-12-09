@@ -1,0 +1,338 @@
+## Project mode: a directory of lowered XLang files as Tuck modules that
+## import each other, rather than each file alone (where a type or fn from
+## another file can only be a stub).
+##
+## 1. Each file is a unit (a Go package, every file of one directory, is
+##    one: a type's methods may be in another of its files). Its top-level
+##    names are indexed, and every name it uses that another unit declares
+##    is resolved to that unit: the one it imports, else one in its own
+##    directory, else the only one.
+## 2. Tuck refuses import cycles, so the units of each cycle (a strongly
+##    connected component of the resolved references) become one module.
+##    The modules then import each other acyclically.
+## 3. Each module is built from its own declarations plus the TYPE
+##    declarations it needs from the modules it imports (the type mapper
+##    must know them), marked foreign. After the build, each foreign type is
+##    made its home model's (names, members, statics), and each foreign fn
+##    and constant is the home model's own object: the home module is built
+##    first, so its names, effects and write-backs are settled. The emitter
+##    writes only the module's own declarations, and imports the rest.
+
+import std/[tables, sets, os, strutils, algorithm, options, sequtils]
+import ../../core/xlangtypes
+import ../../core/xlang_children
+import tuck_names, tuck_model, tuck_emit, tuck_lib
+
+type
+  Unit = object
+    files: seq[string]
+    path: string                    ## module path: relative, `.`-separated
+    decls: seq[XLangNode]           ## top-level declarations
+    lang: string
+    declared: Table[string, seq[XLangNode]]   ## name → its declarations
+    imports: seq[string]
+
+  ProjectModule* = object
+    name*: string                   ## the Tuck module name
+    files*: seq[string]             ## the inputs it was made from
+    code*: string
+
+# =============================================================================
+# Indexing
+# =============================================================================
+
+proc topDecls(decls: seq[XLangNode]): seq[XLangNode] =
+  ## Top-level declarations, namespaces and modules flattened.
+  for d in decls:
+    if d.isNil: continue
+    case d.kind
+    of xnkNamespace: result.add topDecls(d.namespaceBody)
+    of xnkModule: result.add topDecls(d.moduleBody)
+    else: result.add d
+
+proc boundName(d: XLangNode): string =
+  ## The name a top-level declaration binds, "" for none.
+  case d.kind
+  of xnkClassDecl, xnkStructDecl, xnkInterfaceDecl: d.typeNameDecl
+  of xnkEnumDecl: d.enumName
+  of xnkSumTypeDecl: d.sumName
+  of xnkTypeAlias: d.aliasName
+  of xnkFuncDecl: d.funcName
+  of xnkMethodDecl: (if d.receiver.isNone: d.methodName else: "")
+  of xnkVarDecl, xnkLetDecl, xnkConstDecl: d.declName
+  else: ""
+
+proc isTypeDecl(d: XLangNode): bool =
+  d.kind in {xnkClassDecl, xnkStructDecl, xnkInterfaceDecl, xnkEnumDecl,
+             xnkSumTypeDecl, xnkTypeAlias}
+
+proc lastPart(s: string): string =
+  let i = s.rfind('.')
+  if i >= 0: s[i + 1 .. ^1] else: s
+
+proc refsOf(n: XLangNode, into: var HashSet[string]) =
+  ## Every name `n` may use: identifiers, type names (also by their last
+  ## part), variant types. An over-approximation; only names another unit
+  ## declares count.
+  var found: HashSet[string]
+  walkAll(n, proc (k: XLangNode) =
+    case k.kind
+    of xnkIdentifier: found.incl k.identName
+    of xnkNamedType:
+      found.incl k.typeName
+      found.incl k.typeName.lastPart
+    of xnkGenericType: found.incl k.genericTypeName.lastPart
+    of xnkVariantPattern: found.incl k.patTypeName.lastPart
+    else: discard)
+  for x in found: into.incl x
+
+proc unitPath(file, root: string): string =
+  var rel = file.absolutePath.relativePath(root.absolutePath)
+  rel = rel.changeFileExt("")
+  rel.replace(DirSep, '.').replace('/', '.')
+
+# =============================================================================
+# The module graph
+# =============================================================================
+
+proc choose(u: Unit, cands: seq[int], units: seq[Unit]): int =
+  ## Which unit's declaration a name `u` uses refers to, when several
+  ## declare it: the one `u` imports, else one in `u`'s directory, else the
+  ## first.
+  if cands.len == 1: return cands[0]
+  for c in cands:
+    for imp in u.imports:
+      if imp == units[c].path or imp.endsWith("." & units[c].path) or
+         units[c].path.endsWith("." & imp) or units[c].path == imp.replace("/", "."):
+        return c
+  let dir = u.path.rsplit('.', 1)[0]
+  for c in cands:
+    if units[c].path.rsplit('.', 1)[0] == dir: return c
+  cands[0]
+
+proc tarjan(n: int, edges: seq[HashSet[int]]): seq[seq[int]] =
+  ## Strongly connected components, each after every component it reaches
+  ## (dependencies first).
+  var index = newSeq[int](n)
+  var low = newSeq[int](n)
+  var onStack = newSeq[bool](n)
+  for i in 0 ..< n: index[i] = -1
+  var stack: seq[int]
+  var counter = 0
+  var comps: seq[seq[int]]
+  proc strong(v: int) =
+    index[v] = counter
+    low[v] = counter
+    inc counter
+    stack.add v
+    onStack[v] = true
+    for w in edges[v].items.toSeq.sorted:
+      if index[w] < 0:
+        strong(w)
+        low[v] = min(low[v], low[w])
+      elif onStack[w]:
+        low[v] = min(low[v], index[w])
+    if low[v] == index[v]:
+      var comp: seq[int]
+      while true:
+        let w = stack.pop()
+        onStack[w] = false
+        comp.add w
+        if w == v: break
+      comps.add comp.sorted
+  for v in 0 ..< n:
+    if index[v] < 0: strong(v)
+  comps
+
+proc moduleName(path: string, taken: var HashSet[string]): string =
+  ## A Tuck module name for module path `path` (`h2d.col.Point` →
+  ## `h2dColPoint`), apart from Tuck's std, the compat modules and the
+  ## project's other modules.
+  var parts: seq[string]
+  for p in path.split('.'):
+    if p.len > 0: parts.add p
+  var base = valueName(parts.join("_"))
+  if base in TuckStdModules or base in CompatModules: base = base & "Module"
+  result = base
+  var k = 2
+  while result in taken:
+    result = base & $k
+    inc k
+  taken.incl result
+
+# =============================================================================
+# Building a module against the modules it imports
+# =============================================================================
+
+proc adoptForeignType(local, home: TypeInfo, module: string) =
+  ## `local`, the importer's copy of a foreign type, becomes its home
+  ## model's: the same Tuck names, members and statics.
+  local.name = home.name
+  local.fields = home.fields
+  local.methods = home.methods
+  local.statics = home.statics
+  local.ctors = home.ctors
+  local.variants = home.variants
+  local.enumMembers = home.enumMembers
+  local.staticVars = @[]
+  local.staticFields = @[]
+  local.staticInits = @[]
+  local.foreign = module
+
+proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
+                       notes: var seq[string],
+                       progress: proc (i, n: int, module: string, units: int) = nil):
+                       seq[ProjectModule] =
+  ## The project's modules, each with its Tuck text. `asts` are the lowered
+  ## trees of `files`, in order; `root` is the directory module paths are
+  ## relative to.
+  # 1. units: a file each, but a Go package (a directory) is one
+  var units: seq[Unit]
+  var unitOfDir: Table[string, int]
+  for i, f in files:
+    let ast = asts[i]
+    let lang = if ast.kind == xnkFile: ast.sourceLang.toLowerAscii else: ""
+    let decls = if ast.kind == xnkFile: ast.moduleDecls else: @[ast]
+    var u: int
+    if lang == "go" and f.parentDir in unitOfDir:
+      u = unitOfDir[f.parentDir]
+    else:
+      u = units.len
+      units.add Unit(path: f.unitPath(root), lang: lang)
+      if lang == "go":
+        unitOfDir[f.parentDir] = u
+        units[u].path = f.parentDir.unitPath(root) & "." & "package"
+    units[u].files.add f
+    for d in decls.topDecls:
+      units[u].decls.add d
+      if d.kind == xnkImport: units[u].imports.add d.importPath
+      let n = d.boundName
+      if n.len > 0: units[u].declared.mgetOrPut(n, @[]).add d
+  # 2. who declares each name, and what each unit uses of others
+  var declarers: Table[string, seq[int]]
+  for i, u in units:
+    for n in u.declared.keys: declarers.mgetOrPut(n, @[]).add i
+  var edges = newSeq[HashSet[int]](units.len)
+  var uses = newSeq[Table[string, int]](units.len)   # name → the unit it is from
+  for i, u in units:
+    var refs: HashSet[string]
+    for d in u.decls: refsOf(d, refs)
+    for n in refs:
+      if n in u.declared or n notin declarers: continue
+      let c = choose(u, declarers[n], units)
+      if c == i: continue
+      uses[i][n] = c
+      edges[i].incl c
+  # An interface and the objects that satisfy it share a module: across
+  # modules, Tuck's generated `iface_variants` module trips the error policy
+  # of std's finished libraries (tests/tuck/defects/interface_across_modules).
+  # A reverse edge makes them one cycle.
+  for i, u in units:
+    for d in u.decls:
+      if d.kind notin {xnkClassDecl, xnkStructDecl}: continue
+      for b in d.baseTypes:
+        let bn = (if b.kind == xnkNamedType: b.typeName
+                  elif b.kind == xnkGenericType: b.genericTypeName else: "").lastPart
+        if bn notin uses[i]: continue
+        let c = uses[i][bn]
+        for bd in units[c].declared.getOrDefault(bn, @[]):
+          if bd.kind == xnkInterfaceDecl: edges[c].incl i
+  # 3. cycles: one module each
+  let comps = tarjan(units.len, edges)
+  var groupOf = newSeq[int](units.len)
+  for g, comp in comps:
+    for u in comp: groupOf[u] = g
+  var taken: HashSet[string]
+  var names: seq[string]
+  for comp in comps: names.add moduleName(units[comp[0]].path, taken)
+  for comp in comps:
+    if comp.len > 1:
+      var ps: seq[string]
+      for u in comp: ps.add units[u].path
+      notes.add "one module, " & names[groupOf[comp[0]]] & ", for an import cycle: " &
+                ps.join(", ")
+  # 4. each module, dependencies first
+  var models = newSeq[Model](comps.len)
+  for g, comp in comps:
+    if progress != nil: progress(g, comps.len, names[g], comp.len)
+    var own: seq[XLangNode]
+    var ownNames: HashSet[string]
+    for u in comp:
+      own.add units[u].decls
+      for n in units[u].declared.keys: ownNames.incl n
+    # the foreign names this module uses, and the types those need in turn
+    var foreignTypes: Table[string, int]   # name → home group
+    var foreignValues: Table[string, int]
+    var queue: seq[(int, string)]          # (unit it is from, name)
+    for u in comp:
+      for n, c in uses[u]:
+        if groupOf[c] != g and n notin ownNames: queue.add (c, n)
+    var seen: HashSet[string]
+    while queue.len > 0:
+      let (c, n) = queue.pop()
+      if n in seen or n in ownNames: continue
+      seen.incl n
+      var isType = false
+      for d in units[c].declared.getOrDefault(n, @[]):
+        if d.isTypeDecl: isType = true
+      if isType:
+        foreignTypes[n] = groupOf[c]
+        # what the type is made of: its bases, fields' and methods' types
+        var refs: HashSet[string]
+        for d in units[c].declared[n]: refsOf(d, refs)
+        for r in refs:
+          if r == n or r in seen: continue
+          if r in units[c].declared:
+            if groupOf[c] != g: queue.add (c, r)
+          elif r in uses[c] and groupOf[uses[c][r]] != g:
+            queue.add (uses[c][r], r)
+      else:
+        foreignValues[n] = groupOf[c]
+    var decls = own
+    for n, hg in foreignTypes:
+      for u in comps[hg]:
+        for d in units[u].declared.getOrDefault(n, @[]):
+          if d.isTypeDecl:
+            var copy: XLangNode
+            deepCopy(copy, d)
+            decls.add copy
+    let lang = units[comp[0]].lang
+    let file = XLangNode(kind: xnkFile, fileName: names[g] & ".xljs", sourceLang: lang,
+                         moduleDecls: decls)
+    let m = build(file)
+    var imports: HashSet[string]
+    # foreign types: their home model's
+    for n, hg in foreignTypes:
+      if n in m.types and n in models[hg].types:
+        adoptForeignType(m.types[n], models[hg].types[n], names[hg])
+        imports.incl names[hg]
+        for k, c in models[hg].classConsts:
+          if k.startsWith(n & "."):
+            var fc = c
+            fc.foreign = names[hg]
+            m.classConsts[k] = fc
+    # foreign fns and constants: the home model's own
+    for n, hg in foreignValues:
+      let home = models[hg]
+      if n in home.fns and n notin m.fns:
+        # shared: the home module was emitted first, so marking them now
+        # changes nothing there
+        for f in home.fns[n]: f.foreign = names[hg]
+        m.fns[n] = home.fns[n]
+        imports.incl names[hg]
+      elif n in home.consts and n notin m.consts:
+        var c = home.consts[n]
+        c.foreign = names[hg]
+        m.consts[n] = c
+        imports.incl names[hg]
+    m.projectImports = imports.items.toSeq.sorted
+    models[g] = m
+    let e = newEmitter(m)
+    var header = @["Generated by the XLang transpiler (Tuck backend), project mode, from:"]
+    for u in comp:
+      for f in units[u].files: header.add "  " & f.relativePath(root)
+    if lang.len > 0: header.add "Source language: " & lang
+    let code = e.emitModule(header)
+    var srcFiles: seq[string]
+    for u in comp: srcFiles.add units[u].files
+    result.add ProjectModule(name: names[g], files: srcFiles, code: code)

@@ -615,9 +615,16 @@ dir_case() {
 # --- Tuck defects: does each still reproduce? ------------------------------------
 
 defect_case() {
+  # a file NAME.tuck, or a directory NAME/ whose main.tuck imports its other
+  # modules
   local src="$1" name; name="$(basename "${src%.tuck}")"
+  local d="$WORK/defects/$name"; mkdir -p "$d"
+  if [ -d "$src" ]; then
+    cp "$src"/*.tuck "$d/"; cp "$d/main.tuck" "$d/$name.tuck"; src="$src/main.tuck"
+  else
+    cp "$src" "$d/"
+  fi
   local how; how="$(sed -n 's/^# reproduces: //p' "$src")"
-  local d="$WORK/defects/$name"; mkdir -p "$d"; cp "$src" "$d/"
   local shows=0 got
   if ! (cd "$d" && "$TUCK" ch "$name.tuck") > "$d/ch.log" 2>&1; then
     if grep -q 'unhandled exception\|AssertionDefect' "$d/ch.log"; then got=check-crash; else got=check-refuses; fi
@@ -641,7 +648,8 @@ if [ $defects -eq 1 ]; then
   echo
   ndefects=0
   defect() { echo -e "  ${YELLOW}DEFECT${NC} $1"; ndefects=$((ndefects + 1)); }
-  for src in "$HERE"/defects/*.tuck; do
+  for src in "$HERE"/defects/*.tuck "$HERE"/defects/*/; do
+    src="${src%/}"; [ -e "$src" ] || continue
     name="$(basename "${src%.tuck}")"
     if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
     defect_case "$src"
@@ -664,6 +672,54 @@ if [ $dirs -eq 1 ]; then
   exit
 fi
 
+# --- projects: a directory translated as modules that import each other ----------
+
+project_case() {
+  # tests/tuck/projects/NAME/: src/ (the sources), run (how they run in their
+  # own language), expected.out (what that printed: --reference writes it).
+  # The front end converts src/ in directory mode, the transpiler translates
+  # the result with --project, every module checks, and the one holding
+  # `fn main` builds and runs.
+  local p="$1" name; name="$(basename "$p")"
+  local d="$WORK/projects/$name"; mkdir -p "$d/xljs" "$d/out"
+  echo "$name (project)"
+  local first; first="$(find "$p/src" -type f | sort | head -1)"
+  local ext="${first##*.}"
+  if [ -n "$reference" ]; then
+    local out; out="$( (cd "$p/src" && OUT="$d/ref" bash "$p/run") 2>"$d/ref.err")"; local rc=$?
+    printf '%s\nexit=%s\n' "$out" "$rc" > "$d/ref.out"
+    if [ "$reference" = write ]; then cp "$d/ref.out" "$p/expected.out"; ok "wrote $name/expected.out"
+    elif diff -q "$d/ref.out" "$p/expected.out" > /dev/null; then ok "reference: $name/expected.out"
+    else bad "reference: $name/expected.out differs"; fi
+    return
+  fi
+  dir_parser "$ext"; local rc=$?
+  [ $rc -eq 2 ] && { skipped "$name: no toolchain for .$ext"; return; }
+  [ $rc -ne 0 ] && { bad "$name: the .$ext front end does not build"; return; }
+  if "${CMD[@]}" "$p/src" "$d/xljs" > /dev/null 2> "$d/parse.log"; then ok "parses (directory mode)"
+  else bad "parses (directory mode)"; tail -5 "$d/parse.log" | sed 's/^/       /'; return; fi
+  if "$WORK/transpiler" "$d/xljs" --target-lang:tuck --project --out:"$d/out" > "$d/transpile.log" 2>&1
+  then ok "translates as a project ($(ls "$d/out" | grep -v -c 'compat\|xlcore') modules)"
+  else bad "translates as a project"; grep ERROR "$d/transpile.log" | head -5 | sed 's/^/       /'; return; fi
+  [ -n "$TUCK" ] || { skipped "check, build, run"; return; }
+  local failed=0 m main=""
+  for m in "$d"/out/*.tuck; do
+    case "$(basename "$m")" in *compat.tuck|xlcore.tuck) continue ;; esac
+    grep -q '^fn main(' "$m" && main="$m"
+    if ! (cd "$d/out" && "$TUCK" ch "$(basename "$m")") > "$d/check.log" 2>&1; then
+      failed=1; bad "tuck ch $(basename "$m")"; head -5 "$d/check.log" | sed 's/^/       /'
+    fi
+  done
+  [ $failed -eq 0 ] && ok "tuck ch: every module"
+  [ -n "$main" ] || { bad "no module holds fn main"; return; }
+  local mn; mn="$(basename "${main%.tuck}")"
+  if (cd "$d/out" && "$TUCK" b "$mn.tuck") > "$d/build.log" 2>&1 && [ -x "$d/out/$mn" ]; then ok "tuck b"
+  else bad "tuck b"; tail -10 "$d/build.log" | sed 's/^/       /'; return; fi
+  (cd "$d/out" && "./$mn" > "$d/run.out" 2> "$d/run.err"; echo "exit=$?" >> "$d/run.out")
+  if diff -u "$p/expected.out" "$d/run.out" > "$d/run.diff"; then ok "runs: $name/expected.out"
+  else bad "runs: $name/expected.out"; head -20 "$d/run.diff" | sed 's/^/       /'; fi
+}
+
 # --- all cases -----------------------------------------------------------------
 
 echo
@@ -674,6 +730,12 @@ for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
   if [ -n "$reference" ]; then reference_case "$src"; else run_case "$src"; fi
+done
+for p in "$HERE"/projects/*/; do
+  p="${p%/}"; [ -d "$p" ] || continue
+  name="$(basename "$p")"
+  if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
+  project_case "$p"
 done
 
 echo

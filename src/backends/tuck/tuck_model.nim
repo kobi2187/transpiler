@@ -203,6 +203,8 @@ type
                             ## never emitted; each use calls an instance
     bound*: Table[string, TType]   ## an instance: its type parameters' types
     instances*: OrderedTable[string, FnInfo]   ## a template's, by bound types
+    foreign*: string        ## project mode: the module that declares it, which
+                            ## this one imports; "" for its own
 
   FieldInfo* = object
     src*: string
@@ -248,6 +250,8 @@ type
     staticFields*: seq[XLangNode] ## non-constant static field declarations
     staticInits*: seq[XLangNode]  ## bodies of the type's `static { }` blocks, in order
     flattened: bool
+    foreign*: string              ## project mode: the module that declares it,
+                                  ## which this one imports; "" for its own
 
   ConstInfo* = object
     src*: string
@@ -255,6 +259,7 @@ type
     typ*: TType
     value*: XLangNode
     owner*: TypeInfo              ## nil for module constants
+    foreign*: string              ## project mode: the declaring module, or ""
 
   Model* = ref object
     sourceLang*: string
@@ -273,6 +278,8 @@ type
     topLevelStmts*: seq[XLangNode]                ## script code outside any fn
     globals*: seq[XLangNode]                      ## module mutable vars (unsupported)
     taken*: NameSet                               ## every module-level Tuck name
+    projectImports*: seq[string]                  ## project mode: the modules
+                                                  ## this one's foreign decls are from
     fnSigs*: OrderedTable[string, TType]          ## shape → its `fnsig` (tkFn)
     moduleValues*: HashSet[string]
     resolvingAliases: HashSet[string]  ## mapNamed: aliases being expanded

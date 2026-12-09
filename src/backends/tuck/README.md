@@ -38,9 +38,46 @@ parse.
 | `tuck_lib.nim` | The compat modules (below), compiled in: each fn's signature read for what a call needs, and the modules a translation imports written beside it. |
 | `tuck_emit.nim` | Statements and expressions, each expression carried as an `Ex` (code, type, syntactic form), so that the place it lands in can hoist or parenthesise it. |
 | `tuck_backend.nim` | `generateTuck` and the output path. |
+| `tuck_project.nim` | Project mode (`--project`): a directory as modules that import each other. |
 
 The Nim-only steps of the Nim pipeline (enum normalisation, sanitisation,
 generic fix-up, primitive mapping) do not run.
+
+### Project mode
+
+```sh
+transpiler DIR --target-lang:tuck --project --out:OUT
+```
+
+Translated one file at a time, a type, fn or constant another file declares
+can only be a `pending` stub. With `--project`, every `.xljs` under `DIR`
+(a front end's directory output) is lowered first, and the set is
+translated as Tuck modules, one `.tuck` each in `OUT`, that import each
+other:
+
+- **What refers to what.** Each file's top-level names are indexed, and
+  each name a file uses that another declares is resolved to that file:
+  the one it imports (a front end's `xnkImport`: Haxe writes the modules
+  whose types a module uses), else one in its own directory, else the only
+  one. A Go package (a directory) is one unit, since a type's methods may
+  be in its other files.
+- **Cycles.** Tuck refuses an import cycle, so the files of each cycle (a
+  strongly connected component) become one module, named after the first
+  (`app.Counter` and `app.Pair` → `appCounter`). An interface and the
+  classes satisfying it share a module too, while Tuck's own module for
+  interface variants trips std's error policy
+  (`tests/tuck/defects/interface_across_modules`).
+- **Building a module.** Its own declarations, plus the type declarations
+  it needs from the modules it imports (the type mapper must know them),
+  marked foreign. After the build, each foreign type takes its home
+  model's names and members, and each foreign fn and constant is the home
+  model's own: modules are built in dependency order, so names, `[io]` and
+  write-backs are settled where they are declared. Only the module's own
+  declarations are written, after an `import` of each module it uses.
+
+`tests/tuck/projects/NAME/` holds project cases: the sources, how they run
+in their own language (`run`), and its output (`expected.out`, by
+`run.sh --reference`).
 
 ### The source language's library: compat modules
 

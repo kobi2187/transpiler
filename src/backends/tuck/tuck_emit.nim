@@ -6305,9 +6305,12 @@ proc computeWriteBacks(e: Emitter) =
   ## to a callee that writes it back writes it too), then widen each such
   ## fn's result to carry them.
   var fns: seq[FnInfo]
-  for fs in e.m.fns.values: fns.add fs
+  # a foreign fn (project mode) is settled in its own module already
+  for fs in e.m.fns.values:
+    for f in fs:
+      if f.foreign.len == 0: fns.add f
   for ti in e.m.types.values:
-    if ti.kind in {tyObject, tyEnum}: fns.add ti.methods & ti.statics
+    if ti.kind in {tyObject, tyEnum} and ti.foreign.len == 0: fns.add ti.methods & ti.statics
   var changed = true
   while changed:
     changed = false
@@ -6643,12 +6646,12 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
   if mf != nil and mf.params.len > 0:
     e.note "main's parameters dropped"
     mf.params = @[]
-  # bodies
+  # bodies (a foreign declaration's are its own module's)
   for fs in m.fns.values:
     for f in fs:
-      if f.typeVars.len == 0: e.outs.add e.emitFnBody(f)
+      if f.typeVars.len == 0 and f.foreign.len == 0: e.outs.add e.emitFnBody(f)
   for ti in m.types.values:
-    if ti.kind notin {tyObject, tyEnum}: continue
+    if ti.kind notin {tyObject, tyEnum} or ti.foreign.len > 0: continue
     if not ti.holdsStaticsOnly:
       for f in ti.ctors: e.outs.add e.emitFnBody(f)
     for f in ti.statics:
@@ -6690,6 +6693,10 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
     if i in CompatModules: compat.add i else: std.add i
   for i in std.sorted: o.add "import " & i
   if std.len > 0: o.add ""
+  if m.projectImports.len > 0:
+    o.add "# the project's other modules this one uses"
+    for i in m.projectImports.sorted: o.add "import " & i
+    o.add ""
   if compat.len > 0:
     o.add "# the source language's library, in Tuck (compat_libs/tuck: the"
     o.add "# transpiler writes these modules beside this file)"
@@ -6697,8 +6704,10 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
     o.add ""
   # constants
   var consts: seq[ConstInfo]
-  for c in m.consts.values: consts.add c
-  for c in m.classConsts.values: consts.add c
+  for c in m.consts.values:
+    if c.foreign.len == 0: consts.add c
+  for c in m.classConsts.values:
+    if c.foreign.len == 0: consts.add c
   if consts.len > 0:
     let saved = e.cur
     e.cur = nil
@@ -6723,7 +6732,7 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
   if m.fnSigs.len > 0: o.add ""
   # enums
   for ti in m.types.values:
-    if ti.kind == tyEnum:
+    if ti.kind == tyEnum and ti.foreign.len == 0:
       var names: seq[string]
       for (_, n) in ti.enumMembers: names.add n
       o.add "type " & ti.name & " = {" & names.join(", ") & "}"
@@ -6743,7 +6752,7 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
   # sum types; a generic one (Tuck has none) as an instance per use
   var sums: seq[TypeInfo]
   for ti in m.types.values:
-    if ti.kind == tySum and ti.genericParams.len == 0: sums.add ti
+    if ti.kind == tySum and ti.genericParams.len == 0 and ti.foreign.len == 0: sums.add ti
   for ti in m.instances.values: sums.add ti
   for ti in sums:
     o.add "type " & ti.name & ":"
@@ -6757,14 +6766,14 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
     o.add ""
   # interfaces
   for ti in m.types.values:
-    if ti.kind != tyInterface or ti.methods.len == 0: continue
+    if ti.kind != tyInterface or ti.methods.len == 0 or ti.foreign.len > 0: continue
     o.add "interface " & ti.name & ":"
     for f in ti.methods:
       o.add "  " & e.signature(f, f.name, "Self")
     o.add ""
   # objects with their member fns
   for ti in m.types.values:
-    if ti.kind != tyObject: continue
+    if ti.kind != tyObject or ti.foreign.len > 0: continue
     if ti.holdsStaticsOnly: continue
     o.add "object " & ti.name & ":"
     for i in ti.ifaces: o.add "  satisfies " & i.name
@@ -6778,7 +6787,7 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
     o.add ""
   # module-level fns: constructors, statics, free fns
   for ti in m.types.values:
-    if ti.kind != tyObject: continue
+    if ti.kind != tyObject or ti.foreign.len > 0: continue
     for f in (if ti.holdsStaticsOnly: ti.statics else: ti.ctors & ti.statics):
       if f notin byFn: continue   # a generic template
       o.add e.signature(f, f.name, "") & ":"
