@@ -95,7 +95,7 @@
 # `--defects` runs tests/tuck/defects/*.tuck instead: hand-written Tuck that
 # reproduces a defect in the Tuck compiler (GAPS.md, part 2), each saying
 # how it shows (`# reproduces: check-crash`, `check-accepts-build-fails`,
-# `check-refuses`, `run-traps`). DEFECT while it still does; a failure once
+# `check-refuses`, `run-traps`, `run-crashes`). DEFECT while it still does; a failure once
 # it no longer does, so the report and the emitter's workaround are revisited.
 #
 # Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs | --defects] [NAME...]
@@ -630,7 +630,9 @@ defect_case() {
     if grep -q 'unhandled exception\|AssertionDefect' "$d/ch.log"; then got=check-crash; else got=check-refuses; fi
   elif ! (cd "$d" && "$TUCK" b "$name.tuck") > "$d/b.log" 2>&1 || [ ! -x "$d/$name" ]; then
     got=check-accepts-build-fails
-  elif ! (cd "$d" && "./$name") > "$d/run.log" 2>&1 && grep -q 'Defect\|overflow' "$d/run.log"; then
+  elif ! (cd "$d" && "./$name") > "$d/run.log" 2>&1 && grep -q 'SIGSEGV\|Segmentation' "$d/run.log"; then
+    got=run-crashes
+  elif grep -q 'Defect\|overflow' "$d/run.log"; then
     got=run-traps
   else
     got=works

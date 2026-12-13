@@ -1,0 +1,22 @@
+# Tuck defect: a pending fn returning a fnsig value yields nil; calling it segfaults
+#
+# Expected: the stub aborts cleanly when reached, as other stubs report
+#           themselves and return their type's default
+# Actual:   it checks and builds; at run time "SIGSEGV: Illegal storage access.
+#           (Attempt to read from nil?)", exit 139
+# Met:      a TypeScript closure translated to a pending stub (GAPS.md, gap 6)
+#
+# reproduces: run-crashes
+
+import console
+import str
+
+fnsig Counter = {} -> int
+
+fn main() [io]:
+  let c: Counter = {} makeCounter
+  let n = {} c
+  {text: n.toStr} printLine
+
+pending:
+  fn makeCounter() -> Counter [io]

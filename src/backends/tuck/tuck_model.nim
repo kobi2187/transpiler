@@ -942,9 +942,20 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
     m.typeEquals(ti, f, mem.mparams)
     if f.kind == fkStatic: ti.statics.add f else: ti.methods.add f
   of xnkConstructorDecl:
+    # `super(...)` / `this(...)` as the body's first statement (Java, Kotlin's
+    # secondary constructors) is the chained constructor, as C#'s `: base(...)`
+    # is: run first, inlined
+    var body = mem.constructorBody
+    var inits = mem.constructorInitializers
+    if inits.len == 0 and body != nil and body.kind == xnkBlockStmt and body.blockBody.len > 0:
+      var first = body.blockBody[0]
+      if first.kind == xnkExpressionStmt: first = first.exprStmtExpr
+      if first.kind in {xnkBaseCall, xnkThisCall}:
+        inits = @[first]
+        body = XLangNode(kind: xnkBlockStmt, blockBody: body.blockBody[1 .. ^1])
     ti.ctors.add m.newFn(fkCtor, ti, "new", m.paramsOf(mem.constructorParams, false),
-                         named(ti.name), mem.constructorBody, mem)
-    ti.ctors[^1].initializers = mem.constructorInitializers
+                         named(ti.name), body, mem)
+    ti.ctors[^1].initializers = inits
   of xnkExternal_Property:
     m.collectProperty(ti, mem)
   of xnkClassDecl, xnkStructDecl, xnkInterfaceDecl, xnkEnumDecl,

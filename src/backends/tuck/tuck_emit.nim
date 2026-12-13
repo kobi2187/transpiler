@@ -5607,11 +5607,20 @@ proc matchSeq(e: Emitter, pats: seq[(XLangNode, Ex)], k: proc ()) =
   let rest = pats[1 .. ^1]
   e.matchPat(pats[0][0], pats[0][1], proc () = e.matchSeq(rest, k))
 
+proc closeBlock(e: Emitter, before: int) =
+  ## A block opened at line `before` that holds no statement gets `discard`:
+  ## Tuck refuses an empty block (TK-PA09).
+  for i in before ..< e.lines.len:
+    if not e.lines[i].strip.startsWith("#"): return
+  e.line "discard"
+
 proc testThen(e: Emitter, cond: string, k: proc ()) =
   e.flush()
   e.line "if " & cond & ":"
   e.ind += 2
+  let before = e.lines.len
   k()
+  e.closeBlock(before)
   e.ind -= 2
 
 proc refusePattern(e: Emitter, p: XLangNode, k: proc ()) =
@@ -5692,7 +5701,9 @@ proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ()) =
       e.ind += 2
       e.line vi.name & ":"
       e.ind += 2
+      let before = e.lines.len
       e.matchSeq(e.payloadOf(p, vi, s), k)
+      e.closeBlock(before)
       e.ind -= 2
       if ti.variants.len > 1:
         e.line "_:"
@@ -6393,6 +6404,9 @@ proc chainedCtor(e: Emitter, f: FnInfo, init: XLangNode, depth: int) =
   ## field): its parameters bound to the arguments, its own chained call,
   ## then its body.
   let target = if init.kind == xnkBaseCall: f.owner.parent else: f.owner
+  if init.kind == xnkBaseCall and init.arguments.len == 0 and
+     (target.isNil or target.ctors.len == 0):
+    return   # `super()` with no base, or a base with no constructor: nothing to run
   var cands: seq[FnInfo]
   if target != nil:
     for c in target.ctors:

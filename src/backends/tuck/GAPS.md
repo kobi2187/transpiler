@@ -39,6 +39,7 @@ Every sample is a case in `tests/tuck/cases/gap_*`, run by `tests/tuck/run.sh`:
 | 11 | Generators | `gap_generators.py` | refused |
 | 12 | Concurrency: goroutines and channels | `gap_concurrency.go` | different output |
 | 13 | `defer` inside a loop | `gap_defer_loop.go` | different output |
+| 14 | Modules that import each other | `projects/jvproject` | same output, one module per cycle |
 
 Three earlier cases carry gaps from this list too: `scconstructs.scala` and
 `tsconstructs.ts` (5, a mutable static; and 6 in `tsconstructs`), and
@@ -520,6 +521,29 @@ translation prints none of them.
 
 **Ruling:** _open_
 
+## 14. Modules that import each other
+
+**The source.** Files of one program refer to each other freely: in Java,
+`Counter.pairWith` returns a `Pair` and a `Pair` holds a `Counter`; in
+Haxe, Heaps' scene graph ties 158 modules together.
+
+**Translation today.** Project mode (`--project`) translates a directory
+as modules that import each other, and a cycle of files becomes one module
+(`tests/tuck/projects/jvproject`: `app.Counter` and `app.Pair` are one
+module, `appCounter`). The output is the source's; the module structure is
+not. A type two files of one module would declare under one name is
+renamed (`h3d.scene.pbr.Light` is `PbrLight` beside `h3d.scene.Light`).
+
+**Tuck's way.** An import cycle is refused: `import cycle through
+h2dObject.tuck`. (Within one module, recursion between types is allowed.)
+
+**Options.**
+- (a) Translation only: as now, a cycle is one module.
+- (b) A Tuck change: modules that import each other, which would keep the
+  source's file structure.
+
+**Ruling:** _open_
+
 ---
 
 # Part 2: defects in the Tuck compiler
@@ -531,17 +555,19 @@ reproduces, and fails once one does not, so the report and the emitter's
 workaround are revisited. Each was met by translated code, and the emitter
 avoids it.
 
-| File | Defect | How it shows |
-|---|---|---|
-| `after_return.tuck` | a statement after `return` | `tuck ch` crashes: "the SSA mirror is malformed" |
-| `assign_to_call.tuck` | `{} f += 1` and `{} f = v`, a write to a call's result | checks, then the Nim build fails |
-| `mixed_object_list.tuck` | `[a, b]` with `a: Sq`, `b: Rect`, both satisfying one interface | checks, then the Nim build fails |
-| `generic_record_literal.tuck` | `let m: Map[str, int] = {keys: [], values: []}`, no constructor | checks, then the Nim build fails |
-| `list_in_method_payload.tuck` | `st.peek {vs: [5]}`, a list literal in a method's payload | the Nim lowering stops: an id held by two nodes |
-| `sum_field_recursive_and_plain.tuck` | `\| Num({v0: int})` beside `\| Neg({v0: Expr})` | checks, then the Nim build fails |
-| `interface_call_as_receiver.tuck` | `s.area.toStr` with `s` an interface | the Nim emitter asserts: an interface call reached it unlowered |
-| `shorthand_type_parameter.tuck` | `out.push {v}` in `fn f[T]`, where `v: T` | refused ("missing required field 'value: T'"), though the same over `Seq[int]` checks |
-| `int_overflow_traps.tuck` | `int` overflow | traps at run time; LANGUAGE-OVERVIEW §7 says `int` is unchecked (D6) |
+| File | Defect | How it shows | Issue |
+|---|---|---|---|
+| `after_return.tuck` | a statement after `return` | `tuck ch` crashes: "the SSA mirror is malformed" | [tuck#238](https://github.com/kobi2187/tuck/issues/238) |
+| `assign_to_call.tuck` | `{} f += 1` and `{} f = v`, a write to a call's result | checks, then the Nim build fails | [tuck#239](https://github.com/kobi2187/tuck/issues/239) |
+| `mixed_object_list.tuck` | `[a, b]` with `a: Sq`, `b: Rect`, both satisfying one interface | checks, then the Nim build fails | [tuck#240](https://github.com/kobi2187/tuck/issues/240) |
+| `generic_record_literal.tuck` | `let m: Map[str, int] = {keys: [], values: []}`, no constructor | checks, then the Nim build fails | [tuck#241](https://github.com/kobi2187/tuck/issues/241) |
+| `list_in_method_payload.tuck` | `st.peek {vs: [5]}`, a list literal in a method's payload | the Nim lowering stops: an id held by two nodes | [tuck#242](https://github.com/kobi2187/tuck/issues/242) |
+| `sum_field_recursive_and_plain.tuck` | `\| Num({v0: int})` beside `\| Neg({v0: Expr})` | checks, then the Nim build fails | [tuck#243](https://github.com/kobi2187/tuck/issues/243) |
+| `interface_call_as_receiver.tuck` | `s.area.toStr` with `s` an interface | the Nim emitter asserts: an interface call reached it unlowered | [tuck#244](https://github.com/kobi2187/tuck/issues/244) |
+| `shorthand_type_parameter.tuck` | `out.push {v}` in `fn f[T]`, where `v: T` | refused ("missing required field 'value: T'"), though the same over `Seq[int]` checks | [tuck#245](https://github.com/kobi2187/tuck/issues/245) |
+| `int_overflow_traps.tuck` | `int` overflow | traps at run time; LANGUAGE-OVERVIEW §7 says `int` is unchecked (D6) | [tuck#246](https://github.com/kobi2187/tuck/issues/246) |
+| `interface_across_modules/` | an interface in one module, an object satisfying it in another, `import console` | refused: "finished library 'console' imports 'iface_variants', which is partial" (TK-PO03) | [tuck#247](https://github.com/kobi2187/tuck/issues/247) |
+| `pending_fnsig_nil.tuck` | a `pending` fn whose result is a `fnsig` value, called | checks and builds, then segfaults: the stub returns nil (SIGSEGV, exit 139) | [tuck#237](https://github.com/kobi2187/tuck/issues/237) |
 
 One defect found earlier is fixed in Tuck since: a call inside an operator
 in a `push` payload (`xs.push {value: {s: a} f + b}`) now builds and runs.
