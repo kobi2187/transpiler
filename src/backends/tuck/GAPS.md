@@ -127,6 +127,16 @@ The same refusal happens when the field is optional (`next: Node?`, tried
 by hand), although `none` ends the chain the way a sum's base variant does.
 In Heaps (Haxe), 51 modules stopped here: scene-graph `parent` links.
 
+One shape is translated: a data record (no methods) whose cycle passes
+through a sum type, as in Haxe's macro AST (`Expr` holds an `ExprDef`,
+whose `EBinop` holds `Expr`s). The record is written as a one-variant sum
+(`type Expr: | Expr({expr: ExprDef, pos: int})`), so the cycle runs
+through sums only, whose recursive edges Tuck gives handles, and the
+sum's other variants (`EConst`) end it (harness case HxAst). A record
+that holds itself directly (`next: Node`) is left as written and refused:
+nothing ends its chain but `null`, which no Tuck value is. A field written
+through such a variant does not build on Odin (tuck#257).
+
 **Tuck's way.** A recursive **sum** gets handles for its recursive edges
 (`type List: | Nil | Cons({value: int, next: List})`), so a tree is a value
 and a subtree cannot be shared. A **slab** gives parent links and cycles.
@@ -573,6 +583,7 @@ avoids it.
 | `fn_names_fold_on_nim.tuck` | `fn mapSet` beside `fn Map_set` | checks, builds on Odin and D (exit 23); on Nim "implementation of 'tuckˑfnˑmapSet' expected": Nim folds case and `_`, and the prefix is the first character; Haxe's map fns are `HxMap_*` | [tuck#253](https://github.com/kobi2187/tuck/issues/253) |
 | `member_call_through_field.tuck` | inside `Output`, `self.b.getBytes` where `b` is a `Buffer` and both declare `getBytes` | refused: "missing required field 'self: Output'"; `self.b.getBytes {}` resolves to Buffer's, so the emitter writes that | [tuck#254](https://github.com/kobi2187/tuck/issues/254) |
 | `exit_ends_valued_fn.tuck` | a fn with a result whose last statement is `{code: x} exit` | checks; every backend writes `return exit(x)` and refuses it; the emitter writes an unreachable `return` of the zero value after a lowered throw | [tuck#255](https://github.com/kobi2187/tuck/issues/255) |
+| `sum_field_write_odin.tuck` | `s.w = 5` on a `var` holding a payload variant | checks, builds on Nim and D (exit 15); Odin "Cannot assign to s.(Shape_Box).w". Met where a data record on a cycle through a sum type (Haxe's macro AST) is written as a one-variant sum | [tuck#257](https://github.com/kobi2187/tuck/issues/257) |
 
 One defect found earlier is fixed in Tuck since: a call inside an operator
 in a `push` payload (`xs.push {value: {s: a} f + b}`) now builds and runs.

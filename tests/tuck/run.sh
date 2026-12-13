@@ -95,8 +95,10 @@
 # `--defects` runs tests/tuck/defects/*.tuck instead: hand-written Tuck that
 # reproduces a defect in the Tuck compiler (GAPS.md, part 2), each saying
 # how it shows (`# reproduces: check-crash`, `check-accepts-build-fails`,
-# `check-refuses`, `run-traps`, `run-crashes`). DEFECT while it still does; a failure once
-# it no longer does, so the report and the emitter's workaround are revisited.
+# `check-refuses`, `run-traps`, `run-crashes`); one that shows on a single
+# backend names it (`# backend: odin` or `dlang`), and is built with that one.
+# DEFECT while it still does; a failure once it no longer does, so the report
+# and the emitter's workaround are revisited.
 #
 # Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs | --defects] [NAME...]
 
@@ -632,12 +634,19 @@ defect_case() {
     cp "$src" "$d/"
   fi
   local how; how="$(sed -n 's/^# reproduces: //p' "$src")"
+  # `# backend: odin` (or dlang): the one backend the defect shows on
+  local backend; backend="$(sed -n 's/^# backend: //p' "$src")"
+  local bflags=() bin="$name"
+  case "$backend" in
+    odin) bflags=(--odin); bin="${name}_odin" ;;
+    dlang) bflags=(--dlang); bin="${name}_d" ;;
+  esac
   local shows=0 got
   if ! (cd "$d" && "$TUCK" ch "$name.tuck" "${STDLIB_FLAG[@]}") > "$d/ch.log" 2>&1; then
     if grep -q 'unhandled exception\|AssertionDefect' "$d/ch.log"; then got=check-crash; else got=check-refuses; fi
-  elif ! (cd "$d" && "$TUCK" b "$name.tuck" "${STDLIB_FLAG[@]}") > "$d/b.log" 2>&1 || [ ! -x "$d/$name" ]; then
+  elif ! (cd "$d" && "$TUCK" b "$name.tuck" "${bflags[@]}" "${STDLIB_FLAG[@]}") > "$d/b.log" 2>&1 || [ ! -x "$d/$bin" ]; then
     got=check-accepts-build-fails
-  elif ! (cd "$d" && "./$name") > "$d/run.log" 2>&1 && grep -q 'SIGSEGV\|Segmentation' "$d/run.log"; then
+  elif ! (cd "$d" && "./$bin") > "$d/run.log" 2>&1 && grep -q 'SIGSEGV\|Segmentation' "$d/run.log"; then
     got=run-crashes
   elif grep -q 'Defect\|overflow' "$d/run.log"; then
     got=run-traps

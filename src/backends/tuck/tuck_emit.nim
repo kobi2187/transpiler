@@ -396,6 +396,58 @@ proc condOf(e: Emitter, n: XLangNode): Ex =
   ## Condition `n` as a bool.
   e.truthy(e.expr(n, tBool))
 
+proc built(ti: TypeInfo): string =
+  ## What a value of object `ti` is built with: its name, or for a record
+  ## written as a one-variant sum (`asVariant`) that variant.
+  if ti.asVariant: ti.name & "." & ti.name else: ti.name
+
+proc markVariantRecords(m: Model) =
+  ## A data record (no methods; constructors build it) that holds a sum type
+  ## which holds the record again (Haxe's macro AST: `Expr` holds an
+  ## `ExprDef`, whose variants hold `Expr`s) cannot be a Tuck record: a record
+  ## has no variant to end the chain (TK-TY17). As a one-variant sum, the
+  ## cycle runs through sums only, whose recursive edges Tuck gives handles,
+  ## and the sum's other variants end it.
+  var byName: Table[string, TypeInfo]
+  for ti in m.types.values: byName[ti.name] = ti
+  proc targets(ti: TypeInfo): seq[TypeInfo] =
+    proc reach(t: TType, into: var seq[TypeInfo]) =
+      if t.isNil: return
+      case t.kind
+      of tkNamed:
+        if t.name in byName: into.add byName[t.name]
+      of tkOpt: reach(t.elem, into)
+      else: discard
+    var r: seq[TypeInfo]
+    case ti.kind
+    of tyObject:
+      for f in ti.fields: reach(f.typ, r)
+    of tySum:
+      for v in ti.variants:
+        for f in v.fields: reach(f.typ, r)
+    else: discard
+    r
+  for ti in m.types.values:
+    if ti.kind != tyObject or ti.methods.len > 0 or ti.fields.len == 0:
+      continue
+    # does a path of fields from ti come back to ti through a sum? A sum's
+    # other variants end the chain; record to record (`next: Node`), nothing
+    # does, and that stays refused (GAPS.md 2)
+    var seen: HashSet[string]
+    var stack: seq[(TypeInfo, bool)]
+    for t in targets(ti): stack.add (t, t.kind == tySum)
+    var found = false
+    while stack.len > 0 and not found:
+      let (cur, viaSum) = stack.pop()
+      if cur == ti:
+        if viaSum: found = true
+        continue
+      let key = cur.name & (if viaSum: "+" else: "-")
+      if key in seen: continue
+      seen.incl key
+      for t in targets(cur): stack.add (t, viaSum or t.kind == tySum)
+    if found: ti.asVariant = true
+
 proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   ## Tuck has no uninitialised `var`: every declaration gets a value.
   if t.isNil: return e.hole("default value", tInt)
@@ -447,7 +499,7 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
         let d = e.asPayload(e.defaultValue(f.typ, depth + 1))
         parts.add f.name & ": " & d.code
       e.building.excl ti.name
-      ex("{" & parts.join(", ") & "} " & ti.name, t, fCall)
+      ex("{" & parts.join(", ") & "} " & ti.built, t, fCall)
 
 proc callMethod(e: Emitter, recv: Ex, f0: FnInfo, args: seq[XLangNode],
                 expected: TType = nil): Ex
@@ -1578,12 +1630,12 @@ proc construct(e: Emitter, ti: TypeInfo, args: seq[XLangNode], expected: TType):
     for a in args:
       if a.kind == xnkArgument and a.argName.isSome: named = true
     if args.len == 0 and ti.fields.len > 0:
-      return ex("{" & e.fieldValues(ti).join(", ") & "} " & ti.name, named(ti.name), fCall)
+      return ex("{" & e.fieldValues(ti).join(", ") & "} " & ti.built, named(ti.name), fCall)
     if args.len == 0 or args.len == ti.fields.len or named:
       var params: seq[ParamInfo]
       for fl in ti.fields:
         params.add ParamInfo(src: fl.src, name: fl.name, typ: fl.typ, default: fl.init)
-      return ex(e.payload(params, args) & " " & ti.name, named(ti.name), fCall)
+      return ex(e.payload(params, args) & " " & ti.built, named(ti.name), fCall)
   e.hole("new " & ti.src & " with " & $args.len & " arguments", named(ti.name))
 
 proc seqMethod(e: Emitter, recvNode: XLangNode, recv: Ex, name: string,
@@ -6672,7 +6724,7 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
       for fl in ti.fields:
         parts.add fl.name & ": " & e.asPayload(e.defaultValue(fl.typ)).code
       e.flush()
-      e.line "var self = {" & parts.join(", ") & "} " & ti.name
+      e.line "var self = {" & parts.join(", ") & "} " & ti.built
       for fl in ti.fields:
         if fl.init.isNil: continue
         let v = e.coerce(e.expr(fl.init, fl.typ), fl.typ)
@@ -6681,7 +6733,7 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
     else:
       let parts = e.fieldValues(ti)
       e.flush()
-      e.line "var self = {" & parts.join(", ") & "} " & ti.name
+      e.line "var self = {" & parts.join(", ") & "} " & ti.built
     for init in f.initializers: e.ctorInit(f, init)
   e.emitStmts(body)
   # a body of nothing but notes (`# untranslated: ...`) is no block to Tuck
@@ -6772,6 +6824,7 @@ proc mutatorNames*(e: Emitter): HashSet[string] =
   e.mutators
 
 proc newEmitter*(m: Model): Emitter =
+  markVariantRecords(m)
   result = Emitter(m: m)
   result.mutators = computeMutators(m)
   for n in compatMutators(m.sourceLang): result.mutators.incl n
@@ -6976,6 +7029,15 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
   for ti in m.types.values:
     if ti.kind != tyObject or ti.foreign.len > 0: continue
     if ti.holdsStaticsOnly: continue
+    if ti.asVariant:
+      var fs: seq[string]
+      for f in ti.fields: fs.add f.name & ": " & $concrete(f.typ)
+      o.add "# a record on a cycle through a sum type: one variant, so that it can"
+      o.add "# hold what holds it (a Tuck record cannot)"
+      o.add "type " & ti.name & ":"
+      o.add "  | " & ti.name & "({" & fs.join(", ") & "})"
+      o.add ""
+      continue
     o.add "object " & ti.name & ":"
     for i in ti.ifaces: o.add "  satisfies " & i.name
     for f in ti.fields: o.add "  " & f.name & ": " & $concrete(f.typ)

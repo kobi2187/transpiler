@@ -239,6 +239,8 @@ type
     ifaces*: seq[TypeInfo]        ## interfaces satisfied (declared, inherited or structural)
     enumMembers*: seq[tuple[src, name: string]]
     variants*: seq[VariantInfo]   ## tySum: in declaration order
+    asVariant*: bool              ## tyObject: a data record on a cycle through a
+      ## sum type, written as a one-variant sum (a record cannot hold itself)
     outer*: TypeInfo              ## the class a nested class is declared in: its
                                   ## statics are in scope unqualified (Java)
     genericParams*: seq[string]   ## tySum: type parameters, as written. Such a
