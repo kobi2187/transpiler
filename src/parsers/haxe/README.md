@@ -56,7 +56,8 @@ whatever its target:
   `haxe.ds.List` (a Tuck `Seq`, `HxList_*`; its `first`, `last` and `pop`
   are the emitter's), `EReg` (no Tuck regular expressions: pending),
   `haxe.Timer` (`stamp` is `Timer_stamp`, Tuck's monotonic clock; a timer
-  that runs a fn later is pending), `Std`,
+  that runs a fn later is pending), `Xml` (a tree whose nodes hold their
+  parent, which needs references, GAPS.md 1 and 2: pending), `Std`,
   `StringTools` (`StringTools_*`) and `haxe.io.FPHelper` (`FPHelper_*`).
   On js, `Bytes` also has the `b` view a js program reads under
   `@:privateAccess`; the converter reads it as the bytes themselves.
@@ -66,7 +67,7 @@ whatever its target:
   `Bytes` (`Input.readInt32` signs its top byte, so that 32-bit and 64-bit
   Ints agree). Converted from source like the program.
 - The macro context (the converter itself runs in it) gets Haxe's own
-  `StringTools`, `FPHelper`, `List`, `EReg` and `Timer`: those files are `#if macro`
+  `StringTools`, `FPHelper`, `List`, `EReg`, `Timer` and `Xml`: those files are `#if macro`
   the original.
 
 A Haxe `String` method is `String_*` in haxecompat (UTF-8: an index counts
@@ -99,6 +100,8 @@ bytes, GAPS.md 10).
 - The inliner's `var _this = this.b` that stands for a place is that place:
   writes through it reach the field, as a reference would.
 - A class's base and its interfaces are imported like any type it names.
+- A generic class keeps its type arguments (`IMap<Int, Int>`); Haxe's
+  `IMap<K, V>`, the interface every map satisfies, is a Tuck map.
 
 What Tuck handles differently (`Dynamic`, references, exceptions) is in
 `src/backends/tuck/GAPS.md`. The harness cases are

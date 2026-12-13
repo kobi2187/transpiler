@@ -352,6 +352,10 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if name.startsWith("*") or name.startsWith("&"):
     return m.mapNamed(name[1 .. ^1], args)
   let short = name.lastSegment
+  if m.sourceLang == "haxe" and short == "IMap" and args.len == 2:
+    # haxe.Constraints.IMap, the interface every Haxe map satisfies: a map,
+    # before the std's own IMap (converted with the program) is found
+    return mapOf(m.mapType(args[0]), m.mapType(args[1]))
   if m.sourceLang == "go" and name in ["byte", "uint8", "int8", "int16", "int32",
                                        "uint16", "uint32", "uint64", "uint",
                                        "uintptr", "rune"]:

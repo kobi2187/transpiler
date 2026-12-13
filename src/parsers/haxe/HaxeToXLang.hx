@@ -351,6 +351,8 @@ class HaxeToXLang {
                 }
                 if (ct.kind.match(KTypeParameter(_))) return named(ct.name);
                 usedModules.set(ct.module, true);
+                // a generic class's arguments are part of its type (`IMap<Int, Int>`)
+                if (params.length > 0) return generic(ct.name, [for (p in params) typeOf(p)]);
                 return named(ct.name);
             case TEnum(e, _):
                 usedModules.set(e.get().module, true);
