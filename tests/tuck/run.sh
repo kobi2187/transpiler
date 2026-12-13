@@ -423,7 +423,7 @@ to_xljs() {
             || { echo "D parse failed"; return 1; } ;;
     *.hx) command -v haxe >/dev/null 2>&1 || { echo "no haxe"; return 2; }
           # a typing macro: Haxe types the module, the macro writes its XLang
-          (cd "$(dirname "$src")" && haxe -cp . -cp "$ROOT/src/parsers/haxe" --main "$name" --no-output \
+          (cd "$(dirname "$src")" && haxe -cp . -cp "$ROOT/src/parsers/haxe/neutral_std" -cp "$ROOT/src/parsers/haxe" --main "$name" --no-output \
              --macro "HaxeToXLang.run('$name')") > "$dir/$name.xljs" 2> "$dir/parse.log" \
             && [ -s "$dir/$name.xljs" ] || { echo "Haxe parse failed"; return 1; } ;;
     *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }

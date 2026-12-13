@@ -570,6 +570,9 @@ avoids it.
 | `pending_fnsig_nil.tuck` | a `pending` fn whose result is a `fnsig` value, called | checks and builds, then segfaults: the stub returns nil (SIGSEGV, exit 139) | [tuck#237](https://github.com/kobi2187/tuck/issues/237) |
 | `negative_literal_pattern.tuck` | `-1:`, a negative number as a `match` pattern | refused by the parser: "Unexpected pattern syntax: tkMinus"; the emitter writes such a switch as an if-chain | [tuck#249](https://github.com/kobi2187/tuck/issues/249) |
 | `variant_code_collision.tuck` | `type Color: \| Afo \| Ajj`, two fieldless variants whose names hash alike | refused: "Error Id Collision" (every fieldless variant is a 16-bit error id); project mode renames one of a colliding pair | [tuck#252](https://github.com/kobi2187/tuck/issues/252) |
+| `fn_names_fold_on_nim.tuck` | `fn mapSet` beside `fn Map_set` | checks, builds on Odin and D (exit 23); on Nim "implementation of 'tuckˑfnˑmapSet' expected": Nim folds case and `_`, and the prefix is the first character; Haxe's map fns are `HxMap_*` | [tuck#253](https://github.com/kobi2187/tuck/issues/253) |
+| `member_call_through_field.tuck` | inside `Output`, `self.b.getBytes` where `b` is a `Buffer` and both declare `getBytes` | refused: "missing required field 'self: Output'"; `self.b.getBytes {}` resolves to Buffer's, so the emitter writes that | [tuck#254](https://github.com/kobi2187/tuck/issues/254) |
+| `exit_ends_valued_fn.tuck` | a fn with a result whose last statement is `{code: x} exit` | checks; every backend writes `return exit(x)` and refuses it; the emitter writes an unreachable `return` of the zero value after a lowered throw | [tuck#255](https://github.com/kobi2187/tuck/issues/255) |
 
 One defect found earlier is fixed in Tuck since: a call inside an operator
 in a `push` payload (`xs.push {value: {s: a} f + b}`) now builds and runs.

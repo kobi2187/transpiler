@@ -36,10 +36,36 @@ standard library that the program's modules reach through their imports
 (`haxe.Int64`, `StringTools`): they are Haxe code, written beside the
 others by module path (`out/haxe/Int64.xljs`). Left out are the target's
 externs (`js.lib.*`), the macro API, extern classes, and `HxOverrides`, the
-JavaScript target's glue, whose functions `haxecompat.tuck` has. A target's
-own implementation (`js/_std/haxe/io/Bytes.hx`) is converted, but on the
-JavaScript target `Bytes` is a view onto a shared `ArrayBuffer` (aliasing,
-GAPS.md 1), so it does not translate exactly yet.
+JavaScript target's glue, whose functions `haxecompat.tuck` has.
+`haxe_to_xlang.sh` passes it in directory mode (`HAXE_STD=0` leaves the std
+out).
+
+## neutral_std: the std the converter reads first
+
+`neutral_std/` stands before Haxe's std on the class path (the script and
+the harness put it there; a hand-run `haxe` adds `-cp
+src/parsers/haxe/neutral_std`). A program typed for a target (Heaps for
+`--js`) otherwise inlines that target's internals into its own code:
+`Bytes` as `ArrayBuffer` views, `Map` as JavaScript objects,
+`Std.isOfType` as `js.Boot`. With it, the program converts the same
+whatever its target:
+
+- Externs, with their Tuck in `haxecompat.tuck`: `haxe.io.Bytes` (the eval
+  target's API; a `Seq[int]` of 0..255 in Tuck, `Bytes_*`), the maps
+  (`StringMap`, `IntMap`, `ObjectMap`; a Tuck `Map`, `HxMap_*`), `Std`,
+  `StringTools` (`StringTools_*`) and `haxe.io.FPHelper` (`FPHelper_*`).
+  On js, `Bytes` also has the `b` view a js program reads under
+  `@:privateAccess`; the converter reads it as the bytes themselves.
+- Haxe source over `Bytes`' API: `haxe.io.Input`, `Output`, `BytesInput`,
+  `BytesOutput`, `BytesBuffer`. They are Haxe's own with the target branches
+  resolved to the portable one and every byte read or written through
+  `Bytes` (`Input.readInt32` signs its top byte, so that 32-bit and 64-bit
+  Ints agree). Converted from source like the program.
+- The macro context (the converter itself runs in it) gets Haxe's own
+  `StringTools` and `FPHelper`: those files are `#if macro` the original.
+
+A Haxe `String` method is `String_*` in haxecompat (UTF-8: an index counts
+bytes, GAPS.md 10).
 
 ## What the typed AST is turned into
 
@@ -60,9 +86,18 @@ GAPS.md 1), so it does not translate exactly yet.
 - `Std.string(x)` is `"" + x`; `Std.int(x)` truncates.
 - A structure literal takes the name of the typedef it matches.
 - `Std.int(x)`, and the JS target's inlined `(cast x) | 0`, is truncation;
-  `/` is true division; `Sys.println` and `trace` print.
+  `/` is true division; `Sys.println` and `trace` (`` `trace `` on js) print.
+- `for (k => v in m)`, which the typer lowers to a loop over
+  `keyValueIterator()`'s `hasNext` and `next` (an Array's inlined
+  `ArrayKeyValueIterator`), is a foreach of the pair: a map's keys and
+  values, an array's indices and elements. `new Map()` is an empty map.
+- The inliner's `var _this = this.b` that stands for a place is that place:
+  writes through it reach the field, as a reference would.
+- A class's base and its interfaces are imported like any type it names.
 
 What Tuck handles differently (`Dynamic`, references, exceptions) is in
 `src/backends/tuck/GAPS.md`. The harness cases are
-`tests/tuck/cases/HxProbe.hx` and `HxConstructs.hx`. The front end was
+`tests/tuck/cases/HxProbe.hx`, `HxConstructs.hx`, `HxBytes.hx`, `HxMaps.hx`
+and `HxStr.hx`, and the project `tests/tuck/projects/hxproject` (haxe.io
+readers and writers converted from neutral_std). The front end was
 tried on Heaps (542 modules, see `src/parsers/STATUS.md`).

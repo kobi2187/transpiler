@@ -28,6 +28,17 @@ class HxProbe {
         return "pos";
     }
 
+    // inlined, these become value blocks whose int branch comes first
+    static inline function clamp(f:Float, min = 0., max = 1.):Float {
+        return f < min ? min : f > max ? max : f;
+    }
+
+    static function inside(d:Float):Bool {
+        var n = 2;
+        var r = d < 0 ? 0 : d > 9 ? n : d;
+        return r == 0;
+    }
+
     static function main():Void {
         var c = new Counter(3);
         c.inc(4);
@@ -44,5 +55,7 @@ class HxProbe {
         var a = 7.5;
         var b = -7.5;
         Sys.println((a % 2.0) + " " + (b % 2.0) + " " + (a % -2.0));
+        Sys.println(Std.int(clamp(0.5) * 255 + 0.499) + " " + Std.int(clamp(3.0) * 10));
+        Sys.println(inside(-1.0) + " " + inside(4.0) + " " + inside(20.0));
     }
 }

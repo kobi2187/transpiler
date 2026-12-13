@@ -52,6 +52,8 @@ class HaxeToXLang {
     }
 
     static var SKIPPED_DIRS = ["node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"];
+    /** What `new Map<K, V>()` is typed as: its abstract, or the class it picks. **/
+    static var MAP_IMPLS = ["Map_Impl_", "StringMap", "IntMap", "ObjectMap", "EnumValueMap"];
 
     /** Every module whose file is under `root` (outside hidden, dependency and
      *  build directories), each to `outDir/PATH.xljs`, PATH its module path
@@ -66,17 +68,25 @@ class HaxeToXLang {
     public static function runAll(outDir:String, root:String, ?only:String, ?withStd:Bool) {
         Context.onAfterTyping(function(types:Array<ModuleType>) {
             var full = haxe.io.Path.addTrailingSlash(sys.FileSystem.fullPath(root));
-            var stdRoot:Null<String> = null;
+            // Haxe's std, and the converter's neutral_std that stands before it
+            var stdRoots:Array<String> = [];
             if (withStd == true)
                 for (cp in Context.getClassPath()) {
                     var p = cp == "" || !sys.FileSystem.exists(cp) ? null : sys.FileSystem.fullPath(cp);
-                    if (p != null && sys.FileSystem.exists(p + "/haxe/io/Bytes.hx") && sys.FileSystem.exists(p + "/StdTypes.hx"))
-                        stdRoot = haxe.io.Path.addTrailingSlash(p);
+                    if (p == null) continue;
+                    if ((sys.FileSystem.exists(p + "/haxe/io/Bytes.hx") && sys.FileSystem.exists(p + "/StdTypes.hx"))
+                        || haxe.io.Path.withoutDirectory(haxe.io.Path.removeTrailingSlashes(p)) == "neutral_std")
+                        stdRoots.push(haxe.io.Path.addTrailingSlash(p));
                 }
+            function stdRootOf(f:String):Null<String> {
+                for (r in stdRoots) if (StringTools.startsWith(f, r)) return r;
+                return null;
+            }
             function relOf(file:String):Null<String> {
                 var f = sys.FileSystem.fullPath(file);
                 if (f == null) return null;
-                if (stdRoot != null && StringTools.startsWith(f, stdRoot)) {
+                var stdRoot = stdRootOf(f);
+                if (stdRoot != null) {
                     var rel = f.substr(stdRoot.length);
                     var top = rel.split("/")[0];
                     // the target's externs, and the compiler's own (macro) API;
@@ -96,16 +106,16 @@ class HaxeToXLang {
                 return only == null || rel == only ? rel : null;
             }
             var failures = new Map<String, String>();
-            stdExterns = stdRoot;
+            stdExterns = stdRoots;
             var mods = convertModules(types, null, f -> relOf(f) != null, failures);
             stdExterns = null;
-            if (stdRoot != null) {
+            if (stdRoots.length > 0) {
                 // only the std modules the program reaches through its imports
                 var isStd = new Map<String, Bool>();
                 for (t in types) {
                     var mf = moduleOf(t);
                     var f = sys.FileSystem.exists(mf.file) ? sys.FileSystem.fullPath(mf.file) : null;
-                    if (f != null && StringTools.startsWith(f, stdRoot)) isStd.set(mf.module, true);
+                    if (f != null && stdRootOf(f) != null) isStd.set(mf.module, true);
                 }
                 var reached = new Map<String, Bool>();
                 var work = [for (m in mods.keys()) if (!isStd.exists(m)) m];
@@ -157,7 +167,7 @@ class HaxeToXLang {
         return {module: b.module, file: Context.getPosInfos(b.pos).file};
     }
 
-    static var stdExterns:Null<String> = null;
+    static var stdExterns:Null<Array<String>> = null;
 
     static function convertModules(types:Array<ModuleType>, ?wantModule:String->Bool, ?wantFile:String->Bool,
                                    ?failures:Map<String, String>):Map<String, Dynamic> {
@@ -182,7 +192,7 @@ class HaxeToXLang {
             if (wantModule != null && !wantModule(mf.module)) continue;
             // an extern of Haxe's std (`Math`, `Array` on JavaScript) has no
             // Haxe body: each backend maps it itself
-            if (stdExterns != null && StringTools.startsWith(sys.FileSystem.fullPath(mf.file), stdExterns))
+            if (stdExterns != null && Lambda.exists(stdExterns, r -> StringTools.startsWith(sys.FileSystem.fullPath(mf.file), r)))
                 switch (t) {
                     case TClassDecl(c) if (c.get().isExtern): continue;
                     default:
@@ -290,6 +300,23 @@ class HaxeToXLang {
     static function newFn() {
         fnLocals = new Map();
         fnNames = new Map();
+        aliases = new Map();
+    }
+
+    /** The inliner's `_this` locals that stand for a place (`var _this =
+     *  this.b`, then `_this.items.push(x)`): the place itself is read and
+     *  written instead, as a reference would reach it. A copy in a local
+     *  would take the writes and lose them, since a Tuck value is never
+     *  shared (GAPS.md 1). */
+    static var aliases:Map<Int, TypedExpr> = new Map();
+
+    static function isPlace(e:TypedExpr):Bool {
+        return switch (e.expr) {
+            case TConst(TThis), TLocal(_): true;
+            case TField(obj, FInstance(_, _, _) | FAnon(_) | FStatic(_, _)): isPlace(obj);
+            case TParenthesis(i), TMeta(_, i): isPlace(i);
+            default: false;
+        }
     }
 
     static var fnLocals:Map<Int, String> = new Map();
@@ -433,8 +460,15 @@ class HaxeToXLang {
         }
         if (c.constructor != null) members.push(constructor(c.constructor.get()));
         var bases:Array<Dynamic> = [];
-        if (c.superClass != null) bases.push(named(c.superClass.t.get().name));
-        for (i in c.interfaces) bases.push(named(i.t.get().name));
+        // a base's module is imported like any type the class names
+        if (c.superClass != null) {
+            bases.push(named(c.superClass.t.get().name));
+            usedModules.set(c.superClass.t.get().module, true);
+        }
+        for (i in c.interfaces) {
+            bases.push(named(i.t.get().name));
+            usedModules.set(i.t.get().module, true);
+        }
         return classNode(c.name, bases, members, c.isInterface, c.isAbstract);
     }
 
@@ -563,8 +597,21 @@ class HaxeToXLang {
         switch (e.expr) {
             case TBlock(el):
                 var out:Array<Dynamic> = [];
-                for (s in el) out = out.concat(stmt(s));
+                var i = 0;
+                while (i < el.length) {
+                    var kv = i + 1 < el.length ? keyValueLoop(el[i], el[i + 1]) : null;
+                    if (kv != null) {
+                        out.push(kv);
+                        i += 2;
+                        continue;
+                    }
+                    out = out.concat(stmt(el[i]));
+                    i++;
+                }
                 return [block(out)];
+            case TVar(v, init) if (v.name == "_this" && init != null && isPlace(init)):
+                aliases.set(v.id, init);
+                return [];
             case TVar(v, init):
                 if (init != null && !isSimple(init)) {
                     var decl:Dynamic = {kind: "xnkVarDecl", declName: local(v), declType: typeOf(v.t), initializer: null};
@@ -601,6 +648,74 @@ class HaxeToXLang {
                 return valueStmts(r, x -> asgn(target, x));
             case TMeta(_, inner), TParenthesis(inner): return stmt(inner);
             default: return [expr(e)];
+        }
+    }
+
+    /** `for (k => v in m)`, which Haxe types as a loop over
+     *  `m.keyValueIterator()`'s `hasNext` and `next`: a foreach of the pair
+     *  over `m` itself (a map's keys and values, an array's indices and
+     *  elements). Null when `decl` and `loop` are anything else. */
+    static function keyValueLoop(decl:TypedExpr, loop:TypedExpr):Dynamic {
+        var it:TVar = null;
+        var coll:TypedExpr = null;
+        switch (decl.expr) {
+            case TVar(v, init) if (init != null):
+                switch (stripMeta(init).expr) {
+                    case TCall(f, []):
+                        switch (stripMeta(f).expr) {
+                            case TField(obj, fa) if (fieldName(fa) == "keyValueIterator"):
+                                it = v;
+                                coll = obj;
+                            default:
+                        }
+                    case TNew(c, _, [arr]) if (c.get().name == "ArrayKeyValueIterator"):
+                        // an Array's `keyValueIterator()`, inlined
+                        it = v;
+                        coll = arr;
+                    default:
+                }
+            default:
+        }
+        if (it == null) return null;
+        var body:Array<TypedExpr> = switch (loop.expr) {
+            case TWhile(_, b, true): statementsOf(b);
+            default: null;
+        }
+        if (body == null || body.length < 3) return null;
+        var pair:TVar = switch (body[0].expr) {
+            case TVar(v, _): v;
+            default: null;
+        }
+        if (pair == null) return null;
+        function part(e:TypedExpr, name:String):TVar {
+            return switch (e.expr) {
+                case TVar(v, init) if (init != null):
+                    switch (stripMeta(init).expr) {
+                        case TField(o, fa) if (fieldName(fa) == name):
+                            switch (stripMeta(o).expr) {
+                                case TLocal(p) if (p.id == pair.id): v;
+                                default: null;
+                            }
+                        default: null;
+                    }
+                default: null;
+            }
+        }
+        var k = part(body[1], "key");
+        var v = part(body[2], "value");
+        if (k == null || v == null) return null;
+        var rest:Array<Dynamic> = [];
+        for (s in body.slice(3)) rest = rest.concat(stmt(s));
+        return {kind: "xnkForeachStmt",
+                foreachVar: {kind: "xnkTupleExpr", elements: [ident(local(k)), ident(local(v))]},
+                foreachIter: expr(coll), foreachBody: block(rest)};
+    }
+
+    static function fieldName(fa:FieldAccess):String {
+        return switch (fa) {
+            case FInstance(_, _, cf), FStatic(_, cf), FAnon(cf), FClosure(_, cf): cf.get().name;
+            case FDynamic(s): s;
+            case FEnum(_, ef): ef.name;
         }
     }
 
@@ -744,6 +859,7 @@ class HaxeToXLang {
                     case TThis: {kind: "xnkThisExpr"};
                     case TSuper: {kind: "xnkBaseExpr"};
                 };
+            case TLocal(v) if (aliases.exists(v.id)): return expr(aliases.get(v.id));
             case TLocal(v): return ident(local(v));
             case TIdent(s): return ident(s);
             case TParenthesis(i), TMeta(_, i): return expr(i);
@@ -774,6 +890,10 @@ class HaxeToXLang {
                 return o == null ? unknown("unop") : {kind: "xnkUnaryExpr", unaryOp: o, unaryOperand: expr(x)};
             case TField(obj, fa): return fieldExpr(obj, fa);
             case TCall(f, args): return callExpr(f, args, e);
+            case TNew(c, params, args) if (MAP_IMPLS.indexOf(c.get().name) >= 0):
+                // `new Map<K, V>()` (its abstract's multiType constructor, or
+                // the map class it picks): an empty map of the expression's type
+                return call(typeOf(e.t), [], true);
             case TNew(c, params, args):
                 var ct = c.get();
                 var t = ct.name == "Array" ? generic("Array", [for (p in params) typeOf(p)]) : named(ct.name);
@@ -814,14 +934,27 @@ class HaxeToXLang {
 
     static function fieldExpr(obj:TypedExpr, fa:FieldAccess):Dynamic {
         switch (fa) {
+            case FInstance(c, _, cf) if (cf.get().name == "b" && c.get().name == "Bytes" && c.get().pack.join(".") == "haxe.io"):
+                // a js program's view of its Bytes (a Uint8Array): the bytes
+                return expr(obj);
             case FInstance(_, _, cf), FClosure(_, cf): return member(expr(obj), cf.get().name);
             case FStatic(c, cf):
                 usedModules.set(c.get().module, true);
                 return member(ident(c.get().name), cf.get().name);
             case FAnon(cf): return member(expr(obj), cf.get().name);
             case FDynamic(s): return member(expr(obj), s);
-            case FEnum(en, ef): return member(ident(en.get().name), ef.name);
+            case FEnum(en, ef):
+                usedModules.set(en.get().module, true);
+                return member(ident(en.get().name), ef.name);
         }
+    }
+
+    /** `trace(x)`: "File.hx:line: x" **/
+    static function traceCall(x:Dynamic, whole:TypedExpr):Dynamic {
+        var info = Context.getPosInfos(whole.pos);
+        var file = haxe.io.Path.withoutDirectory(info.file);
+        var lineNo = sys.io.File.getContent(info.file).substr(0, info.min).split("\n").length;
+        return call(ident("println"), [binary("add", strLit(file + ":" + lineNo + ": "), x)]);
     }
 
     static function callExpr(f:TypedExpr, args:Array<TypedExpr>, whole:TypedExpr):Dynamic {
@@ -834,14 +967,10 @@ class HaxeToXLang {
                 // `Std.string(x)` is what `"" + x` gives
                 if (cn == "Std" && fn == "string" && xs.length == 1) return binary("add", strLit(""), xs[0]);
                 if (cn == "Sys" && (fn == "println" || fn == "print")) return call(ident(fn == "println" ? "println" : "print"), xs);
-                if (cn == "Log" && fn == "trace") {
-                    // `trace(x)`: "File.hx:line: x"
-                    var info = Context.getPosInfos(whole.pos);
-                    var file = haxe.io.Path.withoutDirectory(info.file);
-                    var lineNo = sys.io.File.getContent(info.file).substr(0, info.min).split("\n").length;
-                    var text = binary("add", strLit(file + ":" + lineNo + ": "), xs[0]);
-                    return call(ident("println"), [text]);
-                }
+                if (cn == "Log" && fn == "trace") return traceCall(xs[0], whole);
+            case TIdent("`trace") if (xs.length >= 1):
+                // the js target's `trace(x)`: the same "File.hx:line: x"
+                return traceCall(xs[0], whole);
             case TConst(TSuper):
                 return {kind: "xnkBaseCall", arguments: xs};
             default:

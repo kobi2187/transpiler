@@ -21,7 +21,7 @@ import tuck_names, tuck_lib
 # Types
 # =============================================================================
 
-const RefLangs* = ["java", "csharp", "kotlin", "scala", "typescript", "python", "php"]
+const RefLangs* = ["java", "csharp", "kotlin", "scala", "typescript", "python", "php", "haxe"]
   ## languages whose class instances and collections are passed by reference
 
 type
@@ -281,6 +281,9 @@ type
     projectImports*: seq[string]                  ## project mode: the modules
                                                   ## this one's foreign decls are from
     fnSigs*: OrderedTable[string, TType]          ## shape → its `fnsig` (tkFn)
+    foreignMutators*: HashSet[string]             ## project mode: the methods
+      ## the modules before this one found to change their object (a foreign
+      ## type here is a shape, its bodies empty)
     moduleValues*: HashSet[string]
     resolvingAliases: HashSet[string]  ## mapNamed: aliases being expanded
       ## the Tuck spelling of every module-level fn, const and var the file
@@ -383,6 +386,12 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     of "Int32Array": return seqOf(goIntType("int32"))
     of "Float32Array", "Float64Array": return seqOf(tFloat)
     else: discard
+  if m.sourceLang == "haxe" and short == "Bytes":
+    # haxe.io.Bytes: a Seq[u8] (haxecompat's `Bytes_*`), marked so that its
+    # methods find their compat fns
+    result = seqOf(goIntType("uint8"))
+    result.name = "bytes"
+    return
   if short in StackNames and m.sourceLang == "java":
     result = seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
     result.name = "stack"

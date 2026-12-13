@@ -1,0 +1,27 @@
+# Tuck defect: a bare member call through a field reaches the enclosing object's member
+#
+# Expected: `self.b.getBytes` inside Output is Buffer's getBytes (`self.b` is a
+#           Buffer): main returns 3
+# Actual:   refused: "call to 'getBytes' is missing required field 'self: Output'";
+#           `self.b.getBytes {}`, or the call through a local, is Buffer's
+# Met:      Haxe's haxe.io.BytesOutput.getBytes(), which returns its BytesBuffer
+#           field's getBytes(); the emitter writes `{}` on such a call
+#
+# reproduces: check-refuses
+
+object Buffer:
+  items: Seq[int]
+
+  fn getBytes({self: Buffer}) -> Seq[int]:
+    return self.items
+
+object Output:
+  b: Buffer
+
+  fn getBytes({self: Output}) -> Seq[int]:
+    return self.b.getBytes
+
+fn main() -> int:
+  let buf = {items: [1, 2, 3]} Buffer
+  let o = {b: buf} Output
+  return o.getBytes.len

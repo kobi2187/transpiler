@@ -43,6 +43,24 @@ fn classify({x: int}) -> str:
       return "zero"
   return "pos"
 
+fn clamp({f: f64, min: f64, max: f64}) -> f64:
+  var choice = 0.0
+  if f < min:
+    choice = min
+  else:
+    choice = if f > max: max else: f
+  return choice
+
+fn inside({d: f64}) -> bool:
+  let n = 2
+  var choice = 0.0
+  if d < 0.0:
+    choice = 0.0
+  else:
+    choice = if d > 9.0: n ~f64 else: d
+  let r = choice
+  return r == 0.0
+
 fn main() [io]:
   var c = {start: 3} newCounter
   c.inc {by: 4}
@@ -64,3 +82,32 @@ fn main() [io]:
   let tmp3 = {a: b, b: 2.0} floatRem
   let tmp4 = {a: a, b: -2.0} floatRem
   {text: {x: tmp2} hxFloatStr + " " + {x: tmp3} hxFloatStr + " " + {x: tmp4} hxFloatStr} printLine
+  var choice: f64 = 0.0
+  let min = 0.0
+  let max = 1.0
+  if 0.5 < min:
+    choice = min
+  else:
+    if 0.5 > max:
+      choice = max
+    else:
+      choice = 0.5
+  let tmp5 = choice * 255.0 + 0.499
+  let tmp6 = tmp5 ~int
+  var choice2: f64 = 0.0
+  let min2 = 0.0
+  let max2 = 1.0
+  if 3.0 < min2:
+    choice2 = min2
+  else:
+    if 3.0 > max2:
+      choice2 = max2
+    else:
+      choice2 = 3.0
+  let tmp7 = choice2 * 10.0
+  let tmp8 = tmp7 ~int
+  {text: tmp6.toStr + " " + tmp8.toStr} printLine
+  let tmp9 = {d: -1.0} inside
+  let tmp10 = {d: 4.0} inside
+  let tmp11 = {d: 20.0} inside
+  {text: tmp9.toStr + " " + tmp10.toStr + " " + tmp11.toStr} printLine

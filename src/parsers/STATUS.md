@@ -140,6 +140,16 @@ Filled in at stage C, per language: the std calls left pending.
   (`Uint8Array`, `Int16Array`, `Float64Array`, ..., for TypeScript too) are
   Seqs whose elements keep their width: `new Uint8Array(n)` is n zeros and a
   store wraps (a `Float32Array` store is not rounded to 32 bits).
+  Haxe's std is read through `src/parsers/haxe/neutral_std` first, so that a
+  program typed for js converts as one typed for no target. `Bytes`, the
+  maps, `Std`, `StringTools` and `FPHelper` are externs whose Tuck is
+  haxecompat's (`Bytes_*`, `HxMap_*`, `StringTools_*`, `FPHelper_*`; a
+  String method is `String_*`). `haxe.io`'s readers and writers are Haxe
+  source over `Bytes`' API, converted with the program (HxBytes, HxMaps,
+  HxStr and the hxproject case run as Haxe does). `for (k => v in m)` is a
+  foreach of the pair. The inliner's `_this` stands for the place it was
+  read from. A Haxe class is passed by reference (a method that changes a
+  parameter's object hands it back).
 
 - **Every language**: a float `%` is `xlcore.floatRem`, std.math's
   `fmod` (Tuck's project stdlib, `--stdlib:stdlib-project`), exact as C's

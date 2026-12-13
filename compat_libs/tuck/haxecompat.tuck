@@ -7,6 +7,7 @@
 import seq
 import str
 import xlcore
+import math
 
 # `Std.string(x)` of a Float: what Haxe's interpreter and its JS target
 # print, which is JavaScript's text (`7`, `0.1`, `1e+21`, `1.5e-7`), with
@@ -71,3 +72,371 @@ fn HxOverrides_lastIndexOf[T]({a: Seq[T], obj: T, i: int}) -> int:
       return k
     k -= 1
   return -1
+
+# --- haxe.io.Bytes ----------------------------------------------------------
+# A Haxe program is converted with the converter's own haxe.io.Bytes
+# (src/parsers/haxe/neutral_std), the eval target's extern API, so its calls
+# reach these instead of the js target's ArrayBuffer views. Bytes are a
+# Seq[int] of 0..255 (the transpiler's sized ints are ints, wrapped on store): a value, where Haxe's is a buffer every holder shares (GAPS.md 1).
+# Multi-byte numbers are little-endian, as Haxe's are.
+
+#: bytes
+fn Bytes_alloc({length: int}) -> Seq[int]:
+  return {value: 0, count: length} seqFilled
+
+#: bytes
+fn Bytes_ofString({s: str}) -> Seq[int]:
+  var out: Seq[int] = []
+  for i in 0 .. (s.len - 1):
+    let x = {t: s, index: i} byteAt ^int
+    out = out.push {value: x}
+  return out
+
+fn Bytes_get({recv: Seq[int], pos: int}) -> int:
+  return recv[pos]
+
+#: mutates, bytes
+fn Bytes_set({recv: Seq[int], pos: int, v: int}) -> Seq[int]:
+  var b = recv
+  b[pos] = (v % 256 + 256) % 256
+  return b
+
+#: mutates, bytes
+fn Bytes_blit({recv: Seq[int], pos: int, src: Seq[int], srcpos: int, len: int}) -> Seq[int]:
+  var b = recv
+  for i in 0 .. (len - 1):
+    b[pos + i] = src[srcpos + i]
+  return b
+
+#: mutates, bytes
+fn Bytes_fill({recv: Seq[int], pos: int, len: int, value: int}) -> Seq[int]:
+  var b = recv
+  for i in 0 .. (len - 1):
+    b[pos + i] = (value % 256 + 256) % 256
+  return b
+
+#: bytes
+fn Bytes_sub({recv: Seq[int], pos: int, len: int}) -> Seq[int]:
+  return {items: recv, lo: pos, hi: pos + len} seqSlice
+
+# the first differing byte's difference, else the length difference
+fn Bytes_compare({recv: Seq[int], other: Seq[int]}) -> int:
+  var n = recv.len
+  if other.len < n:
+    n = other.len
+  for i in 0 .. (n - 1):
+    if recv[i] != other[i]:
+      return recv[i] - other[i]
+  return recv.len - other.len
+
+fn Bytes_getUInt16({recv: Seq[int], pos: int}) -> int:
+  return recv[pos] + recv[pos + 1] * 256
+
+#: mutates, bytes
+fn Bytes_setUInt16({recv: Seq[int], pos: int, v: int}) -> Seq[int]:
+  var b = recv
+  b[pos] = (v % 256 + 256) % 256
+  b[pos + 1] = ((v /i 256) % 256 + 256) % 256
+  return b
+
+# a signed 32-bit value
+fn Bytes_getInt32({recv: Seq[int], pos: int}) -> int:
+  let u = recv[pos] + recv[pos + 1] * 256 + recv[pos + 2] * 65536 + recv[pos + 3] * 16777216
+  if u >= 2147483648:
+    return u - 4294967296
+  return u
+
+#: mutates, bytes
+fn Bytes_setInt32({recv: Seq[int], pos: int, v: int}) -> Seq[int]:
+  var b = recv
+  var u = v % 4294967296
+  if u < 0:
+    u = u + 4294967296
+  for i in 0 .. 3:
+    b[pos + i] = u % 256
+    u = u /i 256
+  return b
+
+fn hxBytesU64({b: Seq[int], pos: int, n: int}) -> u64:
+  var u: u64 = 0
+  var i = n - 1
+  for i >= 0:
+    u = u * 256 + b[pos + i] ~u64
+    i -= 1
+  return u
+
+fn hxBytesPutU64({b: Seq[int], pos: int, n: int, bits: u64}) -> Seq[int]:
+  var out = b
+  var u = bits
+  for i in 0 .. (n - 1):
+    out[pos + i] = (u % 256) ~int
+    u = u /i 256
+  return out
+
+# an IEEE single, widened
+fn Bytes_getFloat({recv: Seq[int], pos: int}) -> f64:
+  let bits = {b: recv, pos: pos, n: 4} hxBytesU64
+  let f = {bits: bits ~u32} f32FromBits
+  return f ^f64
+
+#: mutates, bytes
+fn Bytes_setFloat({recv: Seq[int], pos: int, v: f64}) -> Seq[int]:
+  let bits = {value: v ~f32} f32ToBits
+  let wide = bits ^u64
+  return {b: recv, pos: pos, n: 4, bits: wide} hxBytesPutU64
+
+fn Bytes_getDouble({recv: Seq[int], pos: int}) -> f64:
+  let bits = {b: recv, pos: pos, n: 8} hxBytesU64
+  return {bits: bits} f64FromBits
+
+#: mutates, bytes
+fn Bytes_setDouble({recv: Seq[int], pos: int, v: f64}) -> Seq[int]:
+  let bits = {value: v} f64ToBits
+  return {b: recv, pos: pos, n: 8, bits: bits} hxBytesPutU64
+
+fn Bytes_getString({recv: Seq[int], pos: int, len: int}) -> str:
+  let part = {items: recv, lo: pos, hi: pos + len} seqSlice
+  return {codes: part} strFromBytes
+
+fn Bytes_toString({recv: Seq[int]}) -> str:
+  return {codes: recv} strFromBytes
+
+fn Bytes_toHex({recv: Seq[int]}) -> str:
+  let digits = "0123456789abcdef"
+  var out: Seq[u8] = []
+  for x in recv:
+    let hi = {t: digits, index: x /i 16} byteAt
+    let lo = {t: digits, index: x % 16} byteAt
+    out = out.push {value: hi}
+    out = out.push {value: lo}
+  return {bytes: out} fromBytes
+
+# --- Map --------------------------------------------------------------------
+# Haxe's Map (a StringMap, IntMap or ObjectMap underneath), through the
+# converter's extern map classes. `get` is the emitter's map read: an absent
+# key reads as the value type's zero, where Haxe's is null (GAPS.md 3).
+# Keys are visited in insertion order here; Haxe leaves the order unspecified.
+
+#: mutates
+fn HxMap_set[K, V]({recv: Map[K, V], key: K, value: V}) -> Map[K, V]:
+  return {m: recv, key: key, value: value} mapSet
+
+fn HxMap_exists[K, V]({recv: Map[K, V], key: K}) -> bool:
+  return ({m: recv, key: key} mapIndex) >= 0
+
+#: mutates
+fn HxMap_remove[K, V]({recv: Map[K, V], key: K}) -> Map[K, V]:
+  return {m: recv, key: key} mapDelete
+
+#: mutates
+fn HxMap_clear[K, V]({recv: Map[K, V]}) -> Map[K, V]:
+  var keys: Seq[K] = []
+  var values: Seq[V] = []
+  return {keys: keys, values: values}
+
+fn HxMap_keys[K, V]({recv: Map[K, V]}) -> Seq[K]:
+  return recv.keys
+
+# what `for (v in m)` visits: the values
+fn HxMap_iterator[K, V]({recv: Map[K, V]}) -> Seq[V]:
+  return recv.values
+
+fn HxMap_copy[K, V]({recv: Map[K, V]}) -> Map[K, V]:
+  return recv
+
+# --- haxe.io.FPHelper -------------------------------------------------------
+# A float's IEEE bits as an Int and back (neutral_std's extern FPHelper).
+# An Int is 32 bits in Haxe: a value past it is taken modulo 2^32.
+
+fn hxU32({i: int}) -> u64:
+  var u = i % 4294967296
+  if u < 0:
+    u = u + 4294967296
+  return u ~u64
+
+fn FPHelper_i32ToFloat({i: int}) -> f64:
+  let bits = {i: i} hxU32
+  let f = {bits: bits ~u32} f32FromBits
+  return f ^f64
+
+# the single's bits as a signed 32-bit Int
+fn FPHelper_floatToI32({f: f64}) -> int:
+  let bits = {value: f ~f32} f32ToBits
+  let u = bits ^int
+  if u >= 2147483648:
+    return u - 4294967296
+  return u
+
+fn FPHelper_i64ToDouble({low: int, high: int}) -> f64:
+  let lo = {i: low} hxU32
+  let hi = {i: high} hxU32
+  return {bits: hi * 4294967296 + lo} f64FromBits
+
+# --- String -----------------------------------------------------------------
+# Haxe's String methods, as a program typed without a target calls them. A
+# string is UTF-8 here (GAPS.md 10): an index counts bytes, a code is a byte.
+# A code read past the end is -1, where Haxe's is null (GAPS.md 3).
+
+fn String_charCodeAt({recv: str, index: int}) -> int:
+  return {s: recv, index: index} HxOverrides_cca
+
+fn String_indexOf({recv: str, str: str}) -> int:
+  return {s: recv, sub: str} strIndex
+
+# from `startIndex` on; a negative one counts from 0
+fn String_indexOf_From({recv: str, str: str, startIndex: int}) -> int:
+  var at = startIndex
+  if at < 0:
+    at = 0
+  if at > recv.len:
+    return -1
+  return {s: recv, sub: str, start: at} strIndexFrom
+
+fn String_lastIndexOf({recv: str, str: str}) -> int:
+  return {s: recv, sub: str} strLastIndex
+
+# the last match that starts at or before `startIndex`
+fn String_lastIndexOf_From({recv: str, str: str, startIndex: int}) -> int:
+  var at = startIndex
+  if at > recv.len - str.len:
+    at = recv.len - str.len
+  for at >= 0:
+    if {s: recv, sub: str, pos: at} strMatchAt:
+      return at
+    at -= 1
+  return -1
+
+fn String_substr({recv: str, pos: int}) -> str:
+  return {s: recv, pos: pos, len: recv.len} HxOverrides_substr
+
+fn String_substr_Len({recv: str, pos: int, len: int}) -> str:
+  return {s: recv, pos: pos, len: len} HxOverrides_substr
+
+fn String_substring({recv: str, startIndex: int}) -> str:
+  return {recv: recv, startIndex: startIndex, endIndex: recv.len} String_substring_End
+
+# a negative index is 0, past the end the length; the two swap if reversed
+fn String_substring_End({recv: str, startIndex: int, endIndex: int}) -> str:
+  let a = {x: startIndex, n: recv.len} hxClampIndex
+  let b = {x: endIndex, n: recv.len} hxClampIndex
+  if a > b:
+    return {s: recv, lo: b, hi: a} strSlice
+  return {s: recv, lo: a, hi: b} strSlice
+
+fn hxClampIndex({x: int, n: int}) -> int:
+  if x < 0:
+    return 0
+  if x > n:
+    return n
+  return x
+
+fn String_toUpperCase({recv: str}) -> str:
+  return {s: recv} strToUpper
+
+fn String_toLowerCase({recv: str}) -> str:
+  return {s: recv} strToLower
+
+# `split("")` is the characters
+fn String_split({recv: str, delimiter: str}) -> Seq[str]:
+  if delimiter.len == 0:
+    return {s: recv} strChars
+  return {s: recv, sep: delimiter} strSplitAll
+
+fn String_fromCharCode({code: int}) -> str:
+  return {code: code} strFromRune
+
+# --- StringTools ------------------------------------------------------------
+# neutral_std's extern StringTools. `isSpace`, the trims: Haxe's spaces are
+# the bytes 9 to 13 and 32.
+
+fn StringTools_contains({s: str, value: str}) -> bool:
+  return {s: s, sub: value} strContains
+
+fn StringTools_startsWith({s: str, start: str}) -> bool:
+  return {s: s, prefix: start} strHasPrefix
+
+fn StringTools_endsWith({s: str, suffix: str}) -> bool:
+  return {s: s, suffix: suffix} strHasSuffix
+
+fn StringTools_isSpace({s: str, pos: int}) -> bool:
+  if pos < 0 or pos >= s.len:
+    return false
+  let c = {t: s, index: pos} byteAt ^int
+  return (c > 8 and c < 14) or c == 32
+
+fn StringTools_ltrim({s: str}) -> str:
+  var i = 0
+  for {s: s, pos: i} StringTools_isSpace:
+    i += 1
+  return {s: s, lo: i, hi: s.len} strSlice
+
+fn StringTools_rtrim({s: str}) -> str:
+  var n = s.len
+  for {s: s, pos: n - 1} StringTools_isSpace:
+    n -= 1
+  return {s: s, lo: 0, hi: n} strSlice
+
+fn StringTools_trim({s: str}) -> str:
+  let r = {s: s} StringTools_rtrim
+  return {s: r} StringTools_ltrim
+
+# `c` repeated before `s` until it is at least `l` long (nothing for an empty `c`)
+fn StringTools_lpad({s: str, c: str, l: int}) -> str:
+  if c.len == 0:
+    return s
+  var pad = ""
+  for pad.len + s.len < l:
+    pad = pad + c
+  return pad + s
+
+fn StringTools_rpad({s: str, c: str, l: int}) -> str:
+  if c.len == 0:
+    return s
+  var out = s
+  for out.len < l:
+    out = out + c
+  return out
+
+fn StringTools_replace({s: str, sub: str, by: str}) -> str:
+  if sub.len == 0:
+    let parts = {s: s} strChars
+    return {parts: parts, sep: by} joinStr
+  return {s: s, find: sub, repl: by} strReplaceAll
+
+# upper-case hex, a negative Int as its 32 bits; at least `digits` long
+fn StringTools_hex({n: int}) -> str:
+  return {n: n, digits: 0} StringTools_hex_Digits
+
+fn StringTools_hex_Digits({n: int, digits: int}) -> str:
+  let hexChars = "0123456789ABCDEF"
+  var u = {i: n} hxU32
+  var low: Seq[u8] = []   # the digits, least significant first
+  for true:
+    let d = {t: hexChars, index: (u % 16) ~int} byteAt
+    low = low.push {value: d}
+    u = u /i 16
+    if u == 0:
+      break
+  var out: Seq[u8] = []
+  var i = low.len - 1
+  for i >= 0:
+    out = out.push {value: low[i]}
+    i -= 1
+  var s = {bytes: out} fromBytes
+  for s.len < digits:
+    s = "0" + s
+  return s
+
+fn StringTools_fastCodeAt({s: str, index: int}) -> int:
+  return {s: s, index: index} HxOverrides_cca
+
+fn StringTools_unsafeCodeAt({s: str, index: int}) -> int:
+  return {s: s, index: index} HxOverrides_cca
+
+# what a code read past the end is (-1 here, see String_charCodeAt)
+fn StringTools_isEof({c: int}) -> bool:
+  return c < 0
+
+# the code at `index` as Haxe's std reads it (UTF-8 here: a byte)
+fn StringTools_utf16CodePointAt({s: str, index: int}) -> int:
+  return {s: s, index: index} HxOverrides_cca
