@@ -90,25 +90,46 @@ proc shapeOf(d: XLangNode): XLangNode =
   ## What an importer needs of a type declaration: everything but its
   ## methods' and constructors' bodies (each left an empty block, so a
   ## method is not taken for an abstract one). After the build the type's
-  ## members are its home model's anyway.
-  deepCopy(result, d)
-  if result.kind notin {xnkClassDecl, xnkStructDecl, xnkInterfaceDecl}: return
-  for mem in result.members.mitems:
-    case mem.kind
+  ## members are its home model's anyway. The bodies are left out before the
+  ## copy is made, not after: a large class is copied for every importer.
+  if d.kind notin {xnkClassDecl, xnkStructDecl, xnkInterfaceDecl}:
+    deepCopy(result, d)
+    return
+  var shallow: XLangNode
+  new(shallow)
+  shallow[] = d[]
+  shallow.members = @[]
+  for mem in d.members:
+    var m: XLangNode
+    new(m)
+    m[] = mem[]
+    case m.kind
     of xnkMethodDecl:
-      if mem.mbody != nil: mem.mbody = XLangNode(kind: xnkBlockStmt)
+      if m.mbody != nil: m.mbody = XLangNode(kind: xnkBlockStmt)
     of xnkFuncDecl:
-      if mem.body != nil: mem.body = XLangNode(kind: xnkBlockStmt)
+      if m.body != nil: m.body = XLangNode(kind: xnkBlockStmt)
     of xnkConstructorDecl:
-      mem.constructorBody = XLangNode(kind: xnkBlockStmt)
-      mem.constructorInitializers = @[]
+      m.constructorBody = XLangNode(kind: xnkBlockStmt)
+      m.constructorInitializers = @[]
     else: discard
+    shallow.members.add m
+  deepCopy(result, shallow)
 
-proc shapeRefs(d: XLangNode, into: var HashSet[string]) =
-  ## The names a type declaration's shape uses: its bases, its fields' types
-  ## and initializers, its methods' parameter and result types. Not what its
-  ## method bodies use: an importer needs the type, not its code.
-  refsOf(shapeOf(d), into)
+var refsCache: Table[(pointer, bool), HashSet[string]]
+  ## a declaration's names (whole, or its shape's): every module that imports
+  ## its type asks again
+
+proc declRefs(d: XLangNode, whole: bool, into: var HashSet[string]) =
+  ## The names a type declaration uses: all of them (`whole`, a base class,
+  ## whose code is copied), or its shape's (its bases, its fields' types and
+  ## initializers, its methods' parameter and result types; not what its
+  ## method bodies use: an importer needs the type, not its code).
+  let key = (cast[pointer](d), whole)
+  if key notin refsCache:
+    var r: HashSet[string]
+    if whole: refsOf(d, r) else: refsOf(shapeOf(d), r)
+    refsCache[key] = r
+  for x in refsCache[key]: into.incl x
 
 proc unitPath(file, root: string): string =
   var rel = file.absolutePath.relativePath(root.absolutePath)
@@ -295,6 +316,7 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
   ## The project's modules, each with its Tuck text. `asts` are the lowered
   ## trees of `files`, in order; `root` is the directory module paths are
   ## relative to.
+  refsCache.clear()
   # 1. units: a file each, but a Go package (a directory) is one
   var units: seq[Unit]
   var unitOfDir: Table[string, int]
@@ -490,7 +512,7 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
         # what the type is made of: its bases, fields' and methods' types
         var refs: HashSet[string]
         for d in units[c].declared[n]:
-          if n in bases: refsOf(d, refs) else: shapeRefs(d, refs)
+          declRefs(d, n in bases, refs)
         for r in refs:
           if r == n or r in seen: continue
           if r in units[c].declared:
