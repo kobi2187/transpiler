@@ -218,7 +218,7 @@ issue.
 |---|---|---|---|---|---|
 | Go | gin | web server | `net/http`, handler and middleware closures, interfaces, goroutines | MIT | |
 | C# | NAudio | audio | WAV/MP3 formats, DSP over sample buffers, streams, structs | MIT | |
-| Haxe | Heaps | game engine | abstracts, shaders, a scene graph, `Dynamic` | MIT | converted whole; 319 project modules; checking next |
+| Haxe | Heaps | game engine | abstracts, shaders, a scene graph, `Dynamic` | MIT | 639 modules (Heaps and the std it reaches) converted; 342 project modules, 102 check; 238 stop at an object holding its own type (GAPS.md 2), 228 of them through hxsl's `AllocatedVar.parent`; 2 others (a field named like a fn, a Tuck-made variant id collision) |
 | Rust | rapier | physics | vector maths, arenas of handles, traits, `f32` | Apache-2.0 | |
 | Java | ZXing (core) | barcodes, imaging | bit matrices, binarization, Reed-Solomon | Apache-2.0 | |
 | Kotlin | Okio | I/O | segmented byte buffers, `ByteString`, extension functions | Apache-2.0 | |
