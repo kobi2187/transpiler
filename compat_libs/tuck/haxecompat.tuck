@@ -4,6 +4,8 @@
 # Imported by the Tuck the XLang transpiler writes; the transpiler copies
 # this file beside its output. Semantics are Haxe's.
 
+import seq
+import str
 import xlcore
 
 # `Std.string(x)` of a Float: what Haxe's interpreter and its JS target
@@ -11,3 +13,61 @@ import xlcore
 # `NaN` and `Infinity`
 fn hxFloatStr({x: f64}) -> str:
   return {x: x, lo: -6, hi: 21, style: 5} floatLayout
+
+# --- HxOverrides ------------------------------------------------------------
+# What Haxe's JavaScript target calls for a few String and Array methods
+# (`StringTools.fastCodeAt` is `HxOverrides.cca`). The translation reads
+# Haxe's own std for that target, which reaches these; the module itself is
+# JavaScript glue, so they are written here. A string is UTF-8 here, not
+# UTF-16 (GAPS.md 10): an index counts bytes.
+
+# `s.charCodeAt(i)`: the code at `index`; JavaScript's is NaN past the end,
+# which an int cannot hold: -1 here
+fn HxOverrides_cca({s: str, index: int}) -> int:
+  if index < 0 or index >= s.len:
+    return -1
+  return {t: s, index: index} byteAt ^int
+
+# `s.substr(pos, len)`: `len` characters from `pos`; a negative `pos` counts
+# from the end, a negative `len` drops that many from the end
+fn HxOverrides_substr({s: str, pos: int, len: int}) -> str:
+  var n = len
+  var p = pos
+  if n < 0:
+    if p != 0:
+      return ""
+    n = s.len + n
+  if p < 0:
+    p = s.len + p
+    if p < 0:
+      p = 0
+  if p >= s.len or n <= 0:
+    return ""
+  var hi = p + n
+  if hi > s.len:
+    hi = s.len
+  return {s: s, lo: p, hi: hi} strSlice
+
+fn HxOverrides_indexOf[T]({a: Seq[T], obj: T, i: int}) -> int:
+  var k = i
+  if k < 0:
+    k = k + a.len
+    if k < 0:
+      k = 0
+  for k < a.len:
+    if a[k] == obj:
+      return k
+    k += 1
+  return -1
+
+fn HxOverrides_lastIndexOf[T]({a: Seq[T], obj: T, i: int}) -> int:
+  var k = i
+  if k >= a.len:
+    k = a.len - 1
+  elif k < 0:
+    k = k + a.len
+  for k >= 0:
+    if a[k] == obj:
+      return k
+    k -= 1
+  return -1

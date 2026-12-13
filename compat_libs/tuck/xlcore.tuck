@@ -524,6 +524,64 @@ fn u64Float({a: int}) -> f64:
   let u = a ~u64
   return u ~f64
 
+# --- float remainder ------------------------------------------------------
+# `a % b` on floats, as C's fmod and Java's, C#'s, JavaScript's, Haxe's, D's
+# and Go's math.Mod give it: truncated, the sign of `a`, and exact. Tuck's
+# `%` takes integers only. Each step subtracts `b` scaled by a power of two,
+# `m`, from a remainder below `2m`, which a float does exactly.
+fn floatRem({a: f64, b: f64}) -> f64:
+  if b == 0.0 or a != a or b != b or a - a != 0.0:
+    return 0.0 /f 0.0
+  var x = a
+  if x < 0.0:
+    x = 0.0 - x
+  var y = b
+  if y < 0.0:
+    y = 0.0 - y
+  if y - y != 0.0 or x < y:
+    return a
+  var m = y
+  for m <= x /f 2.0:
+    m = m * 2.0
+  for m >= y:
+    if x >= m:
+      x = x - m
+    m = m /f 2.0
+  if a < 0.0:
+    return 0.0 - x
+  return x
+
+# Python's and Crystal's float `%`: floored, the sign of `b`.
+fn floatFloorMod({a: f64, b: f64}) -> f64:
+  let r = {a: a, b: b} floatRem
+  if r != 0.0 and (r < 0.0) != (b < 0.0):
+    return r + b
+  if r == 0.0 and b < 0.0:
+    return 0.0 * (0.0 - 1.0)
+  if r == 0.0:
+    return 0.0
+  return r
+
+# Python's float `//`, as CPython's float_divmod computes it: the quotient
+# of `a` less its floored remainder, then floored, so that it is exact.
+fn floatFloorDiv({a: f64, b: f64}) -> f64:
+  if b == 0.0:
+    return 0.0 /f 0.0
+  var r = {a: a, b: b} floatRem
+  var q = (a - r) /f b
+  if r != 0.0 and (b < 0.0) != (r < 0.0):
+    q = q - 1.0
+  if q == 0.0:
+    # a zero with the sign of a / b; a / b itself may be a zero
+    let neg = (a < 0.0 or (a == 0.0 and 1.0 /f a < 0.0)) != (b < 0.0)
+    if neg:
+      return 0.0 * (0.0 - 1.0)
+    return 0.0
+  var f = {x: q} f64Floor
+  if q - f > 0.5:
+    f = f + 1.0
+  return f
+
 # --- float layout (C#, Rust) ---------------------------------------------
 # Tuck's toStr gives the shortest round-trip digits; these lay them out as
 # another language does. `floatParts` reads them: the digits without
@@ -736,16 +794,27 @@ fn strReverse({s: str}) -> str:
     out = c + out
   return out
 
+# A float whose magnitude is 2^52 or more is already whole, and past 2^63 it
+# would not fit an int; a zero keeps its sign, as C's floor and ceil keep it.
+fn f64Whole({x: f64}) -> bool:
+  return x != x or x == 0.0 or x >= 4503599627370496.0 or x <= -4503599627370496.0
+
 fn f64Floor({x: f64}) -> f64:
+  if {x: x} f64Whole:
+    return x
   let t = (x ~int) ~f64
   if t > x:
     return t - 1.0
   return t
 
 fn f64Ceil({x: f64}) -> f64:
+  if {x: x} f64Whole:
+    return x
   let t = (x ~int) ~f64
   if t < x:
     return t + 1.0
+  if t == 0.0 and x < 0.0:
+    return 0.0 * (0.0 - 1.0)
   return t
 
 # `System.arraycopy`: `dst` with `n` elements of `src` from `sp` written at `dp`

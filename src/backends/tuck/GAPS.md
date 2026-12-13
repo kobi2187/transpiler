@@ -568,6 +568,7 @@ avoids it.
 | `int_overflow_traps.tuck` | `int` overflow | traps at run time; LANGUAGE-OVERVIEW §7 says `int` is unchecked (D6) | [tuck#246](https://github.com/kobi2187/tuck/issues/246) |
 | `interface_across_modules/` | an interface in one module, an object satisfying it in another, `import console` | refused: "finished library 'console' imports 'iface_variants', which is partial" (TK-PO03) | [tuck#247](https://github.com/kobi2187/tuck/issues/247) |
 | `pending_fnsig_nil.tuck` | a `pending` fn whose result is a `fnsig` value, called | checks and builds, then segfaults: the stub returns nil (SIGSEGV, exit 139) | [tuck#237](https://github.com/kobi2187/tuck/issues/237) |
+| `negative_literal_pattern.tuck` | `-1:`, a negative number as a `match` pattern | refused by the parser: "Unexpected pattern syntax: tkMinus"; the emitter writes such a switch as an if-chain | [tuck#249](https://github.com/kobi2187/tuck/issues/249) |
 
 One defect found earlier is fixed in Tuck since: a call inside an operator
 in a `push` payload (`xs.push {value: {s: a} f + b}`) now builds and runs.

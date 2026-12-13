@@ -1384,6 +1384,12 @@ proc mathCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType): 
     # Python's `math.floor` and `math.ceil` give an int
     if e.m.sourceLang == "python": return some(ex(e.asReceiver(f).code & " ~int", tInt, fUnary))
     return some(f)
+  of "fmod", "mod":
+    # C's fmod: Go's `math.Mod`, Python's `math.fmod`, D's `fmod`
+    if args.len != 2 or (lname == "mod" and e.m.sourceLang != "go"): return none(Ex)
+    let a = e.coerce(e.expr(args[0].argOf, tFloat), tFloat)
+    let b = e.coerce(e.expr(args[1].argOf, tFloat), tFloat)
+    return some(e.libCall("floatRem", @[a, b], tFloat))
   of "log2", "log10", "log1p":
     if args.len != 1: return none(Ex)
     e.useImport "math"
@@ -3220,6 +3226,10 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
         if x.typ.kind != tkInt: return e.stubCall("new" & typeName(ctorName(callee)),
                                                   none(Ex), args, stubRet,
                                                   "new " & ctorName(callee))
+        if built.kind == tkSeq and e.m.sourceLang in ["haxe", "typescript"] and
+           ctorName(callee).endsWith("Array") and ctorName(callee) != "Array":
+          # `new Uint8Array(n)`: a typed array is n zeros
+          return e.libCall("seqFilled", @[e.defaultValue(built.elem), x], built)
         discard x   # a capacity: Tuck sizes its lists itself
       elif args.len == 3 and built.kind == tkStr:
         let x = e.expr(args[0].argOf)
@@ -3568,6 +3578,9 @@ proc operands(e: Emitter, n: XLangNode, expected: TType): (Ex, Ex) =
   ## Both sides of an arithmetic operator. In Go a float constant beside an
   ## int is an int constant (`q*1e9`), so it is read with the other side's
   ## type; a literal has no effects, so reading it second changes nothing.
+  ## A text result says nothing of a side's type: `x.low + s` adds an int's
+  ## text, so each side is read as what it is.
+  let expected = if expected != nil and expected.kind == tkStr: nil else: expected
   if e.m.sourceLang == "go" and n.binaryLeft.kind == xnkFloatLit and
      n.binaryRight.kind != xnkFloatLit:
     let r = e.expr(n.binaryRight, expected)
@@ -3689,6 +3702,9 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
     if op in {opAdd, opConcat} and (l.typ.kind == tkStr or r.typ.kind == tkStr or op == opConcat):
       l = e.toStr(l)
       r = e.toStr(r)
+      # `"" + x`, a value's text (Haxe's `Std.string`, Java's idiom): the text alone
+      if l.code == "\"\"": return r
+      if r.code == "\"\"": return l
       return ex(e.asOperand(l, 1, false).code & " + " & e.asOperand(r, 1, true).code,
                 tStr, fBin, 1)
     let trueDiv = op == opDiv and e.m.sourceLang in ["python", "javascript",
@@ -3709,7 +3725,12 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       of opIntDiv: (" /i ", 2)
       else: ((if isF: " /f " else: " /i "), 2)
     if op == opIntDiv and isF:
-      return e.hole("floor division of floats", tFloat)
+      # Python's `//` on floats, floored
+      return e.libCall("floatFloorDiv", @[l, r], tFloat)
+    if op == opMod and isF:
+      # Tuck's `%` takes integers: C's fmod, or Python's floored one
+      let floored = e.m.sourceLang in ["python", "crystal", "ruby"]
+      return e.libCall(if floored: "floatFloorMod" else: "floatRem", @[l, r], tFloat)
     if t.kind == tkInt and op in {opIntDiv, opMod} and e.m.sourceLang in ["python", "crystal", "ruby"]:
       # floored, toward negative infinity: `-7 // 2` is -4, `-7 % 3` is 2
       return e.libCall(if op == opIntDiv: "intFloorDiv" else: "intFloorMod", @[l, r], tInt)
@@ -4603,6 +4624,10 @@ proc assign(e: Emitter, lhs, rhs: XLangNode) =
   if e.unwritable(target, lhs): return
   var v = e.coerce(e.expr(rhs, target.typ), target.typ)
   if v.form == fEmptyList: v.form = fAtom
+  if lhs.kind == xnkIndexExpr and e.m.sourceLang in ["haxe", "typescript"] and
+     target.typ.kind == tkInt and target.typ.name.len > 0:
+    # a store into a JavaScript typed array (`Uint8Array`) wraps to its width
+    v = e.wrapTo(v, target.typ)
   if lhs.kind == xnkIndexExpr and v.typ.kind == tkStr and v.form in {fAtom, fChain} and
      not v.code.startsWith("\""):
     # `xs[i] = ys[j]`, `xs[i] = t`: Tuck's Nim backend stores a str it reads
@@ -4766,7 +4791,8 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
 proc localDecl(e: Emitter, n: XLangNode) =
   if e.localClosure(n): return
   var declared = if n.declType.isSome: e.m.mapType(n.declType.get) else: nil
-  if declared.isNil and n.initializer.isNone and n.declName in e.declHints:
+  if (declared.isNil or not declared.isKnown) and n.initializer.isNone and
+     n.declName in e.declHints:
     declared = e.declHints[n.declName]
     e.declHints.del n.declName
   var v: Ex
@@ -5284,14 +5310,16 @@ proc appendBody(a, b: XLangNode): XLangNode =
 proc casePattern(e: Emitter, v: XLangNode, subjT: TType): Option[string] =
   ## A `match` arm pattern for a case label: an int or string literal, or an
   ## enum variant. Anything else needs an if-chain.
+  ## A negative number is not a Tuck pattern (tuck#249), so a label like
+  ## `-1` needs the if-chain too.
   case v.kind
-  of xnkIntLit: some(intLiteral(v.literalValue))
+  of xnkIntLit:
+    let lit = intLiteral(v.literalValue)
+    if lit.startsWith("-"): none(string) else: some(lit)
   of xnkStringLit: some(tuckString(v.literalValue))
-  of xnkCharLit: some(e.charLiteral(v.literalValue).code)
-  of xnkUnaryExpr:
-    if v.unaryOp == opNegate and v.unaryOperand.kind == xnkIntLit:
-      some("-" & intLiteral(v.unaryOperand.literalValue))
-    else: none(string)
+  of xnkCharLit:
+    let c = e.charLiteral(v.literalValue).code
+    if c.startsWith("-"): none(string) else: some(c)
   of xnkMemberAccessExpr, xnkIdentifier:
     let ti = e.m.userType(subjT)
     if ti.isNil or ti.kind != tyEnum: return none(string)
@@ -6081,8 +6109,15 @@ proc stmt(e: Emitter, n: XLangNode) =
   case n.kind
   of xnkBlockStmt:
     # a nested block (a lowered loop's init + loop): no scope of its own in
-    # Tuck, and every local already has a distinct name
+    # Tuck, and every local already has a distinct name. A name it declares
+    # that shadows an outer one (Haxe's inliner nests `var ret` in a block
+    # beside the caller's `ret`) means the outer one again after it; a new
+    # name stays visible, as a lowering may declare what follows reads.
+    e.pushScope()
     for s in n.blockBody: e.stmt(s)
+    let inner = e.scopes.pop()
+    for src, l in inner:
+      if e.lookup(src).isNone: e.scopes[^1][src] = l
   of xnkVarDecl, xnkLetDecl, xnkConstDecl: e.localDecl(n)
   of xnkAsgn: e.assign(n.asgnLeft, n.asgnRight)
   of xnkExternal_Destructure: e.destructure(n)
@@ -6153,15 +6188,23 @@ proc firstAssigned(stmts: seq[XLangNode], name: string): XLangNode =
   for s in stmts:
     var found: XLangNode = nil
     walkAll(s, proc(k: XLangNode) =
-      if found.isNil and k.kind == xnkAsgn and k.asgnLeft.kind == xnkIdentifier and
-         k.asgnLeft.identName == name: found = k.asgnRight)
+      if found.isNil and k.kind == xnkAsgn:
+        if k.asgnLeft.kind == xnkIdentifier and k.asgnLeft.identName == name:
+          found = k.asgnRight
+        elif k.asgnLeft.kind == xnkTupleExpr and k.asgnRight.kind == xnkTupleExpr and
+             k.asgnLeft.elements.len == k.asgnRight.elements.len:
+          # Python's `a, b = 7.5, -7.5`
+          for j, t in k.asgnLeft.elements:
+            if t.kind == xnkIdentifier and t.identName == name:
+              found = k.asgnRight.elements[j])
     if found != nil: return found
 
 proc emitStmts(e: Emitter, n: XLangNode) =
   if n.isNil: return
   if n.kind == xnkBlockStmt:
     for i, s in n.blockBody:
-      if s.kind in {xnkVarDecl, xnkLetDecl} and s.initializer.isNone and s.declType.isNone:
+      if s.kind in {xnkVarDecl, xnkLetDecl} and s.initializer.isNone and
+         (s.declType.isNone or not e.m.mapType(s.declType.get).isKnown):
         # declared bare, then assigned in each branch of what follows (a
         # Scala or Rust `val x = c match {...}`): typed by a literal it is given
         let v = firstAssigned(n.blockBody[i + 1 .. ^1], s.declName)

@@ -40,5 +40,9 @@ class HxProbe {
         }
         Sys.println("fib " + fib(10) + " total " + total + " " + xs.length);
         Sys.println(classify(-2) + " " + classify(0) + " " + classify(7));
+        // a float remainder: truncated, the sign of the left side
+        var a = 7.5;
+        var b = -7.5;
+        Sys.println((a % 2.0) + " " + (b % 2.0) + " " + (a % -2.0));
     }
 }

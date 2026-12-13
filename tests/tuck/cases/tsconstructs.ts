@@ -116,6 +116,15 @@ function main(): void {
     i += 2;
   } while (i < 7);
   console.log(i, findPair(10), 0.1 + 0.2, 1 / 3);
+  // typed arrays: n zeros, and a store wraps to the element's width
+  const bytes = new Uint8Array(4);
+  bytes[0] = 300;
+  bytes[1] = -1;
+  const words = new Int16Array(2);
+  words[0] = 40000;
+  const fs = new Float64Array(2);
+  fs[1] = 2.5;
+  console.log(bytes[0], bytes[1], bytes[2], bytes.length, words[0], fs[1]);
 }
 
 main();

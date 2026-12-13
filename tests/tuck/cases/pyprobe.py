@@ -2,6 +2,7 @@
 # dict iteration, truthiness, divmod, str methods, sorted/set, min/max,
 # classes with fields set in methods. expected/pyprobe.out is what Python
 # prints.
+import math
 from typing import Dict, List
 
 
@@ -71,6 +72,9 @@ def main() -> None:
         print(i, ch)
     print("-".join(str(d) for d in digits(1234, 10)))
     print(int("42") + 1, "ab" * 3, "racecar"[::-1])
+    # float `%` and `//` are floored; math.fmod truncates
+    a, b = 7.5, -7.5
+    print(a % 2.0, b % 2.0, a % -2.0, a // 2.0, b // 2.0, 1e300 // 3.0, math.fmod(b, 2.0))
 
 
 if __name__ == "__main__":

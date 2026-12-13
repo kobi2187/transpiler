@@ -136,7 +136,16 @@ Filled in at stage C, per language: the std calls left pending.
   inlined `(cast x) | 0`) as truncation, an abstract typed as the type it
   wraps, `static inline var` as a constant, a structure literal named after
   the typedef it matches, the typer's temporaries (all named `` ` ``) told
-  apart.
+  apart, `Std.string(x)` as `"" + x`. JavaScript's typed arrays
+  (`Uint8Array`, `Int16Array`, `Float64Array`, ..., for TypeScript too) are
+  Seqs whose elements keep their width: `new Uint8Array(n)` is n zeros and a
+  store wraps (a `Float32Array` store is not rounded to 32 bits).
+
+- **Every language**: a float `%` is `xlcore.floatRem`, exact as C's
+  `fmod` (Java's, C#'s, JavaScript's, Haxe's, D's and Go's `math.Mod`);
+  Python's and Crystal's float `%` and `//` are floored (`floatFloorMod`,
+  `floatFloorDiv`, as CPython computes them). Tuck's own `%` takes
+  integers only.
 
 - **D**: `writeln`/`write` (one printed concatenation) and std.conv's
   `to!T` (a cast) are the front end's; nothing else in the probes is

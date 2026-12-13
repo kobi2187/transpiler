@@ -59,19 +59,65 @@ class HaxeToXLang {
      *  `only`, that one file (REL) alone. A module the converter cannot
      *  finish is logged and counted (src/parsers/README.md); haxe_to_xlang.sh
      *  is the command line around this. */
-    public static function runAll(outDir:String, root:String, ?only:String) {
+    /** Converts every module under `root`. With `withStd`, also the modules
+        of Haxe's own standard library the program uses (`haxe.io.Bytes`),
+        which are Haxe code too, except the target's externs (`js.*`): they
+        are written beside the others, by module path. **/
+    public static function runAll(outDir:String, root:String, ?only:String, ?withStd:Bool) {
         Context.onAfterTyping(function(types:Array<ModuleType>) {
             var full = haxe.io.Path.addTrailingSlash(sys.FileSystem.fullPath(root));
+            var stdRoot:Null<String> = null;
+            if (withStd == true)
+                for (cp in Context.getClassPath()) {
+                    var p = cp == "" || !sys.FileSystem.exists(cp) ? null : sys.FileSystem.fullPath(cp);
+                    if (p != null && sys.FileSystem.exists(p + "/haxe/io/Bytes.hx") && sys.FileSystem.exists(p + "/StdTypes.hx"))
+                        stdRoot = haxe.io.Path.addTrailingSlash(p);
+                }
             function relOf(file:String):Null<String> {
                 var f = sys.FileSystem.fullPath(file);
-                if (f == null || !StringTools.startsWith(f, full)) return null;
+                if (f == null) return null;
+                if (stdRoot != null && StringTools.startsWith(f, stdRoot)) {
+                    var rel = f.substr(stdRoot.length);
+                    var top = rel.split("/")[0];
+                    // the target's externs, and the compiler's own (macro) API;
+                    // but a target's own std (`js/_std/haxe/io/Bytes.hx`) is Haxe code
+                    if (["js", "cpp", "cs", "java", "jvm", "hl", "lua", "neko", "php", "python", "flash", "eval", "sys"].indexOf(top) >= 0
+                        && rel.split("/")[1] != "_std")
+                        return null;
+                    if (top == "haxe" && rel.split("/")[1] == "macro") return null;
+                    // JavaScript glue, untyped: haxecompat has its functions
+                    if (rel == "js/_std/HxOverrides.hx") return null;
+                    return only == null ? "std/" + rel : null;
+                }
+                if (!StringTools.startsWith(f, full)) return null;
                 var rel = f.substr(full.length);
                 for (part in rel.split("/").slice(0, -1))
                     if (StringTools.startsWith(part, ".") || SKIPPED_DIRS.indexOf(part) >= 0) return null;
                 return only == null || rel == only ? rel : null;
             }
             var failures = new Map<String, String>();
+            stdExterns = stdRoot;
             var mods = convertModules(types, null, f -> relOf(f) != null, failures);
+            stdExterns = null;
+            if (stdRoot != null) {
+                // only the std modules the program reaches through its imports
+                var isStd = new Map<String, Bool>();
+                for (t in types) {
+                    var mf = moduleOf(t);
+                    var f = sys.FileSystem.exists(mf.file) ? sys.FileSystem.fullPath(mf.file) : null;
+                    if (f != null && StringTools.startsWith(f, stdRoot)) isStd.set(mf.module, true);
+                }
+                var reached = new Map<String, Bool>();
+                var work = [for (m in mods.keys()) if (!isStd.exists(m)) m];
+                while (work.length > 0) {
+                    var m = work.pop();
+                    if (reached.exists(m) || !mods.exists(m)) continue;
+                    reached.set(m, true);
+                    for (d in (mods.get(m).moduleDecls : Array<Dynamic>))
+                        if (d.kind == "xnkImport") work.push(d.importPath);
+                }
+                for (m in [for (k in mods.keys()) k]) if (!reached.exists(m)) mods.remove(m);
+            }
             var relOfModule = new Map<String, String>();
             for (t in types) {
                 var mf = moduleOf(t);
@@ -111,6 +157,8 @@ class HaxeToXLang {
         return {module: b.module, file: Context.getPosInfos(b.pos).file};
     }
 
+    static var stdExterns:Null<String> = null;
+
     static function convertModules(types:Array<ModuleType>, ?wantModule:String->Bool, ?wantFile:String->Bool,
                                    ?failures:Map<String, String>):Map<String, Dynamic> {
         var byModule = new Map<String, Array<ModuleType>>();
@@ -132,6 +180,13 @@ class HaxeToXLang {
         for (t in types) {
             var mf = moduleOf(t);
             if (wantModule != null && !wantModule(mf.module)) continue;
+            // an extern of Haxe's std (`Math`, `Array` on JavaScript) has no
+            // Haxe body: each backend maps it itself
+            if (stdExterns != null && StringTools.startsWith(sys.FileSystem.fullPath(mf.file), stdExterns))
+                switch (t) {
+                    case TClassDecl(c) if (c.get().isExtern): continue;
+                    default:
+                }
             if (wantFile != null && !wantFile(mf.file)) continue;
             if (!byModule.exists(mf.module)) byModule.set(mf.module, []);
             byModule.get(mf.module).push(t);
@@ -213,10 +268,32 @@ class HaxeToXLang {
         // the typer's own temporaries (`for` over an array, inlined calls)
         // are all named "`": each one is a distinct variable
         // (numbered per module: the typer's ids move with everything it read)
-        if (v.name.length > 0 && v.name.charAt(0) != "`") return v.name;
-        if (!temps.exists(v.id)) temps.set(v.id, "hx" + (Lambda.count(temps) + 1));
-        return temps.get(v.id);
+        // an abstract's methods take its underlying value as a parameter named
+        // `this`, which every target language reads as a receiver instead
+        // Two variables of one fn may share a name (the inliner puts a
+        // callee's `b` beside the caller's): the second is `b2`, by its id
+        if (v.name.length == 0 || v.name.charAt(0) == "`") {
+            if (!temps.exists(v.id)) temps.set(v.id, "hx" + (Lambda.count(temps) + 1));
+            return temps.get(v.id);
+        }
+        if (fnLocals.exists(v.id)) return fnLocals.get(v.id);
+        var base = v.name == "this" ? "thisValue" : v.name;
+        var name = base;
+        var n = 2;
+        while (fnNames.exists(name)) name = base + (n++);
+        fnNames.set(name, true);
+        fnLocals.set(v.id, name);
+        return name;
     }
+
+    /** Each fn's locals are named afresh. **/
+    static function newFn() {
+        fnLocals = new Map();
+        fnNames = new Map();
+    }
+
+    static var fnLocals:Map<Int, String> = new Map();
+    static var fnNames:Map<String, Bool> = new Map();
 
     static function typeOf(t:Type):Dynamic {
         switch (t) {
@@ -308,6 +385,7 @@ class HaxeToXLang {
     }
 
     static function method(cf:ClassField, isStatic:Bool, isInterface:Bool):Dynamic {
+        newFn();
         var e = cf.expr();
         var ps:Array<Dynamic> = [];
         var rt:Dynamic = named("void");
@@ -362,6 +440,7 @@ class HaxeToXLang {
 
     /** `new(...)`: a `super(...)` in it is its base call. */
     static function constructor(cf:ClassField):Dynamic {
+        newFn();
         var ps:Array<Dynamic> = [];
         var inits:Array<Dynamic> = [];
         var body:Array<Dynamic> = [];
@@ -658,7 +737,7 @@ class HaxeToXLang {
             case TConst(c):
                 return switch (c) {
                     case TInt(i): intLit(Std.string(i));
-                    case TFloat(s): {kind: "xnkFloatLit", literalValue: s.indexOf(".") >= 0 || s.indexOf("e") >= 0 ? s : s + ".0"};
+                    case TFloat(s): {kind: "xnkFloatLit", literalValue: s.indexOf(".") >= 0 || s.toLowerCase().indexOf("e") >= 0 ? s : s + ".0"};
                     case TString(s): strLit(s);
                     case TBool(b): {kind: "xnkBoolLit", boolValue: b};
                     case TNull: {kind: "xnkNilLit"};
@@ -752,6 +831,8 @@ class HaxeToXLang {
                 var cn = c.get().name;
                 var fn = cf.get().name;
                 if (cn == "Std" && fn == "int" && xs.length == 1) return toInt(xs[0]);
+                // `Std.string(x)` is what `"" + x` gives
+                if (cn == "Std" && fn == "string" && xs.length == 1) return binary("add", strLit(""), xs[0]);
                 if (cn == "Sys" && (fn == "println" || fn == "print")) return call(ident(fn == "println" ? "println" : "print"), xs);
                 if (cn == "Log" && fn == "trace") {
                     // `trace(x)`: "File.hx:line: x"

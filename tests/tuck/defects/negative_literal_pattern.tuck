@@ -1,0 +1,20 @@
+# Tuck defect: a negative number is not accepted as a `match` pattern
+#
+# Expected: `-1:` is a literal pattern, as `1:` is (an int subject can be negative)
+# Actual:   the parser stops: "Unexpected pattern syntax: tkMinus"
+# Met:      switch labels like `case -1:` (Heaps' hxsl.Splitter, Java, C#, Go); the
+#           emitter writes such a switch as an if-chain instead
+#
+# reproduces: check-refuses
+
+fn sign({n: int}) -> int:
+  match n:
+    -1:
+      return 0
+    1:
+      return 2
+    _:
+      return 1
+
+fn main() -> int:
+  return {n: -1} sign

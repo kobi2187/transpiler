@@ -28,7 +28,18 @@ The macro can be called directly too:
 ```sh
 haxe -cp . -cp src/parsers/haxe --main Main --no-output --macro "HaxeToXLang.run('Main')"
 haxe -cp src ... --no-output --macro "HaxeToXLang.runAll('out', 'src')"
+haxe -cp src ... --no-output --macro "HaxeToXLang.runAll('out', 'src', null, true)"
 ```
+
+The fourth argument of `runAll` also converts the modules of Haxe's own
+standard library that the program's modules reach through their imports
+(`haxe.Int64`, `StringTools`): they are Haxe code, written beside the
+others by module path (`out/haxe/Int64.xljs`). Left out are the target's
+externs (`js.lib.*`), the macro API, extern classes, and `HxOverrides`, the
+JavaScript target's glue, whose functions `haxecompat.tuck` has. A target's
+own implementation (`js/_std/haxe/io/Bytes.hx`) is converted, but on the
+JavaScript target `Bytes` is a view onto a shared `ArrayBuffer` (aliasing,
+GAPS.md 1), so it does not translate exactly yet.
 
 ## What the typed AST is turned into
 
@@ -43,6 +54,10 @@ haxe -cp src ... --no-output --macro "HaxeToXLang.runAll('out', 'src')"
 - `return switch ...` and `return if ...`: each arm returns.
 - The typer's temporaries (all named `` ` ``) are numbered per module
   (`hx1`, `hx2`, ...).
+- Two variables of one fn with one name (the inliner puts a callee's `b`
+  beside the caller's) are told apart by the typer's id: `b`, `b2`. An
+  abstract's underlying value, a parameter named `this`, is `thisValue`.
+- `Std.string(x)` is `"" + x`; `Std.int(x)` truncates.
 - A structure literal takes the name of the typedef it matches.
 - `Std.int(x)`, and the JS target's inlined `(cast x) | 0`, is truncation;
   `/` is true division; `Sys.println` and `trace` print.

@@ -12,6 +12,8 @@ import str
 # transpiler writes these modules beside this file)
 import haxecompat
 
+const hxConstructsTiny = 1.0E-3
+
 type Token:
   | Num({v: int})
   | Op({sym: str})
@@ -124,3 +126,4 @@ fn main() [io]:
   for t < 10:
     t += 3
   {text: t.toStr} printLine
+  {text: "" + {x: 1.0E-3 * 2.0} hxFloatStr + " " + ("" + 3.toStr) + " " + ("" + {x: 2.5} hxFloatStr)} printLine

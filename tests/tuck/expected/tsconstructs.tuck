@@ -4,6 +4,7 @@
 # Not translated, or translated approximately:
 #   - a write to `Base.made`, which is no place in Tuck, left out
 
+import bits
 import console
 import seq
 import str
@@ -170,6 +171,15 @@ fn main() [io]:
     doFirst = false
     i += 2
   {text: i.toStr + " " + {limit: 10} findPair + " " + {x: 0.1 + 0.2} jsNumStr + " " + {x: 1.0 /f 3.0} jsNumStr} printLine
+  var bytes = {value: 0, count: 4} seqFilled
+  bytes[0] = {a: 300, b: 255} andInt
+  bytes[1] = {a: -1, b: 255} andInt
+  var words = {value: 0, count: 2} seqFilled
+  let tmp7 = {a: 40000 + 32768, b: 65535} andInt
+  words[0] = tmp7 - 32768
+  var fs = {value: 0.0, count: 2} seqFilled
+  fs[1] = 2.5
+  {text: bytes[0].toStr + " " + bytes[1].toStr + " " + bytes[2].toStr + " " + bytes.len.toStr + " " + words[0].toStr + " " + {x: fs[1]} jsNumStr} printLine
 
 fn firstInt({xs: Seq[int], fallback: int}) -> int:
   return if xs.len > 0: xs[0] else: fallback

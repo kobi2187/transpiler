@@ -370,6 +370,19 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
     return named(m.types[name].name)
   if short in SeqNames:
     return seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+  if m.sourceLang in ["haxe", "typescript"]:
+    # JavaScript's typed arrays: a Seq whose int elements keep their width, so
+    # that a store wraps (a Float32Array's elements are f64 here: rounding a
+    # store to 32 bits is not translated)
+    case short
+    of "Uint8Array": return seqOf(goIntType("uint8"))
+    of "Int8Array": return seqOf(goIntType("int8"))
+    of "Uint16Array": return seqOf(goIntType("uint16"))
+    of "Int16Array": return seqOf(goIntType("int16"))
+    of "Uint32Array": return seqOf(goIntType("uint32"))
+    of "Int32Array": return seqOf(goIntType("int32"))
+    of "Float32Array", "Float64Array": return seqOf(tFloat)
+    else: discard
   if short in StackNames and m.sourceLang == "java":
     result = seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
     result.name = "stack"
