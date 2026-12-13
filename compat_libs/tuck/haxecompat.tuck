@@ -440,3 +440,54 @@ fn StringTools_isEof({c: int}) -> bool:
 # the code at `index` as Haxe's std reads it (UTF-8 here: a byte)
 fn StringTools_utf16CodePointAt({s: str, index: int}) -> int:
   return {s: s, index: index} HxOverrides_cca
+
+# --- haxe.ds.List -----------------------------------------------------------
+# neutral_std's extern List: a Seq (a value: the nodes Haxe's chains cannot be
+# stored without references). `first`, `last` and `pop` are the emitter's.
+
+#: mutates
+fn HxList_add[T]({recv: Seq[T], item: T}) -> Seq[T]:
+  return recv.push {value: item}
+
+# at the front
+#: mutates
+fn HxList_push[T]({recv: Seq[T], item: T}) -> Seq[T]:
+  var out: Seq[T] = [item]
+  for x in recv:
+    out = out.push {value: x}
+  return out
+
+fn HxList_isEmpty[T]({recv: Seq[T]}) -> bool:
+  return recv.len == 0
+
+#: mutates
+fn HxList_clear[T]({recv: Seq[T]}) -> Seq[T]:
+  var out: Seq[T] = []
+  return out
+
+# the first element equal to `v` taken out
+#: mutates
+fn HxList_remove[T]({recv: Seq[T], v: T}) -> Seq[T]:
+  var out: Seq[T] = []
+  var gone = false
+  for x in recv:
+    if not gone and x == v:
+      gone = true
+    else:
+      out = out.push {value: x}
+  return out
+
+fn HxList_iterator[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv
+
+# --- Array ------------------------------------------------------------------
+# What of Haxe's Array the emitter's own list operations do not cover (a
+# haxe.ds.List reaches these too).
+
+# the elements' texts between `sep`s
+fn Array_join[T]({recv: Seq[T], sep: str}) -> str:
+  var parts: Seq[str] = []
+  for x in recv:
+    let t = {value: x} toStr
+    parts = parts.push {value: t}
+  return {parts: parts, sep: sep} joinStr

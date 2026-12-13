@@ -371,6 +371,11 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if name in m.types and m.types[name].genericParams.len == 0:
     # the file's own type, even one named like a library's (`enum List`)
     return named(m.types[name].name)
+  if m.sourceLang == "haxe" and short == "List":
+    # haxe.ds.List: a Seq marked `hxlist` (haxecompat's `HxList_*`)
+    result = seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
+    result.name = "hxlist"
+    return
   if short in SeqNames:
     return seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)
   if m.sourceLang in ["haxe", "typescript"]:

@@ -896,7 +896,8 @@ class HaxeToXLang {
                 return call(typeOf(e.t), [], true);
             case TNew(c, params, args):
                 var ct = c.get();
-                var t = ct.name == "Array" ? generic("Array", [for (p in params) typeOf(p)]) : named(ct.name);
+                var t = (ct.name == "Array" || (ct.name == "List" && ct.pack.join(".") == "haxe.ds"))
+                    ? generic(ct.name, [for (p in params) typeOf(p)]) : named(ct.name);
                 return call(t, [for (a in args) expr(a)], true);
             case TFunction(f):
                 return {kind: "xnkLambdaExpr", lambdaParams: params(f), lambdaReturnType: typeOf(f.t),

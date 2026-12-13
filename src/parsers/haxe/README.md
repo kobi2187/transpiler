@@ -52,7 +52,9 @@ whatever its target:
 
 - Externs, with their Tuck in `haxecompat.tuck`: `haxe.io.Bytes` (the eval
   target's API; a `Seq[int]` of 0..255 in Tuck, `Bytes_*`), the maps
-  (`StringMap`, `IntMap`, `ObjectMap`; a Tuck `Map`, `HxMap_*`), `Std`,
+  (`StringMap`, `IntMap`, `ObjectMap`; a Tuck `Map`, `HxMap_*`),
+  `haxe.ds.List` (a Tuck `Seq`, `HxList_*`; its `first`, `last` and `pop`
+  are the emitter's), `EReg` (no Tuck regular expressions: pending), `Std`,
   `StringTools` (`StringTools_*`) and `haxe.io.FPHelper` (`FPHelper_*`).
   On js, `Bytes` also has the `b` view a js program reads under
   `@:privateAccess`; the converter reads it as the bytes themselves.
@@ -97,7 +99,7 @@ bytes, GAPS.md 10).
 
 What Tuck handles differently (`Dynamic`, references, exceptions) is in
 `src/backends/tuck/GAPS.md`. The harness cases are
-`tests/tuck/cases/HxProbe.hx`, `HxConstructs.hx`, `HxBytes.hx`, `HxMaps.hx`
-and `HxStr.hx`, and the project `tests/tuck/projects/hxproject` (haxe.io
+`tests/tuck/cases/HxProbe.hx`, `HxConstructs.hx`, `HxBytes.hx`, `HxMaps.hx`,
+`HxList.hx` and `HxStr.hx`, and the project `tests/tuck/projects/hxproject` (haxe.io
 readers and writers converted from neutral_std). The front end was
 tried on Heaps (542 modules, see `src/parsers/STATUS.md`).

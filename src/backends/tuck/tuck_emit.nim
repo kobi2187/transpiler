@@ -598,6 +598,8 @@ proc kindNames(lang: string, t: TType): seq[string] =
   of "haxe":
     # haxe.io.Bytes is a Seq[u8] marked `bytes` (haxecompat's `Bytes_*`)
     if t.kind == tkSeq and t.name == "bytes": @["Bytes"]
+    elif t.kind == tkSeq and t.name == "hxlist": @["HxList", "Array"]
+    elif t.kind == tkSeq: @["Array"]
     elif t.kind == tkStr: @["String"]
     elif t.kind == tkMap: @["HxMap"]   # Map, StringMap, IntMap: haxecompat's `HxMap_*`
     else: @[]
@@ -2409,6 +2411,25 @@ const JvMutators = ["set", "pop", "poll", "pollFirst", "pollLast", "removeFirst"
 
 proc isSetType(t: TType): bool = t.kind == tkSeq and t.name in ["set", "sortedset"]
 
+proc hxListEnd(e: Emitter, base: XLangNode, recv: Ex, name: string): Ex =
+  ## A haxe.ds.List's `first`, `last` or `pop` (which also takes the first
+  ## out): the element, the zero of its type when the list is empty (Haxe's
+  ## is null, GAPS.md 3).
+  let el = recv.typ.elem
+  let r = e.hoist(recv)
+  let v = e.temp("item")
+  let at = if name == "last": r.code & ".len - 1" else: "0"
+  e.pre.add "var " & v & ": " & $concrete(el) & " = " & e.asPayload(e.defaultValue(el)).code
+  e.preBlock("if " & r.code & ".len > 0:", @[v & " = " & r.code & "[" & at & "]"])
+  if name == "pop":
+    let rest = e.libCall("seqSlice", @[r, ex("1", tInt), ex(r.code & ".len", tInt, fChain)], recv.typ)
+    e.flush()
+    e.line "if " & r.code & ".len > 0:"
+    e.ind += 2
+    discard e.storeBack(base, rest, true)
+    e.ind -= 2
+  ex(v, el)
+
 proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
               args: seq[XLangNode], isStmt: bool): Option[Ex] =
   ## What of a Java receiver's methods is language rather than library (the
@@ -3453,6 +3474,9 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if e.m.sourceLang == "haxe" and recv.typ.kind == tkMap and name == "get" and args.len == 1:
       # a key's value, the zero of its type when absent (Haxe's is null)
       return e.mapRead(recv, args[0].argOf, "mapGet", recv.typ.elem)
+    if e.m.sourceLang == "haxe" and recv.typ.kind == tkSeq and recv.typ.name == "hxlist" and
+       args.len == 0 and name in ["first", "last", "pop"]:
+      return e.hxListEnd(base, recv, name)
     let s = e.strMethod(recv, name, args)
     if s.isSome: return s.get
     let q = e.seqMethod(base, recv, name, args)
@@ -5067,8 +5091,11 @@ proc exprStmt(e: Emitter, n: XLangNode) =
        c.memberExpr.kind != xnkCallExpr:
       let saved = e.mark
       let recv = e.expr(c.memberExpr)
-      if recv.typ.kind != tkSeq or recv.typ.name in ["set", "sortedset"]:
-        e.rewind saved   # not a list: the call below reads the receiver again
+      if recv.typ.kind != tkSeq or recv.typ.name in ["set", "sortedset"] or
+         (recv.typ.name == "hxlist" and c.memberName == "push"):
+        # not a list (a haxe.ds.List's `push` adds at the start): the call
+        # below reads the receiver again
+        e.rewind saved
       else:
         e.useImport "seq"
         let v = e.pushValue(e.coerce(e.expr(n.args[0].argOf, recv.typ.elem), recv.typ.elem))
