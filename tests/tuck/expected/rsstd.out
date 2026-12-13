@@ -8,4 +8,5 @@ aef abc
 true Some(2) None
 2 -3 -1 1024
 true false Some(7)
+-3 -2 1 5 0
 exit=0

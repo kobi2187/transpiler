@@ -134,6 +134,13 @@ skipped() { echo -e "  ${YELLOW}SKIP${NC} $1"; skip=$((skip + 1)); }
 
 # --- tools -------------------------------------------------------------------
 
+# The translation builds against Tuck's project stdlib (`--stdlib:stdlib-project`,
+# tuck/stdlib-project/modules), which shadows std/ and adds what std/ lacks
+# (math's fmod, floor, the float <-> bits casts). TUCK_STDLIB= (empty) builds
+# against std/ instead.
+TUCK_STDLIB="${TUCK_STDLIB-stdlib-project}"
+STDLIB_FLAG=()
+[ -n "$TUCK_STDLIB" ] && STDLIB_FLAG=("--stdlib:$TUCK_STDLIB")
 TUCK="${TUCK:-}"
 if [ -z "$TUCK" ]; then
   if command -v tuck >/dev/null 2>&1; then TUCK="$(command -v tuck)"
@@ -462,7 +469,7 @@ run_case() {
   # `tuck ch` gives while a gap Tuck refuses is open (GAPS.md): a ratchet
   # like .gap, GAP while the refusal is exactly that, failing once it checks.
   local refused="$EXPECTED/$name.refused"
-  if (cd "$dir" && "$TUCK" ch "$name.tuck") > "$dir/check.log" 2>&1; then
+  if (cd "$dir" && "$TUCK" ch "$name.tuck" "${STDLIB_FLAG[@]}") > "$dir/check.log" 2>&1; then
     if [ -f "$refused" ]; then
       bad "tuck ch passes, and the refusal is gone: remove expected/$name.refused"; return
     fi
@@ -480,7 +487,7 @@ run_case() {
   fi
 
   # 3. build
-  if (cd "$dir" && "$TUCK" b "$name.tuck") > "$dir/build.log" 2>&1 && [ -x "$dir/$name" ]; then
+  if (cd "$dir" && "$TUCK" b "$name.tuck" "${STDLIB_FLAG[@]}") > "$dir/build.log" 2>&1 && [ -x "$dir/$name" ]; then
     ok "tuck b"
   else
     bad "tuck b"; tail -20 "$dir/build.log" | sed 's/^/       /'; return
@@ -626,9 +633,9 @@ defect_case() {
   fi
   local how; how="$(sed -n 's/^# reproduces: //p' "$src")"
   local shows=0 got
-  if ! (cd "$d" && "$TUCK" ch "$name.tuck") > "$d/ch.log" 2>&1; then
+  if ! (cd "$d" && "$TUCK" ch "$name.tuck" "${STDLIB_FLAG[@]}") > "$d/ch.log" 2>&1; then
     if grep -q 'unhandled exception\|AssertionDefect' "$d/ch.log"; then got=check-crash; else got=check-refuses; fi
-  elif ! (cd "$d" && "$TUCK" b "$name.tuck") > "$d/b.log" 2>&1 || [ ! -x "$d/$name" ]; then
+  elif ! (cd "$d" && "$TUCK" b "$name.tuck" "${STDLIB_FLAG[@]}") > "$d/b.log" 2>&1 || [ ! -x "$d/$name" ]; then
     got=check-accepts-build-fails
   elif ! (cd "$d" && "./$name") > "$d/run.log" 2>&1 && grep -q 'SIGSEGV\|Segmentation' "$d/run.log"; then
     got=run-crashes
@@ -708,14 +715,14 @@ project_case() {
   for m in "$d"/out/*.tuck; do
     case "$(basename "$m")" in *compat.tuck|xlcore.tuck) continue ;; esac
     grep -q '^fn main(' "$m" && main="$m"
-    if ! (cd "$d/out" && "$TUCK" ch "$(basename "$m")") > "$d/check.log" 2>&1; then
+    if ! (cd "$d/out" && "$TUCK" ch "$(basename "$m")" "${STDLIB_FLAG[@]}") > "$d/check.log" 2>&1; then
       failed=1; bad "tuck ch $(basename "$m")"; head -5 "$d/check.log" | sed 's/^/       /'
     fi
   done
   [ $failed -eq 0 ] && ok "tuck ch: every module"
   [ -n "$main" ] || { bad "no module holds fn main"; return; }
   local mn; mn="$(basename "${main%.tuck}")"
-  if (cd "$d/out" && "$TUCK" b "$mn.tuck") > "$d/build.log" 2>&1 && [ -x "$d/out/$mn" ]; then ok "tuck b"
+  if (cd "$d/out" && "$TUCK" b "$mn.tuck" "${STDLIB_FLAG[@]}") > "$d/build.log" 2>&1 && [ -x "$d/out/$mn" ]; then ok "tuck b"
   else bad "tuck b"; tail -10 "$d/build.log" | sed 's/^/       /'; return; fi
   (cd "$d/out" && "./$mn" > "$d/run.out" 2> "$d/run.err"; echo "exit=$?" >> "$d/run.out")
   if diff -u "$p/expected.out" "$d/run.out" > "$d/run.diff"; then ok "runs: $name/expected.out"

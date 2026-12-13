@@ -1408,6 +1408,28 @@ proc mathCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType): 
     let la = e.hoist(ex("{value: " & a.code & "} ln", tFloat, fCall))
     let lb = e.hoist(ex("{value: " & b.code & "} ln", tFloat, fCall))
     return some(ex(la.code & " /f " & lb.code, tFloat, fBin, 2))
+  of "trunc", "truncate", "exp", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+     "cbrt", "round":
+    # std.math's, libm's. `round` only where it is C's (a half away from
+    # zero): Java's, JavaScript's, C#'s and Python's differ, and have their own
+    if args.len != 1: return none(Ex)
+    if lname == "round" and e.m.sourceLang notin ["go", "rust", "d", "nim", "c", "cpp"]:
+      return none(Ex)
+    e.useImport "math"
+    let a = e.asPayload(e.coerce(e.expr(args[0].argOf, tFloat), tFloat))
+    let fname = if lname == "truncate": "trunc" else: lname
+    let r = ex("{value: " & a.code & "} " & fname, tFloat, fCall)
+    # Python's `math.trunc` gives an int, as its floor and ceil do
+    if lname == "trunc" and e.m.sourceLang == "python": return some(ex(e.asReceiver(r).code & " ~int", tInt, fUnary))
+    return some(r)
+  of "atan2", "hypot":
+    if args.len != 2: return none(Ex)
+    e.useImport "math"
+    let a = e.asPayload(e.coerce(e.expr(args[0].argOf, tFloat), tFloat))
+    let b = e.asPayload(e.coerce(e.expr(args[1].argOf, tFloat), tFloat))
+    let fields = if lname == "atan2": ("y", "x") else: ("x", "y")
+    return some(ex("{" & fields[0] & ": " & a.code & ", " & fields[1] & ": " & b.code & "} " & lname,
+                   tFloat, fCall))
   of "sqrt", "sin", "cos", "ln":
     if args.len != 1: return none(Ex)
     e.useImport "math"
@@ -2992,11 +3014,16 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
     else: discard
   of tkFloat:
     case name
-    of "sqrt", "sin", "cos", "ln", "abs", "floor", "ceil", "round", "trunc":
+    of "sqrt", "sin", "cos", "ln", "abs", "floor", "ceil", "round", "trunc", "exp", "tan",
+       "asin", "acos", "atan", "sinh", "cosh", "tanh", "cbrt", "log2", "log10":
       if args.len == 0:
         let m = e.mathCall(if name == "ln": "log" else: name,
                            @[XLangNode(kind: xnkArgument, argValue: base)], tFloat)
         if m.isSome: return m
+    of "atan2", "hypot":
+      # Rust's `y.atan2(x)`, `x.hypot(y)`
+      if args.len == 1:
+        return e.mathCall(name, @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tFloat)
     of "powi", "powf":
       if args.len == 1:
         return e.mathCall("pow", @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tFloat)

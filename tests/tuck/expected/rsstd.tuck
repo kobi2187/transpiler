@@ -2,6 +2,7 @@
 # Source language: rust
 
 import console
+import math
 import seq
 import str
 import sys
@@ -112,3 +113,10 @@ fn main() [io]:
   if tmp18.ok:
     debug7 = "Some(" + tmp18.value.toStr + ")"
   {text: tmp16.toStr + " " + tmp17.toStr + " " + debug7} printLine
+  let x2 = -2.5
+  let tmp19 = {value: x2} round
+  let tmp20 = {value: x2} trunc
+  let tmp21 = {value: 0.0} exp
+  let tmp22 = {x: 3.0, y: 4.0} hypot
+  let tmp23 = {y: 0.0, x: 1.0} atan2
+  {text: {x: tmp19} rsFloatStr + " " + {x: tmp20} rsFloatStr + " " + {x: tmp21} rsFloatStr + " " + {x: tmp22} rsFloatStr + " " + {x: tmp23} rsFloatStr} printLine

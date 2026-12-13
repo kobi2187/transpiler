@@ -17,4 +17,5 @@ func main() {
 	z := 0.0
 	fmt.Println(neg(z), z*-1, -0.0, neg(math.Inf(1)))
 	fmt.Println(math.Mod(7.5, 2), math.Mod(-7.5, 2), math.Mod(1e300, 3))
+	fmt.Println(math.Round(-2.5), math.Trunc(-2.5), math.Exp(0), math.Hypot(3, 4), math.Atan2(0, 1), math.Cbrt(8))
 }

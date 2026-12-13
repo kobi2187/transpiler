@@ -141,11 +141,14 @@ Filled in at stage C, per language: the std calls left pending.
   Seqs whose elements keep their width: `new Uint8Array(n)` is n zeros and a
   store wraps (a `Float32Array` store is not rounded to 32 bits).
 
-- **Every language**: a float `%` is `xlcore.floatRem`, exact as C's
-  `fmod` (Java's, C#'s, JavaScript's, Haxe's, D's and Go's `math.Mod`);
+- **Every language**: a float `%` is `xlcore.floatRem`, std.math's
+  `fmod` (Tuck's project stdlib, `--stdlib:stdlib-project`), exact as C's
+  (Java's, C#'s, JavaScript's, Haxe's, D's and Go's `math.Mod`);
   Python's and Crystal's float `%` and `//` are floored (`floatFloorMod`,
   `floatFloorDiv`, as CPython computes them). Tuck's own `%` takes
-  integers only.
+  integers only. libm's `trunc`, `exp`, `tan`, the inverse and hyperbolic
+  trig fns, `atan2`, `hypot` and `cbrt` (and `round` where a half rounds
+  away from zero: Go, Rust, D, Nim) are std.math's too.
 
 - **D**: `writeln`/`write` (one printed concatenation) and std.conv's
   `to!T` (a cast) are the front end's; nothing else in the probes is

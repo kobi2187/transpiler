@@ -17,8 +17,13 @@ effects, `discard`, immutable parameters, initialised variables.
 transpiler prog.xljs --target-lang:tuck            # transpiler_output/prog.tuck
 transpiler prog.xljs --target-lang:tuck --stdout   # print it
 transpiler prog.xljs --target-lang:tuck --xlang    # also write the lowered tree
-tuck ch prog.tuck && tuck b prog.tuck && ./prog
+tuck ch prog.tuck --stdlib:stdlib-project && tuck b prog.tuck --stdlib:stdlib-project && ./prog
 ```
+
+The output is built against Tuck's project stdlib (`--stdlib:stdlib-project`,
+`tuck/stdlib-project/modules`), which shadows `std/` and adds what `std/`
+lacks; the compat modules use its `math` (libm's `fmod`, `floor`, ...). The
+test harness passes the flag itself (`TUCK_STDLIB=` builds against `std/`).
 
 `--target-lang` needs the `:` (or `=`) form: `-t tuck` with a space does not
 parse.
