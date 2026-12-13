@@ -54,7 +54,9 @@ whatever its target:
   target's API; a `Seq[int]` of 0..255 in Tuck, `Bytes_*`), the maps
   (`StringMap`, `IntMap`, `ObjectMap`; a Tuck `Map`, `HxMap_*`),
   `haxe.ds.List` (a Tuck `Seq`, `HxList_*`; its `first`, `last` and `pop`
-  are the emitter's), `EReg` (no Tuck regular expressions: pending), `Std`,
+  are the emitter's), `EReg` (no Tuck regular expressions: pending),
+  `haxe.Timer` (`stamp` is `Timer_stamp`, Tuck's monotonic clock; a timer
+  that runs a fn later is pending), `Std`,
   `StringTools` (`StringTools_*`) and `haxe.io.FPHelper` (`FPHelper_*`).
   On js, `Bytes` also has the `b` view a js program reads under
   `@:privateAccess`; the converter reads it as the bytes themselves.
@@ -64,7 +66,7 @@ whatever its target:
   `Bytes` (`Input.readInt32` signs its top byte, so that 32-bit and 64-bit
   Ints agree). Converted from source like the program.
 - The macro context (the converter itself runs in it) gets Haxe's own
-  `StringTools`, `FPHelper`, `List` and `EReg`: those files are `#if macro`
+  `StringTools`, `FPHelper`, `List`, `EReg` and `Timer`: those files are `#if macro`
   the original.
 
 A Haxe `String` method is `String_*` in haxecompat (UTF-8: an index counts

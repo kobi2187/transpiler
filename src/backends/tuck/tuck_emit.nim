@@ -1220,7 +1220,15 @@ proc callMethod(e: Emitter, recv: Ex, f0: FnInfo, args: seq[XLangNode],
                 expected: TType = nil): Ex =
   let f = e.instanceFor(f0, args, expected)
   e.calls(f)
-  let r = e.asReceiver(recv)
+  var r: Ex
+  if recv.form in {fCall, fIf, fBin, fUnary} and f.src in e.mutators:
+    # `new BaseCode(b).decodeBytes(x)`: a method that changes its object
+    # needs a `var` to change, even a temporary one
+    let name = e.temp()
+    e.pre.add "var " & name & " = " & recv.code
+    r = ex(name, recv.typ)
+  else:
+    r = e.asReceiver(recv)
   if f.params.len == 0:
     if '.' in r.code and e.cls != nil and e.cls.findMethods(f.name).len > 0 and f.owner != e.cls:
       # through a field, beside the enclosing class's member of that name: the
@@ -1285,8 +1293,8 @@ proc namesValue(e: Emitter, n: XLangNode): bool =
   ## `Direction.RIGHT.equals(x)` and `BASE32.charAt(i)` are method calls.
   proc ofType(ti: TypeInfo, s: string): bool =
     if (ti.src & "." & s) in e.m.classConsts: return true
-    for f in ti.findStatics(s):
-      if f.isGlobal and f.params.len == 0: return true
+    for f in ti.statics:   # by its exact name: `Bytes` is not a static `BYTES`
+      if f.src == s and f.isGlobal and f.params.len == 0: return true
     if ti.kind == tyEnum:
       for (src, _) in ti.enumMembers:
         if src == s: return true

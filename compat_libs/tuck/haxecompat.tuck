@@ -8,6 +8,7 @@ import seq
 import str
 import xlcore
 import math
+import time
 
 # `Std.string(x)` of a Float: what Haxe's interpreter and its JS target
 # print, which is JavaScript's text (`7`, `0.1`, `1e+21`, `1.5e-7`), with
@@ -491,3 +492,10 @@ fn Array_join[T]({recv: Seq[T], sep: str}) -> str:
     let t = {value: x} toStr
     parts = parts.push {value: t}
   return {parts: parts, sep: sep} joinStr
+
+# --- haxe.Timer -------------------------------------------------------------
+
+# seconds, from a monotonic clock: what Haxe's `stamp` is for, intervals
+fn Timer_stamp() -> f64 [io]:
+  let t = monoNs
+  return t.ns ~f64 /f 1000000000.0
