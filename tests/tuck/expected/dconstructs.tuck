@@ -134,7 +134,7 @@ fn main() [io]:
   let shape2: Shape = {r: 1.0} newCircle
   let shapes = [shape, shape2]
   for s in shapes:
-    {text: "" + s.label} printLine
+    {text: s.label} printLine
   {text: {c: Color.Red} describe + " " + {c: Color.Blue} describe} printLine
   {text: {n: 95} grade + {n: 85} grade + {n: 10} grade} printLine
   let tmp = {xs: [5, 6], fallback: 0} firstInt
@@ -177,7 +177,7 @@ fn main() [io]:
   let tmp8 = -7 % 3
   {text: tmp7.toStr + " " + tmp8.toStr + " " + {x: 7.0} dFloatStr + " " + {x: 1.0 /f 3.0} dFloatStr + " " + {x: 3.5} dFloatStr} printLine
   let big = if 10 > 3: "yes" else: "no"
-  {text: "" + big} printLine
+  {text: big} printLine
 
 fn firstInt({xs: Seq[int], fallback: int}) -> int:
   return if xs.len > 0: xs[0] else: fallback
