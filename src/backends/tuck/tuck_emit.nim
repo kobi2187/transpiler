@@ -3653,7 +3653,9 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     of "Values", "values": return ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain)
     else: discard
   if rti.isNil and recv.typ.kind == tkUnknown:
-    return e.stubCall(name, some(recv), @[], expected, "." & name)
+    # a field read is a value: its stub returns one even with no context
+    return e.stubCall(name, some(recv), @[], (if expected.isNil: tUnknown else: expected),
+                      "." & name)
   e.hole("member " & name & " of " & $recv.typ, expected)
 
 proc isCharEx(x: Ex): bool = x.typ.kind == tkStr and x.typ.name == "char"
@@ -5258,7 +5260,8 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
       iter = c.memberExpr   # `for k, v in d.items()`: a dict's pairs
     elif c.kind == xnkMemberAccessExpr and c.memberName == "keys" and iter.args.len == 0:
       iter = c.memberExpr   # a dict iterates its keys
-  var it = e.expr(iter)
+  # a call the file cannot see (a stub) is iterated: it returns a list
+  var it = e.expr(iter, if iter.kind == xnkCallExpr: seqOf(tUnknown) else: nil)
   if e.m.sourceLang == "python":
     if it.typ.kind == tkStr: it = e.asSeq(it)   # a str iterates its characters
     if it.typ.kind == tkMap and not pairVars: it = e.asSeq(it)

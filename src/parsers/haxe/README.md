@@ -100,8 +100,13 @@ bytes, GAPS.md 10).
 - The inliner's `var _this = this.b` that stands for a place is that place:
   writes through it reach the field, as a reference would.
 - A class's base and its interfaces are imported like any type it names.
-- A generic class keeps its type arguments (`IMap<Int, Int>`); Haxe's
-  `IMap<K, V>`, the interface every map satisfies, is a Tuck map.
+- A generic class, or a generic structure typedef, keeps its type arguments
+  (`IMap<Int, Int>`, `Iterator<Xml>`); Haxe's `IMap<K, V>`, the interface
+  every map satisfies, is a Tuck map, and `Iterator<T>`/`Iterable<T>` a Seq.
+- A call or field read on an extern left pending (`Xml`, `EReg`, `Timer`) is
+  cast to the type Haxe gives it, so the stub standing in for it is typed.
+- A structure type is one shape per structure as converted: two Haxe
+  spellings of one type (a typedef, an abstract over it) are one shape.
 
 What Tuck handles differently (`Dynamic`, references, exceptions) is in
 `src/backends/tuck/GAPS.md`. The harness cases are

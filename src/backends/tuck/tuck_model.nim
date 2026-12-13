@@ -375,6 +375,9 @@ proc mapNamed(m: Model, rawName: string, args: seq[XLangNode]): TType =
   if name in m.types and m.types[name].genericParams.len == 0:
     # the file's own type, even one named like a library's (`enum List`)
     return named(m.types[name].name)
+  if m.sourceLang == "haxe" and short in ["Iterator", "Iterable"] and args.len == 1:
+    # what a Haxe loop visits: the elements, a Seq here
+    return seqOf(m.mapType(args[0]))
   if m.sourceLang == "haxe" and short == "List":
     # haxe.ds.List: a Seq marked `hxlist` (haxecompat's `HxList_*`)
     result = seqOf(if args.len > 0: m.mapType(args[0]) else: tUnknown)

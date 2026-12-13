@@ -499,3 +499,7 @@ fn Array_join[T]({recv: Seq[T], sep: str}) -> str:
 fn Timer_stamp() -> f64 [io]:
   let t = monoNs
   return t.ns ~f64 /f 1000000000.0
+
+# what `for (x in a)` visits when it asks for `a.iterator()`: the elements
+fn Array_iterator[T]({recv: Seq[T]}) -> Seq[T]:
+  return recv

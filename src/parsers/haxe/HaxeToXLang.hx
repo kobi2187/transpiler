@@ -54,6 +54,21 @@ class HaxeToXLang {
     static var SKIPPED_DIRS = ["node_modules", "vendor", "target", "build", "obj", "bin", "out", "__pycache__"];
     /** What `new Map<K, V>()` is typed as: its abstract, or the class it picks. **/
     static var MAP_IMPLS = ["Map_Impl_", "StringMap", "IntMap", "ObjectMap", "EnumValueMap"];
+    /** neutral_std's externs with no Tuck of their own: a call on one is a
+     *  stub, typed from what Haxe says it gives (a cast to that type). **/
+    static var PENDING_EXTERNS = ["Xml", "EReg", "Timer"];
+
+    static function isPendingExtern(c:ClassType):Bool {
+        return c.isExtern && PENDING_EXTERNS.indexOf(c.name) >= 0 && (c.pack.length == 0 || c.pack.join(".") == "haxe");
+    }
+
+    /** `x` as a value of `t`, so that the stub standing in for it returns one. **/
+    static function typedAs(x:Dynamic, t:Type):Dynamic {
+        return switch (Context.follow(t)) {
+            case TAbstract(a, _) if (a.get().name == "Void"): x;
+            default: {kind: "xnkCastExpr", castExpr: x, castType: typeOf(t)};
+        }
+    }
 
     /** Every module whose file is under `root` (outside hidden, dependency and
      *  build directories), each to `outDir/PATH.xljs`, PATH its module path
@@ -360,6 +375,8 @@ class HaxeToXLang {
             case TType(d, params):
                 var dt = d.get();
                 switch (Context.follow(t)) {
+                    // a generic structure keeps its arguments (`Iterator<Xml>`)
+                    case TAnonymous(_) if (params.length > 0): return generic(dt.name, [for (p in params) typeOf(p)]);
                     case TAnonymous(_): return named(dt.name);
                     default: return typeOf(Context.follow(t));
                 }
@@ -374,10 +391,24 @@ class HaxeToXLang {
         }
     }
 
+    static var keying = 0;
+
     static function shapeKey(a:AnonType):String {
         var fields = a.fields.copy();
         fields.sort((x, y) -> x.name < y.name ? -1 : 1);
-        return [for (f in fields) f.name + ":" + haxe.macro.TypeTools.toString(f.type)].join(",");
+        // a structure inside one being keyed (it may hold the outer one): Haxe's spelling
+        if (keying > 0) return [for (f in fields) f.name + ":" + haxe.macro.TypeTools.toString(f.type)].join(",");
+        // by the types as converted: two Haxe spellings of one type (a
+        // typedef, an abstract over it) are one shape
+        keying++;
+        try {
+            var key = [for (f in fields) f.name + ":" + haxe.Json.stringify(typeOf(f.type))].join(",");
+            keying--;
+            return key;
+        } catch (e:Dynamic) {
+            keying--;
+            throw e;
+        }
     }
 
     /** A structure type (`{x:Int, y:Int}`): a data class, one per shape. */
@@ -940,6 +971,8 @@ class HaxeToXLang {
             case FInstance(c, _, cf) if (cf.get().name == "b" && c.get().name == "Bytes" && c.get().pack.join(".") == "haxe.io"):
                 // a js program's view of its Bytes (a Uint8Array): the bytes
                 return expr(obj);
+            case FInstance(c, _, cf) if (isPendingExtern(c.get()) && cf.get().kind.match(FVar(_, _))):
+                return typedAs(member(expr(obj), cf.get().name), cf.get().type);
             case FInstance(_, _, cf), FClosure(_, cf): return member(expr(obj), cf.get().name);
             case FStatic(c, cf):
                 usedModules.set(c.get().module, true);
@@ -963,6 +996,8 @@ class HaxeToXLang {
     static function callExpr(f:TypedExpr, args:Array<TypedExpr>, whole:TypedExpr):Dynamic {
         var xs = [for (a in args) expr(a)];
         switch (stripMeta(f).expr) {
+            case TField(_, FInstance(c, _, _) | FStatic(c, _)) if (isPendingExtern(c.get())):
+                return typedAs(call(expr(f), xs), whole.t);
             case TField(_, FStatic(c, cf)):
                 var cn = c.get().name;
                 var fn = cf.get().name;
