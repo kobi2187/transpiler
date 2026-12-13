@@ -6,6 +6,6 @@ squares sum 30 made 0 unit 1
 42
 lo=4 hi=9
 first even 8
-0
+true
 7 is odd
 exit=0

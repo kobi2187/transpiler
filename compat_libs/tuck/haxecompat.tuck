@@ -1,0 +1,13 @@
+# haxecompat.tuck: Haxe's standard library, as far as a translated Haxe
+# program needs it.
+#
+# Imported by the Tuck the XLang transpiler writes; the transpiler copies
+# this file beside its output. Semantics are Haxe's.
+
+import xlcore
+
+# `Std.string(x)` of a Float: what Haxe's interpreter and its JS target
+# print, which is JavaScript's text (`7`, `0.1`, `1e+21`, `1.5e-7`), with
+# `NaN` and `Infinity`
+fn hxFloatStr({x: f64}) -> str:
+  return {x: x, lo: -6, hi: 21, style: 5} floatLayout

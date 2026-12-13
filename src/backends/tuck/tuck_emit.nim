@@ -522,6 +522,7 @@ proc compatModulesOf(lang: string): seq[string] =
   of "php": @["phpcompat"]
   of "typescript": @["tscompat"]
   of "d": @["dcompat"]
+  of "haxe": @["haxecompat"]
   else: @[]
 
 proc kindNames(lang: string, t: TType): seq[string] =
@@ -1318,10 +1319,10 @@ proc toStr(e: Emitter, x: Ex): Ex =
     if c.isSome: return c.get
   if e.m.sourceLang == "d" and x.typ.kind == tkFloat:
     return e.libCall("dFloatStr", @[x], tStr)   # `%g`: `7`, `0.333333`, `1e+06`
-  if e.m.sourceLang in ["typescript", "haxe"] and x.typ.kind == tkFloat:
-    # Haxe's `Std.string` of a Float is the reference interpreter's and the
-    # JS target's text, which is JavaScript's
+  if e.m.sourceLang == "typescript" and x.typ.kind == tkFloat:
     return e.libCall("jsNumStr", @[x], tStr)   # `7`, `0.1`, `1e+21`
+  if e.m.sourceLang == "haxe" and x.typ.kind == tkFloat:
+    return e.libCall("hxFloatStr", @[x], tStr)   # Haxe's interpreter's and JS target's
   if e.m.sourceLang == "nim":
     # `$Green` is the member's name
     let ti = e.m.userType(x.typ)
@@ -2786,6 +2787,29 @@ proc rsOptMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Opti
   else: discard
   none(Ex)
 
+proc scOptMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option[Ex] =
+  ## Scala's `Option[T]` methods on a Tuck `T?`: the same operations as
+  ## Rust's, and `get` on a `None` throws `NoSuchElementException: None.get`
+  ## (an exception: it ends the program, GAPS.md 4).
+  case name
+  of "isEmpty": e.rsOptMethod(recv, "is_none", args)
+  of "isDefined", "nonEmpty": e.rsOptMethod(recv, "is_some", args)
+  of "getOrElse": e.rsOptMethod(recv, "unwrap_or", args)
+  of "get":
+    if args.len != 0: return none(Ex)
+    let el = recv.typ.elem
+    let o = e.named(recv)
+    let u = e.temp("value")
+    e.pre.add "var " & u & ": " & $concrete(el) & " = " & e.asPayload(e.defaultValue(el)).code
+    e.preBlock("if " & o.code & ".ok:", @[u & " = " & o.code & ".value"])
+    e.useImport "console"
+    e.useImport "sys"
+    e.markIo()
+    e.preBlock("else:", @["{text: \"java.util.NoSuchElementException: None.get\"} printError",
+                          "{code: 1} exit"])
+    some(ex(u, el))
+  else: none(Ex)
+
 proc rsResult(e: Emitter, t: TType): TypeInfo =
   ## The `Result` instance `t` names, or nil.
   let ti = e.m.userType(t)
@@ -3313,6 +3337,13 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       let saved = e.mark
       let k = e.ktMethod(base, name, args, isStmt)
       if k.isSome: return k.get
+      e.rewind saved
+    if e.m.sourceLang == "scala":
+      let saved = e.mark
+      let recv = e.expr(base)
+      if recv.typ.kind == tkOpt:
+        let r = e.scOptMethod(recv, name, args)
+        if r.isSome: return r.get
       e.rewind saved
     # a method of a known receiver
     let recv = e.expr(base)

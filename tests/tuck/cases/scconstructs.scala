@@ -3,10 +3,9 @@
 // string interpolation, if as a value. Few library calls: those are the
 // compat layer's. expected/scconstructs.out is what Scala 2.13 prints.
 //
-// Known gaps (expected/scconstructs.gap is what the translation prints):
-// - `made` is a mutable static; Tuck's only module state is an actor's, so
-//   the write is left out and `made` reads 0
-// - `Option.isEmpty` is library (stage D): a pending stub reads 0
+// Known gap (expected/scconstructs.gap is what the translation prints):
+// `made` is a mutable static; Tuck's only module state is an actor's, so
+// the write is left out and `made` reads 0 (GAPS.md 5)
 
 trait Shape {
   def area: Double

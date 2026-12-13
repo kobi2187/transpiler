@@ -98,8 +98,9 @@ report of what Tuck is missing.
 
 Filled in at stage C, per language: the std calls left pending.
 
-- **Scala**: `Option.isEmpty` (and Option's methods generally: `isDefined`,
-  `getOrElse`, `get`, `map`). Collection construction (`List(..)`,
+- **Scala**: Option's methods on a Tuck `T?` (`isEmpty`, `isDefined`,
+  `nonEmpty`, `getOrElse`, and `get`, which fails as Scala's does) are now
+  mapped; `map` and the other ones taking a lambda wait on closures. Collection construction (`List(..)`,
   `ArrayBuffer(..)`, `Map(k -> v)`, `.empty`) and `buf += x` are already the
   emitter's, as Kotlin's `listOf` is. Not a library gap but Tuck's: a
   mutable static (`object O { var n = 0 }`) has no translation, Tuck's only
@@ -128,8 +129,7 @@ Filled in at stage C, per language: the std calls left pending.
 
 - **Haxe**: `Sys.println`, `trace` and `Std.int` are the front end's;
   nothing else in the probes is pending. A Float's text is JavaScript's
-  (`tscompat.jsNumStr`), as Haxe's interpreter and JS target print it;
-  stage D should give Haxe its own module rather than borrow `tscompat`.
+  (`haxecompat.hxFloatStr`), as Haxe's interpreter and JS target print it.
   Language-level parts written at stage C: an enum switch rebuilt from the
   typer's `index` tests and `TEnumParameter` reads, `return switch`/`return
   if` distributed over the arms, true `/`, `Std.int` (and the JS target's
