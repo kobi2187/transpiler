@@ -64,7 +64,8 @@ whatever its target:
   `Bytes` (`Input.readInt32` signs its top byte, so that 32-bit and 64-bit
   Ints agree). Converted from source like the program.
 - The macro context (the converter itself runs in it) gets Haxe's own
-  `StringTools` and `FPHelper`: those files are `#if macro` the original.
+  `StringTools`, `FPHelper`, `List` and `EReg`: those files are `#if macro`
+  the original.
 
 A Haxe `String` method is `String_*` in haxecompat (UTF-8: an index counts
 bytes, GAPS.md 10).
