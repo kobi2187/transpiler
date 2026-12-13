@@ -173,35 +173,40 @@ an exponential default value for a type that contains itself, a
 comment-only fn body, a promoted static taking a field's name, the typer's
 temporaries all sharing one name.
 
-## Stress tests: a challenging library per language
+## Stress tests: a useful library per language, each a different domain
 
-Stage E proves a small library. These test at scale: a large, permissively
-licensed library from each language's awesome list, run as Heaps was.
+Stage E proves a small library. These test at scale, on libraries people
+use, chosen so the thirteen languages between them exercise different
+parts of the translation rather than one kind of program: a web server,
+audio, a game engine, physics, image processing, I/O buffers, simulation,
+spreadsheets, actors, reactive streams, graphics, binary serialization,
+numerics. Each is run as Heaps was:
 1. The front end converts it in directory mode (`src/parsers/README.md`).
 2. The XLang is validated.
-3. The XLang is transpiled as one project, so modules import each other.
+3. The XLang is transpiled as one project (`--project`), so modules import
+   each other.
 4. Each module goes through `tuck ch`.
 
 Failures are classified, the front end's and the emitter's bugs are fixed
-by class with a harness case each, and what Tuck cannot say is recorded.
-Translating a project as modules that import each other is a prerequisite:
-compiled one file at a time, a type from another file is a stub.
+by class with a harness case each, and what Tuck cannot say is recorded in
+GAPS.md; a Tuck defect gets a reproduction in `tests/tuck/defects/` and an
+issue.
 
-| Lang | Library | Its list, section | License | What it stresses | Result |
+| Lang | Library | Domain | What it stresses | License | Result |
 |---|---|---|---|---|---|
-| Go | expr (antonmedv/expr, now expr-lang/expr) | awesome-go, Embeddable Scripting Languages | MIT | lexer, checker, compiler, VM; interfaces, type switches | |
-| Rust | pulldown-cmark | awesome-rust, Markup language | MIT | lifetimes, iterators, enums with data, `Cow` | |
-| C# | Jint | awesome-dotnet, JavaScript Engines | BSD-2 | an interpreter: hierarchies, exceptions as control flow, structs | |
-| Java | jsoup | awesome-java, Web Crawling | MIT | tokenizer state machine (enums with methods), a node tree with parent links | |
-| Kotlin | kotlinx.collections.immutable | to confirm on kotlin.link | Apache-2 | persistent tries: generics, sealed classes, bit tricks | |
-| Python | networkx | awesome-python, Graphs and Networks | BSD-3 | dict-of-dicts graphs, generators, decorators, duck typing | |
-| PHP | Twig | awesome-php, Templating | BSD-3 | lexer, parser, compiler; interfaces, exceptions, arrays as maps | |
-| Scala | scala-parser-combinators | awesome-scala, Parsing | Apache-2 | implicits, by-name parameters, combinators (closures) | |
-| TypeScript | zod | awesome-typescript, Validation | MIT | class hierarchy, generics, closures, exceptions | |
-| Nim | pixie | awesome-nim, Images | MIT | fixed-width integers, byte buffers, object variants, templates | |
-| Crystal | markd | awesome-crystal, Markdown/Text Processors | MIT | block and inline parsers, regexes, linked nodes, `yield` | |
-| Haxe | Heaps (the user's pick), then hscript | (awesome-haxe not found) | MIT | a game engine: abstracts, shaders, `Dynamic` | 542/542 converted, 178/542 check alone (above) |
-| D | libdparse | to confirm on dlang-community/awesome-d | BSL-1.0 | templates, mixins, ranges | after the D front end |
+| Go | gin | web server | `net/http`, handler and middleware closures, interfaces, goroutines | MIT | |
+| C# | NAudio | audio | WAV/MP3 formats, DSP over sample buffers, streams, structs | MIT | |
+| Haxe | Heaps | game engine | abstracts, shaders, a scene graph, `Dynamic` | MIT | converted whole; 319 project modules; checking next |
+| Rust | rapier | physics | vector maths, arenas of handles, traits, `f32` | Apache-2.0 | |
+| Java | ZXing (core) | barcodes, imaging | bit matrices, binarization, Reed-Solomon | Apache-2.0 | |
+| Kotlin | Okio | I/O | segmented byte buffers, `ByteString`, extension functions | Apache-2.0 | |
+| Python | SimPy | simulation | generators as processes, an event queue | MIT | |
+| PHP | PhpSpreadsheet | spreadsheets | a formula engine, cell graphs, XLSX (zip, XML) | MIT | |
+| Scala | Apache Pekko (actor) | concurrency | actors, mailboxes, supervision | Apache-2.0 | |
+| TypeScript | RxJS | reactive streams | observables, operators, schedulers, closures | Apache-2.0 | |
+| Nim | pixie | 2D graphics | `uint8` buffers, fixed-width integers, object variants | MIT | |
+| Crystal | msgpack-crystal | binary serialization | byte-level encoding, IO, unions, macros | MIT | |
+| D | mir-algorithm | numerics | ndslices, templates, ranges | Apache-2.0 | |
 
 ## The reporters over everything (2026-12-09)
 
