@@ -280,15 +280,11 @@ proc conv_xnkFile(node: XLangNode, ctx: TransformContext): MyNimNode =
 
     # Generate from-import for stdlib imports
     if stdlibImports.len > 0:
-      let fromImport = newNimNode(nnkFromStmt)
-      let homeDir = getEnv("HOME")
-      let compatPath = homeDir & "/.transpiler/compat/csharp_compat"
-      fromImport.add(newStrLitNode(compatPath))
-
-      # Add each import as a direct child (not wrapped in nnkImportStmt)
-      for modPath in stdlibImports:
-        fromImport.add(newIdentNode(modPath))
-      result.add(fromImport)
+      # C#'s library, in Nim: src/runtime/csharp_compat (on the path the
+      # build gives, -p:src/runtime), one module for every namespace
+      let compatImport = newNimNode(nnkImportStmt)
+      compatImport.add(newIdentNode("csharp_compat"))
+      result.add(compatImport)
 
     # Generate regular imports for user imports (if any)
     for userImport in userImports:
@@ -306,10 +302,10 @@ proc conv_xnkFile(node: XLangNode, ctx: TransformContext): MyNimNode =
 
   elif ctx.sourceLang != "" and ctx.sourceLang != "unknown" and ctx.sourceLang != "nim":
     # Fallback for non-C# languages: add blanket compat import
+    # the language's library, in Nim: src/runtime/<lang>_compat (on the path
+    # the build gives, -p:src/runtime)
     let compatImport = newNimNode(nnkImportStmt)
-    let homeDir = getEnv("HOME")
-    let compatPath = homeDir & "/.transpiler/compat/" & ctx.sourceLang & "_compat"
-    compatImport.add(newStrLitNode(compatPath))
+    compatImport.add(newIdentNode(ctx.sourceLang & "_compat"))
     result.add(compatImport)
 
   # Process all other declarations (skip xnkImport nodes as they're already processed above)

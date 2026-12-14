@@ -100,7 +100,12 @@
 # DEFECT while it still does; a failure once it no longer does, so the report
 # and the emitter's workaround are revisited.
 #
-# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs | --defects] [NAME...]
+# `--nim` runs every case through the Nim backend instead (`--target-lang:nim`,
+# the transpiler's default target): its Nim built against src/runtime and
+# compat_libs, run, and compared with the same expected output, the known
+# failures listed in expected/nim.known (see nim_case).
+#
+# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs | --defects | --nim] [NAME...]
 
 set -u
 
@@ -115,12 +120,14 @@ bless=0
 reference=""
 dirs=0
 defects=0
+nimmode=0
 names=()
 for a in "$@"; do
   case "$a" in
     --bless) bless=1 ;;
     --dirs) dirs=1 ;;
     --defects) defects=1 ;;
+    --nim) nimmode=1 ;;
     --reference) reference=write ;;
     --verify-reference) reference=verify ;;
     *) names+=("$a") ;;
@@ -521,6 +528,62 @@ run_case() {
   fi
 }
 
+nim_case() {
+  # The same case through the Nim backend (`--target-lang:nim`, the
+  # transpiler's default target): its Nim built against src/runtime (the
+  # language compat modules), run, and compared with the source's output.
+  # expected/nim.known lists the cases the Nim backend still fails, each with
+  # the stage it fails at (`translate`, `build` or `run`): a ratchet. A case
+  # failing elsewhere is a failure, and one that passes fails until its line
+  # is taken out, so the list only shrinks (--nim --bless rewrites it).
+  local src="$1" name; name="$(basename "${src%.*}")"
+  local dir="$WORK/$name"
+  echo "$name (nim)"
+  local why; why="$(to_xljs "$src" "$name")"; local rc=$?
+  if [ $rc -eq 2 ]; then skipped "$name: $why"; return; fi
+  if [ $rc -ne 0 ]; then bad "$name: $why"; return; fi
+  local known=""; [ -f "$EXPECTED/nim.known" ] && known="$(awk -v n="$name" '$1 == n {print $2}' "$EXPECTED/nim.known")"
+  local stage=""
+  rm -rf "$dir/nimout"
+  (cd "$dir" && "$WORK/transpiler" "$name.xljs" --target-lang:nim --out:"$dir/nimout") \
+    > "$dir/transpile.log" 2>&1
+  if [ -f "$dir/nimout/$name.nim" ] && ! grep -q '^ERROR in' "$dir/transpile.log"; then
+    cp "$dir/nimout/$name.nim" "$dir/$name.nim"
+  else
+    stage="translate"
+  fi
+  if [ -n "$stage" ]; then :
+  elif (cd "$dir" && nim c --hints:off --warnings:off -p:"$ROOT/src/runtime" -p:"$ROOT/compat_libs" \
+        -o:"$dir/$name.bin" "$name.nim") > "$dir/nimbuild.log" 2>&1; then
+    (cd "$dir" && "./$name.bin" > "$dir/nimrun.out" 2> "$dir/nimrun.err"; echo "exit=$?" >> "$dir/nimrun.out")
+    if diff -u "$EXPECTED/$name.out" "$dir/nimrun.out" > "$dir/nimrun.diff" 2>&1; then
+      stage=""
+    else
+      stage="run"
+    fi
+  else
+    stage="build"
+  fi
+  if [ $bless -eq 1 ]; then
+    touch "$EXPECTED/nim.known"
+    awk -v n="$name" '$1 != n' "$EXPECTED/nim.known" > "$EXPECTED/nim.known.new"
+    [ -n "$stage" ] && echo "$name $stage" >> "$EXPECTED/nim.known.new"
+    sort "$EXPECTED/nim.known.new" > "$EXPECTED/nim.known"; rm -f "$EXPECTED/nim.known.new"
+    known="$stage"
+  fi
+  if [ -z "$stage" ]; then
+    if [ -n "$known" ]; then bad "nim: builds and runs as the source does: take $name out of expected/nim.known"
+    else ok "nim: builds, runs: expected/$name.out"; fi
+  elif [ "$stage" = "$known" ]; then
+    gapped "nim: fails at $stage, as expected/nim.known says"
+  else
+    bad "nim: fails at $stage"
+    if [ "$stage" = build ]; then grep -m3 'Error' "$dir/nimbuild.log" | sed "s|$dir/||; s/^/       /"
+    elif [ "$stage" = translate ]; then grep -m2 'Unsupported\|ERROR\|Error' "$dir/transpile.log" | sed 's/^/       /'
+    else head -12 "$dir/nimrun.diff" | sed 's/^/       /'; fi
+  fi
+}
+
 # --- directory mode: the front ends' shared command line -------------------------
 
 dir_parser() {
@@ -747,9 +810,12 @@ for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
-  if [ -n "$reference" ]; then reference_case "$src"; else run_case "$src"; fi
+  if [ -n "$reference" ]; then reference_case "$src"
+  elif [ $nimmode -eq 1 ]; then nim_case "$src"
+  else run_case "$src"; fi
 done
 for p in "$HERE"/projects/*/; do
+  [ $nimmode -eq 1 ] && break   # project mode is the Tuck backend's
   p="${p%/}"; [ -d "$p" ] || continue
   name="$(basename "$p")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
