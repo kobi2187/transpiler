@@ -984,9 +984,44 @@ proc intLiteralText(raw: string): string =
     try: return $cast[BiggestInt](parseBiggestUInt(s))
     except ValueError: return "0"
 
+proc hexFloat(s: string): string =
+  ## `0x1.8p3` (C99, Java, D): its value as a decimal Tuck reads, exact to
+  ## the double; "" when `s` is not one.
+  let pPos = s.find({'p', 'P'})
+  if pPos < 0 or s.len < 3 or s[0] != '0' or s[1] notin {'x', 'X'}: return ""
+  let mant = s[2 ..< pPos]
+  var digits = ""
+  var frac = 0
+  var seenDot = false
+  for c in mant:
+    if c == '.': seenDot = true
+    elif c in HexDigits:
+      digits.add c
+      if seenDot: inc frac
+    else: return ""
+  # the leading zeros carry nothing; past 16 digits a double is rounded anyway
+  digits = digits.strip(leading = true, trailing = false, chars = {'0'})
+  var drop = 0
+  while digits.len > 16:
+    digits.setLen digits.len - 1
+    inc drop
+  var expo: int
+  try: expo = parseInt(s[pPos + 1 .. ^1])
+  except ValueError: return ""
+  let m = if digits.len == 0: 0'u64 else: fromHex[uint64](digits)
+  let v = float64(m) * pow(2.0, float64(expo - 4 * frac + 4 * drop))
+  result = $v
+  if result.contains({'e', 'E'}) and '.' notin result.split({'e', 'E'})[0]:
+    let parts = result.split({'e', 'E'})
+    result = parts[0] & ".0e" & parts[1]
+  elif '.' notin result and 'e' notin result and 'n' notin result:
+    result.add ".0"
+
 proc floatLiteral(raw: string): string =
   var s = raw.replace("_", "")
-  while s.len > 0 and s[^1] in {'f', 'F', 'd', 'D', 'm', 'M'}: s.setLen s.len - 1
+  while s.len > 0 and s[^1] in {'f', 'F', 'd', 'D', 'm', 'M', 'L'}: s.setLen s.len - 1
+  let hex = hexFloat(s)
+  if hex.len > 0: return hex
   if s.startsWith("."): s = "0" & s
   let ePos = s.find({'e', 'E'})
   var mant = if ePos >= 0: s[0 ..< ePos] else: s
@@ -1580,6 +1615,27 @@ proc pickByTypes(e: Emitter, cands: seq[FnInfo], args: seq[XLangNode]): FnInfo =
       bestScore = score
   if result.isNil: result = same[0]
 
+const MathNames = ["ceil", "floor", "round", "trunc", "abs", "sqrt", "min", "max", "pow",
+                   "exp", "ln", "log", "log2", "log10", "sin", "cos", "tan", "hypot"]
+  ## builtins a program's own fn may share a name with (pixie's `ceil(image)`)
+
+proc argsFit(e: Emitter, f: FnInfo, args: seq[XLangNode]): bool =
+  ## Whether `args` can be `f`'s: false only for a clear mismatch, a number,
+  ## text or truth value where `f` takes one of the program's own types (or
+  ## the reverse), so that `ceil(x)` of a float is the builtin's.
+  let saved = e.mark
+  var ts: seq[TType]
+  for a in args: ts.add e.expr(a.argOf).typ
+  e.rewind saved
+  const Plain = {tkInt, tkFloat, tkStr, tkBool}
+  for i, p in f.params:
+    if i >= ts.len: break
+    let t = ts[i]
+    if t.isNil or p.typ.isNil: continue
+    if (t.kind in Plain and p.typ.kind == tkNamed) or (p.typ.kind in Plain and t.kind == tkNamed):
+      return false
+  true
+
 proc fieldValues(e: Emitter, ti: TypeInfo): seq[string] =
   ## `name: value` for every field of `ti`, from its initializer or its
   ## type's zero value. An initializer may read a field initialized before
@@ -1761,6 +1817,9 @@ proc choiceSet(e: Emitter, args: seq[XLangNode]): Ex =
     e.choices[^1].guessed = true
   if v.form == fEmptyList: v.form = fAtom
   e.flush()
+  if v.code.len == 0:
+    # a branch ending in a call with no result (already written): no value
+    return ex("", tVoid)
   let line = spaces(e.ind) & c.name & " = " & v.code
   if e.choices[^1].elem.kind == tkInt:
     e.choices[^1].written.add (e.lines.len, line, v)
@@ -3429,7 +3488,8 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
           c0 = c0.outer
       if name in e.m.fns:
         let f = e.pickByTypes(e.m.fns[name], args)
-        if f != nil: return e.callFn(f, args, expected)
+        if f != nil and (name.toLowerAscii notin MathNames or e.argsFit(f, args)):
+          return e.callFn(f, args, expected)
       # a probe that turns the call down leaves nothing behind: its
       # arguments are read again below
       let saved = e.mark
@@ -4135,14 +4195,14 @@ proc denseElements(e: Emitter, elems: seq[XLangNode], expected: TType): seq[XLan
   ## elements as they are when a key or N is not a constant.
   var keyed = false
   for el in elems:
-    if el.kind == xnkAsgn: keyed = true
+    if el != nil and el.kind == xnkAsgn: keyed = true
   let size = if expected != nil and expected.size != nil: e.foldInt(expected.size)
              else: none(BiggestInt)
   if not keyed and (size.isNone or size.get <= elems.len): return elems
   var at = 0
   for el in elems:
     var v = el
-    if el.kind == xnkAsgn:
+    if el != nil and el.kind == xnkAsgn:
       let k = e.foldInt(el.asgnLeft)
       if k.isNone or k.get < 0 or k.get > 1_000_000:
         e.note "an array element keyed by a non-constant index not translated"
@@ -4178,6 +4238,32 @@ proc commonInterface(e: Emitter, elems: seq[XLangNode]): TType =
   nil
 
 proc listLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
+  var spreads = false
+  for el in elems:
+    if el != nil and el.isSpread: spreads = true
+  if spreads:
+    # `[a, ..xs, b]` (C#), `[*xs, b]` (Python): the runs of plain elements
+    # and the spread lists, joined in order
+    var acc: Ex
+    var run: seq[XLangNode]
+    var have = false
+    proc join(e: Emitter, x: Ex) =
+      if not have:
+        acc = x
+        have = true
+      else:
+        acc = e.libCall("seqConcat", @[acc, x], if acc.typ.kind == tkSeq: acc.typ else: x.typ)
+    for el in elems:
+      if el != nil and el.isSpread:
+        if run.len > 0:
+          e.join(e.listLiteral(run, if have: acc.typ else: expected))
+          run = @[]
+        let xs = e.expr(el.unaryOperand, if have: acc.typ else: expected)
+        e.join(if xs.typ.kind == tkStr: e.asSeq(xs) else: xs)
+      else:
+        run.add el
+    if run.len > 0: e.join(e.listLiteral(run, if have: acc.typ else: expected))
+    return acc
   let elems = e.denseElements(elems, expected)
   if elems.len == 0:
     return Ex(code: "[]", typ: if expected != nil and expected.kind == tkSeq: expected
@@ -4602,6 +4688,9 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
   if n.isNil: return e.hole("missing expression", expected)
   case n.kind
   of xnkIntLit:
+    # a hex float with no point (`0xAp-2`) can be read as an int literal
+    let hf = hexFloat(n.literalValue.replace("_", ""))
+    if hf.len > 0: return ex(hf, tFloat)
     let v = intLiteral(n.literalValue)
     if expected != nil and expected.kind == tkFloat: ex(v & ".0", tFloat)
     else: ex(v, tInt)
@@ -4631,6 +4720,14 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
                              memberName: n.extSafeNavMember), expected)
   of xnkIndexExpr:
     let b = e.expr(n.indexExpr)
+    let bti = e.m.userType(b.typ)
+    if bti != nil and bti.kind == tyObject:
+      # `x[i]` on an object of the program's: its `get` (Kotlin's `operator fun
+      # get`, Python's `__getitem__`, C#'s indexer)
+      for name in ["get", "__getitem__", "this", "get_Item"]:
+        let g = e.pickByTypes(bti.findMethods(name), n.indexArgs)
+        if g != nil and g.params.len == n.indexArgs.len:
+          return e.callMethod(b, g, n.indexArgs, expected)
     if n.indexArgs.len != 1: return e.hole("multi-index", expected)
     if b.typ.kind == tkMap:
       return e.mapRead(b, n.indexArgs[0], "mapGet", b.typ.elem)
@@ -5335,8 +5432,27 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
   of xnkVarDecl, xnkLetDecl:
     head = e.declare(n.foreachVar.declName, elemT)
   of xnkTupleExpr:
-    # Go's `for i, v := range xs`, either side possibly `_`
     let vs = n.foreachVar.elements
+    if e.m.sourceLang != "go" and elemT.kind == tkRecord and elemT.fields.len == vs.len and
+       (vs.len != 2 or it.typ.kind != tkMap):
+      # `for (a, b, c) in xs` (Rust, Python, TypeScript...): each element taken
+      # apart, its fields in order
+      let item = e.temp("item")
+      e.useImport "seq"
+      e.line "for " & item & " in " & src.code & ":"
+      inc e.loopDepth
+      e.ind += 2
+      for i, v in vs:
+        if v.isBlank: continue
+        let vn = if v.kind == xnkIdentifier: v.identName else: "item" & $i
+        let local = e.declare(vn, elemT.fields[i].typ)
+        e.line "let " & local & " = " & item & "." & elemT.fields[i].name
+      e.ind -= 2
+      e.emitBlock(n.foreachBody)
+      dec e.loopDepth
+      e.popScope()
+      return
+    # Go's `for i, v := range xs`, either side possibly `_`
     if vs.len == 2 and vs[0].isBlank:
       head = e.declare(if vs[1].isBlank: "item" else: vs[1].identName, elemT)
     else:
