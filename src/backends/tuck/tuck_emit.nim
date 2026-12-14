@@ -5394,9 +5394,16 @@ proc rangeMap(e: Emitter, n: XLangNode, src: Ex) =
   e.flush()
   let v = n.foreachVar
   var kName, vName = ""
+  var vParts: seq[XLangNode]   # `$k => [$a, $b]` (PHP): the value taken apart
   if v.kind == xnkTupleExpr:
-    if v.elements.len >= 1 and not v.elements[0].isBlank: kName = v.elements[0].identName
-    if v.elements.len >= 2 and not v.elements[1].isBlank: vName = v.elements[1].identName
+    if v.elements.len >= 1 and v.elements[0].kind == xnkIdentifier and
+       not v.elements[0].isBlank: kName = v.elements[0].identName
+    if v.elements.len >= 2:
+      let w = v.elements[1]
+      if w.kind == xnkIdentifier and not w.isBlank: vName = w.identName
+      elif w.kind == xnkTupleExpr:
+        vName = " value"
+        vParts = w.elements
   elif v.kind == xnkIdentifier and not v.isBlank:
     kName = v.identName
   let pos = e.temp("pos")
@@ -5404,9 +5411,18 @@ proc rangeMap(e: Emitter, n: XLangNode, src: Ex) =
   e.line "for " & pos & ", " & key & " in " & m.code & ".keys:"
   if vName.len > 0:
     e.ind += 2
-    let name = e.declare(vName, m.typ.elem)
+    let name = if vParts.len > 0: e.temp("value") else: e.declare(vName, m.typ.elem)
     e.line (if vName in e.mutated: "var " else: "let ") & name & " = " & m.code &
            ".values[" & pos & "]"
+    let el = m.typ.elem
+    for i, part in vParts:
+      if part.kind != xnkIdentifier or part.isBlank: continue
+      if el != nil and el.kind == tkRecord and i < el.fields.len:
+        let local = e.declare(part.identName, el.fields[i].typ)
+        e.line "let " & local & " = " & name & "." & el.fields[i].name
+      else:
+        let local = e.declare(part.identName, if el != nil and el.kind == tkSeq: el.elem else: tUnknown)
+        e.line "let " & local & " = " & name & "[" & $i & "]"
     e.ind -= 2
   inc e.loopDepth
   e.emitBlock(n.foreachBody)
@@ -7129,8 +7145,10 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       e.scopes = @[initTable[string, Local]()]
       let v = e.expr(c.value, c.typ)
       if v.typ != nil and v.typ.kind == tkMap and v.code.endsWith("} Map"):
-        # a const takes no call, `Map` included: its record, with the type said
-        o.add "const " & c.name & ": " & $concrete(v.typ) & " = " & v.code[0 ..< v.code.len - 4]
+        # a const takes no call, `Map`'s included: a fn of no arguments gives
+        # the map, and a bare `name` reads it as a const's name would
+        o.add "fn " & c.name & "() -> " & $concrete(v.typ) & ":"
+        o.add "  return " & v.code
       else:
         o.add "const " & c.name & " = " & v.code
     e.cur = saved

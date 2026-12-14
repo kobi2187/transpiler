@@ -216,19 +216,19 @@ issue.
 
 | Lang | Library | Domain | What it stresses | License | Result |
 |---|---|---|---|---|---|
-| Go | gin | web server | `net/http`, handler and middleware closures, interfaces, goroutines | MIT | |
-| C# | NAudio | audio | WAV/MP3 formats, DSP over sample buffers, streams, structs | MIT | |
+| Go | gin | web server | `net/http`, handler and middleware closures, interfaces, goroutines | MIT | 99/99 files; 3 project modules (one import cycle), 0 check: `Engine` and its router groups point at each other (GAPS.md 1, 2) |
+| C# | NAudio | audio | WAV/MP3 formats, DSP over sample buffers, streams, structs | MIT | NAudio.Core, 237/237 files; 133 modules, 67 check; next: a value typed int where a list is indexed (18), an enum field assigned an int (12) |
 | Haxe | Heaps | game engine | abstracts, shaders, a scene graph, `Dynamic` | MIT | 639 modules (Heaps and the std it reaches) converted; 342 project modules, 102 check; 238 stop at an object holding its own type (GAPS.md 2), 228 of them through hxsl's `AllocatedVar.parent`; 2 others (a field named like a fn, a Tuck-made variant id collision) |
-| Rust | rapier | physics | vector maths, arenas of handles, traits, `f32` | Apache-2.0 | |
-| Java | ZXing (core) | barcodes, imaging | bit matrices, binarization, Reed-Solomon | Apache-2.0 | |
-| Kotlin | Okio | I/O | segmented byte buffers, `ByteString`, extension functions | Apache-2.0 | |
-| Python | SimPy | simulation | generators as processes, an event queue | MIT | |
-| PHP | PhpSpreadsheet | spreadsheets | a formula engine, cell graphs, XLSX (zip, XML) | MIT | |
-| Scala | Apache Pekko (actor) | concurrency | actors, mailboxes, supervision | Apache-2.0 | |
-| TypeScript | RxJS | reactive streams | observables, operators, schedulers, closures | Apache-2.0 | |
-| Nim | pixie | 2D graphics | `uint8` buffers, fixed-width integers, object variants | MIT | |
-| Crystal | msgpack-crystal | binary serialization | byte-level encoding, IO, unions, macros | MIT | |
-| D | mir-algorithm | numerics | ndslices, templates, ranges | Apache-2.0 | |
+| Rust | rapier | physics | vector maths, arenas of handles, traits, `f32` | Apache-2.0 | 239/239 files; 129 modules, 45 check; 51 stop at one iterator chain (`extend` of a range) |
+| Java | ZXing (core) | barcodes, imaging | bit matrices, binarization, Reed-Solomon | Apache-2.0 | 239/239 files; 133 modules, 57 check; 38 stop at `ReaderException` overriding `Throwable.fillInStackTrace` (GAPS.md 4) |
+| Kotlin | Okio | I/O | segmented byte buffers, `ByteString`, extension functions | Apache-2.0 | commonMain + jvmMain, 67/67 files; 33 modules, 16 check; 10 meet tuck#247 (an interface across modules) |
+| Python | SimPy | simulation | generators as processes, an event queue | MIT | 4.1.2 from PyPI, 11/11 files; 10 modules, 1 checks; 9 stop at `Interrupt` reading `BaseException.args` (GAPS.md 4) |
+| PHP | PhpSpreadsheet | spreadsheets | a formula engine, cell graphs, XLSX (zip, XML) | MIT | 552/552 files; 381 modules, 38 check; 222 stop where a PHP `array` used as a map is typed as a list (next: decide list or map by its uses) |
+| Scala | Apache Pekko (actor) | concurrency | actors, mailboxes, supervision | Apache-2.0 | 197/197 files; 88 modules, 33 check; 18 meet tuck#247 |
+| TypeScript | RxJS | reactive streams | observables, operators, schedulers, closures | Apache-2.0 | 7.8.1 (`src/internal`; main patches `Observable.prototype` at run time), 245/245 files; 194 modules, 23 check; 124 stop at `isInteropObservable`, an object indexed by a JavaScript symbol (GAPS.md 7) |
+| Nim | pixie | 2D graphics | `uint8` buffers, fixed-width integers, object variants | MIT | 27/27 files; 18 modules, 2 check; 15 stop at `fillPath(path: SomePath)`, a type class (`Path \| string`) read as int (next: a type class as a type parameter) |
+| Crystal | msgpack-crystal | binary serialization | byte-level encoding, IO, unions, macros | MIT | 17/17 files; 8 modules, 3 check; 4 stop at `MessagePack::Any` holding itself (GAPS.md 2) |
+| D | mir-algorithm | numerics | ndslices, templates, ranges | Apache-2.0 | 83/83 files; 58 modules, 19 check; 20 stop at an ndslice iterated with no known element type |
 
 ## The reporters over everything (2026-12-09)
 
