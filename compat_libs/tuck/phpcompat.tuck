@@ -202,6 +202,13 @@ fn php_is_numeric({value: str}) -> bool:
   let f = {t: t} parseFloat
   return t.len > 0 and f.ok
 
+# a number is numeric
+fn php_is_numeric_Int({value: int}) -> bool:
+  return true
+
+fn php_is_numeric_Float({value: f64}) -> bool:
+  return true
+
 fn php_intdiv({num1: int, num2: int}) -> int [io]:
   if num2 == 0:
     {what: "DivisionByZeroError: Division by zero"} throwPhp
@@ -329,3 +336,8 @@ fn php_min_Two({value: int, values: int}) -> int:
   if values < value:
     return values
   return value
+
+# a string literal whose bytes are not UTF-8 (a file signature): PHP's
+# strings are bytes, and a Tuck str holds them as they are
+fn php_binary_string({codes: Seq[int]}) -> str:
+  return {codes: codes} strFromBytes

@@ -625,13 +625,45 @@ proc isRefType(m: Model, t: TType): bool =
     false
   else: false
 
+proc typeOfDefault(m: Model, d: XLangNode): TType =
+  ## A parameter written with a default and no type (Nim's `blend =
+  ## NormalBlend`, Python's `n=0`): the default's type where it says one
+  ## plainly, a literal, an enum member or a constructed type; nil otherwise.
+  if d.isNil: return nil
+  case d.kind
+  of xnkIntLit: tInt
+  of xnkFloatLit: tFloat
+  of xnkStringLit: tStr
+  of xnkBoolLit: tBool
+  of xnkIdentifier:
+    for ti in m.types.values:
+      if ti.kind == tyEnum:
+        for (src, _) in ti.enumMembers:
+          if src == d.identName: return named(ti.name)
+    nil
+  of xnkMemberAccessExpr:
+    # `BlendMode.NormalBlend`
+    if d.memberExpr.kind == xnkIdentifier and d.memberExpr.identName in m.types:
+      let ti = m.types[d.memberExpr.identName]
+      if ti.kind == tyEnum: return named(ti.name)
+    nil
+  of xnkCallExpr:
+    # `Point()`, `new Point(...)`: the type it builds
+    if d.callee.kind == xnkIdentifier and d.callee.identName in m.types:
+      return named(m.types[d.callee.identName].name)
+    nil
+  else: nil
+
 proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
   var names: NameSet
   names.incl "self"
   for i, p in ps:
     if p.kind != xnkParameter: continue
     if dropSelf and i == 0 and p.paramName in ["self", "cls", "this"]: continue
-    let t = if p.paramType.isSome: m.mapType(p.paramType.get) else: tUnknown
+    var t = if p.paramType.isSome: m.mapType(p.paramType.get) else: tUnknown
+    if p.paramType.isNone and p.defaultValue.isSome:
+      let dt = m.typeOfDefault(p.defaultValue.get)
+      if dt != nil: t = dt
     var base = valueName(p.paramName)
     if base in TuckStdFnNames: base = base & "Value"
     var byRef = false
@@ -654,8 +686,24 @@ proc paramsOf*(m: Model, ps: seq[XLangNode], dropSelf: bool): seq[ParamInfo] =
                          variadic: p.paramType.isSome and
                                    p.paramType.get.kind == xnkExternal_GoVariadic)
 
-proc retOf(m: Model, r: Option[XLangNode]): TType =
-  if r.isNone: return tVoid
+proc retOf(m: Model, r: Option[XLangNode], body: XLangNode = nil): TType =
+  if r.isNone:
+    if m.sourceLang == "d" and body != nil:
+      # D's `auto`: what the body returns, where a return says so plainly
+      var found: TType = nil
+      var valued = false
+      proc look(n: XLangNode) =
+        if n.isNil or found != nil: return
+        if n.kind == xnkReturnStmt and n.returnExpr.isSome and n.returnExpr.get != nil:
+          valued = true
+          let t = m.typeOfDefault(n.returnExpr.get)
+          if t != nil: found = t
+        if n.kind in {xnkFuncDecl, xnkMethodDecl, xnkLambdaExpr}: return
+        for k in n.children: look(k)
+      look(body)
+      if found != nil: return found
+      if valued: return tUnknown
+    return tVoid
   m.mapType(r.get)   # several results: an inline record (`recordType`)
 
 proc declareType(m: Model, node: XLangNode, kind: TypeKind, src: string) =
@@ -968,13 +1016,13 @@ proc collectMember(m: Model, ti: TypeInfo, mem: XLangNode) =
     let kind = if mem.funcIsStatic: fkStatic else: fkMethod
     let f = m.newFn(kind, ti, mem.funcName,
                     m.paramsOf(mem.params, dropSelf = kind == fkMethod),
-                    m.retOf(mem.returnType), mem.body, mem)
+                    m.retOf(mem.returnType, mem.body), mem.body, mem)
     m.typeEquals(ti, f, mem.params)
     if kind == fkStatic: ti.statics.add f else: ti.methods.add f
   of xnkMethodDecl:
     let f = m.newFn(if mem.methodIsStatic: fkStatic else: fkMethod, ti,
                     mem.methodName, m.paramsOf(mem.mparams, dropSelf = true),
-                    m.retOf(mem.mreturnType), mem.mbody, mem)
+                    m.retOf(mem.mreturnType, mem.mbody), mem.mbody, mem)
     m.typeEquals(ti, f, mem.mparams)
     if f.kind == fkStatic: ti.statics.add f else: ti.methods.add f
   of xnkConstructorDecl:
@@ -1149,7 +1197,7 @@ proc collectDecls(m: Model, decls: seq[XLangNode]) =
     of xnkSumTypeDecl: m.collectType(d, d.sumName)
     of xnkFuncDecl:
       m.addFreeFn m.newFn(fkFree, nil, d.funcName, m.paramsOf(d.params, false),
-                          m.retOf(d.returnType), d.body, d)
+                          m.retOf(d.returnType, d.body), d.body, d)
     of xnkMethodDecl:
       if d.receiver.isSome:
         # Go: `func (p *Point) Scale(...)` is a method of Point
@@ -1161,7 +1209,7 @@ proc collectDecls(m: Model, decls: seq[XLangNode]) =
         let ti = m.types.getOrDefault(tn, nil)
         if ti != nil:
           let f = m.newFn(fkMethod, ti, d.methodName, m.paramsOf(d.mparams, false),
-                          m.retOf(d.mreturnType), d.mbody, d)
+                          m.retOf(d.mreturnType, d.mbody), d.mbody, d)
           if r.kind == xnkParameter: f.selfName = r.paramName
           f.selfByValue = m.sourceLang == "go" and r.kind == xnkParameter and
                           r.paramType.isSome and
@@ -1169,7 +1217,7 @@ proc collectDecls(m: Model, decls: seq[XLangNode]) =
           ti.methods.add f
           continue
       m.addFreeFn m.newFn(fkFree, nil, d.methodName, m.paramsOf(d.mparams, false),
-                          m.retOf(d.mreturnType), d.mbody, d)
+                          m.retOf(d.mreturnType, d.mbody), d.mbody, d)
     of xnkConstDecl, xnkLetDecl:
       if d.initializer.isSome and d.initializer.get.isConstLiteral:
         m.addConst(d.declName, d.declType, d.initializer.get, nil)

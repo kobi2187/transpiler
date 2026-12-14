@@ -246,6 +246,17 @@ proc stub(e: Emitter, base: string, params: seq[tuple[name: string, typ: TType]]
     for f in ti.fields:
       if f.name == key: members = true
   if key in libFieldNames(): members = true   # a helper record's field (Map's `values`)
+  # a field of a fn's result record (write-back params come back in one, `ret.a`)
+  proc resultField(f: FnInfo): bool =
+    if f.ret != nil and f.ret.kind == tkRecord:
+      for fl in f.ret.fields:
+        if fl.name == key: return true
+  for fs in e.m.fns.values:
+    for f in fs:
+      if f.resultField: members = true
+  for ti in e.m.types.values:
+    for f in ti.methods & ti.statics:
+      if f.resultField: members = true
   if (key in e.m.taken or members) and key notin e.stubs:
     key = e.m.taken.fresh(key & "Stub")
   else:
@@ -1236,6 +1247,22 @@ proc singleWriteBack(f: FnInfo): bool =
   ## A void fn with one write-back param returns just that param's value.
   f.writeBack.len == 1 and f.origRet.kind == tkVoid
 
+proc wbField(e: Emitter, f: FnInfo, i: int, fresh = false): string =
+  ## The field of a write-back fn's result that carries parameter `i` back:
+  ## its name, unless a module-level fn or value has it (`ret.a` would read
+  ## as a call of `a`: fields and fns share the call namespace).
+  let pos = f.writeBack.find(i)
+  if not fresh and f.ret != nil and f.ret.kind == tkRecord and f.origRet != nil and pos >= 0:
+    # settled already (a fn of another module): the result's own field
+    # after the fn's own result: its fields when it is a record (Go's several
+    # results), else one `v0`, else nothing
+    let own = if f.origRet.kind == tkRecord: f.origRet.fields.len
+              elif f.origRet.kind == tkVoid: 0 else: 1
+    let at = own + pos
+    if at < f.ret.fields.len: return f.ret.fields[at].name
+  let n = f.params[i].name
+  if n in e.m.moduleValues or n in e.m.fns: n & "Out" else: n
+
 proc writeBack(e: Emitter, call: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
   ## A call to a fn with write-back params: its result bound to a temp, each
   ## write-back argument that is a place assigned what the callee left in it,
@@ -1251,7 +1278,7 @@ proc writeBack(e: Emitter, call: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
     if a.kind == xnkRefExpr: a = a.refExpr
     if rootName(a).len == 0: continue   # not a place: nobody sees the write
     let target = e.assignTarget(a)
-    e.pre.add target.code & " = " & t & (if f.singleWriteBack: "" else: "." & f.params[i].name)
+    e.pre.add target.code & " = " & t & (if f.singleWriteBack: "" else: "." & e.wbField(f, i))
   if f.origRet.kind == tkVoid: ex("", tVoid)
   elif f.origRet.kind == tkRecord: ex(t, f.origRet)
   else: ex(t & ".v0", f.origRet, fChain)
@@ -5433,8 +5460,10 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
     head = e.declare(n.foreachVar.declName, elemT)
   of xnkTupleExpr:
     let vs = n.foreachVar.elements
-    if e.m.sourceLang != "go" and elemT.kind == tkRecord and elemT.fields.len == vs.len and
-       (vs.len != 2 or it.typ.kind != tkMap):
+    let destructure = (e.m.sourceLang != "go" and elemT.kind == tkRecord and
+                       elemT.fields.len == vs.len and (vs.len != 2 or it.typ.kind != tkMap)) or
+                      vs.len > 2   # a Tuck `for` names one or two, never three
+    if destructure:
       # `for (a, b, c) in xs` (Rust, Python, TypeScript...): each element taken
       # apart, its fields in order
       let item = e.temp("item")
@@ -5445,8 +5474,13 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
       for i, v in vs:
         if v.isBlank: continue
         let vn = if v.kind == xnkIdentifier: v.identName else: "item" & $i
-        let local = e.declare(vn, elemT.fields[i].typ)
-        e.line "let " & local & " = " & item & "." & elemT.fields[i].name
+        # a tuple's fields are v0, v1...; an element whose type is not known
+        # is read as one
+        let (fname, ftyp) = if elemT.kind == tkRecord and i < elemT.fields.len:
+                              (elemT.fields[i].name, elemT.fields[i].typ)
+                            else: ("v" & $i, tUnknown)
+        let local = e.declare(vn, ftyp)
+        e.line "let " & local & " = " & item & "." & fname
       e.ind -= 2
       e.emitBlock(n.foreachBody)
       dec e.loopDepth
@@ -6245,6 +6279,7 @@ proc matchStmt(e: Emitter, n: XLangNode) =
   let done = if arms.len > 1: e.temp("matched") else: ""
   if done.len > 0: e.line "var " & done & " = false"
   for i, a in arms:
+    let armAt = e.lines.len
     if i > 0:
       e.line "if not " & done & ":"
       e.ind += 2
@@ -6263,7 +6298,14 @@ proc matchStmt(e: Emitter, n: XLangNode) =
       e.popScope()
       if guarded: e.ind -= 2)
     e.popScope()
-    if i > 0: e.ind -= 2
+    if i > 0:
+      # an arm whose pattern or body is not translated leaves a comment only
+      var real = false
+      for k in armAt + 1 ..< e.lines.len:
+        let l = e.lines[k].strip
+        if l.len > 0 and not l.startsWith("#"): real = true
+      if not real: e.line "discard"
+      e.ind -= 2
 
 proc taglessSwitchStmt(e: Emitter, n: XLangNode) =
   ## Go's `switch { case cond: ... }`: each label is a condition.
@@ -6288,7 +6330,7 @@ proc writeBackResult(e: Emitter, value: Option[XLangNode]): string =
     let local = e.lookup(p.src)
     let name = if local.isSome: local.get.name else: p.name
     if f.singleWriteBack: return (e.flush(); name)
-    parts.add p.name & ": " & name
+    parts.add e.wbField(f, i) & ": " & name
   e.flush()
   "{" & parts.join(", ") & "}"
 
@@ -6693,7 +6735,7 @@ proc computeWriteBacks(e: Emitter) =
       var fields: seq[tuple[name: string, typ: TType]]
       if f.ret.kind == tkRecord: fields = f.ret.fields
       elif f.ret.kind != tkVoid: fields.add (name: "v0", typ: f.ret)
-      for i in f.writeBack: fields.add (name: f.params[i].name, typ: f.params[i].typ)
+      for i in f.writeBack: fields.add (name: e.wbField(f, i, fresh = true), typ: f.params[i].typ)
       f.ret = recordOf(fields)
     e.note "`" & f.src & "` returns what it writes through its pointer, slice or map " &
            "parameters, and every call assigns it back"
@@ -7086,7 +7128,11 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       e.cls = nil
       e.scopes = @[initTable[string, Local]()]
       let v = e.expr(c.value, c.typ)
-      o.add "const " & c.name & " = " & v.code
+      if v.typ != nil and v.typ.kind == tkMap and v.code.endsWith("} Map"):
+        # a const takes no call, `Map` included: its record, with the type said
+        o.add "const " & c.name & ": " & $concrete(v.typ) & " = " & v.code[0 ..< v.code.len - 4]
+      else:
+        o.add "const " & c.name & " = " & v.code
     e.cur = saved
     o.add ""
   # fn types: `[io]` when a fn stored in one does I/O, so a call through it may
@@ -7155,6 +7201,7 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       o.add ""
       continue
     o.add "object " & ti.name & ":"
+    let bodyAt = o.len
     for i in ti.ifaces: o.add "  satisfies " & i.name
     for f in ti.fields: o.add "  " & f.name & ": " & $concrete(f.typ)
     for f in ti.methods:
@@ -7163,6 +7210,12 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       if f notin byFn: continue   # a generic template
       o.add "  " & e.signature(f, f.name, ti.name) & ":"
       for l in byFn[f].lines: o.add "    " & l
+    var empty = true   # no field, no member: an empty object
+    for k in bodyAt ..< o.len:
+      if o[k].strip.len > 0: empty = false
+    if empty:
+      o.setLen bodyAt
+      o.add "  ..."
     o.add ""
   # module-level fns: constructors, statics, free fns
   for ti in m.types.values:
