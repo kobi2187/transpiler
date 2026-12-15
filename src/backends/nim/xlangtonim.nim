@@ -313,6 +313,14 @@ proc conv_xnkFile(node: XLangNode, ctx: TransformContext): MyNimNode =
     if decl.kind != xnkImport:
       result.add(convertToNimAST(decl, ctx))
 
+  # the Nim modules the conversion found it needs (`tables` for a map
+  # literal...), first in the file
+  let needed = ctx.getImports()
+  if needed.len > 0:
+    let imp = newNimNode(nnkImportStmt)
+    for m in needed: imp.add(newIdentNode(m))
+    result.insert(0, imp)
+
 proc conv_xnkModule(node: XLangNode, ctx: TransformContext): MyNimNode =
   # Nim doesn't have a direct equivalent to Java's module system
   # We'll create a comment node to preserve the information
@@ -438,6 +446,14 @@ proc conv_xnkMethodDecl(node: XLangNode, ctx: TransformContext): MyNimNode =
   # Add receiver as first parameter if present (Go methods)
   if node.receiver.isSome():
     formalParams.add(convertToNimAST(node.receiver.get, ctx))
+  elif ctx.isInClassScope() and not node.methodIsStatic and not node.mbody.isNil:
+    # a class's own method (Java, C#, Scala, Kotlin, Crystal...): `self` is
+    # its object, as `this` and the class's fields read it
+    let selfParam = newNimNode(nnkIdentDefs)
+    selfParam.add(newIdentNode("self"))
+    selfParam.add(newIdentNode(ctx.getClassName()))
+    selfParam.add(newEmptyNode())
+    formalParams.add(selfParam)
 
   # Add method parameters
   for param in node.mparams:
@@ -615,7 +631,10 @@ proc conv_xnkMemberAccess(node: XLangNode, ctx: TransformContext): MyNimNode =
     # Check if this identifier might be a type name being used for static member access
     # Type names in C# are PascalCase, Nim modules are snake_case
     let originalName = node.memberExpr.identName
-    if originalName.len > 0 and originalName[0].isUpperAscii:
+    # C#'s namespaces and types are csharp_compat's modules (`Console` is
+    # module `console`); other languages keep the name, which their compat
+    # module or the program declares (`System.out`, `Counter.create`)
+    if ctx.sourceLang == "csharp" and originalName.len > 0 and originalName[0].isUpperAscii:
       # This looks like a type name - convert to snake_case for module access
       let snakeName = pascalToSnake(originalName)
       leftSide = newIdentNode(snakeName)
@@ -1630,15 +1649,30 @@ proc conv_xnkLibDecl(node: XLangNode, ctx: TransformContext): MyNimNode = notYet
 
 ## C#: `foreach (var x in arr) { }`
 ## Nim: `for x in arr:`
+proc loopName(n: XLangNode): string =
+  ## A loop variable's name; `_` for none.
+  if n.isNil: return "_"
+  case n.kind
+  of xnkIdentifier: n.identName
+  of xnkVarDecl, xnkLetDecl: n.declName
+  else: "_"
+
 proc conv_xnkForeachStmt(node: XLangNode, ctx: TransformContext): MyNimNode =
+  ## `for x in xs`; `for i, x in xs` (Go's, PHP's, D's index or key and
+  ## value: Nim's pairs); `for (a, b) in xs` (a tuple taken apart: Rust's,
+  ## Python's, TypeScript's)
   result = newNimNode(nnkForStmt)
-  # For foreach, we only need the variable name, not the full declaration with type
-  # The loop variable type is inferred from the iterable
-  let varName = if node.foreachVar.kind == xnkVarDecl:
-    node.foreachVar.declName  # Just the variable name
+  let v = node.foreachVar
+  if v != nil and v.kind == xnkTupleExpr:
+    if ctx.sourceLang in ["go", "php", "d"]:
+      for el in v.elements: result.add(newIdentNode(loopName(el)))
+    else:
+      let tup = newNimNode(nnkVarTuple)
+      for el in v.elements: tup.add(newIdentNode(loopName(el)))
+      tup.add(newEmptyNode())   # no value: the loop gives it
+      result.add(tup)
   else:
-    "item"  # Fallback
-  result.add(newIdentNode(varName))
+    result.add(newIdentNode(loopName(v)))
   result.add(convertToNimAST(node.foreachIter, ctx))
   result.add(convertToNimAST(node.foreachBody, ctx))
 
@@ -2171,6 +2205,18 @@ proc conv_xnkReferenceType(node: XLangNode, ctx: TransformContext): MyNimNode =
 ## C#: `(int x, string y)`
 ## Nim: `tuple[x: int, y: string]`
 proc conv_xnkTupleType(node: XLangNode, ctx: TransformContext): MyNimNode =
+  # Unnamed elements: Nim spells the anonymous tuple type `(A, B)`.
+  var anyNamed = false
+  for elem in node.tupleTypeElements:
+    if elem.kind == xnkParameter and elem.paramName.len > 0: anyNamed = true
+  if not anyNamed:
+    result = newNimNode(nnkTupleConstr)
+    for elem in node.tupleTypeElements:
+      if elem.kind == xnkParameter:
+        if elem.paramType.isSome(): result.add(convertToNimAST(elem.paramType.get, ctx))
+      else:
+        result.add(convertToNimAST(elem, ctx))
+    return
   result = newNimNode(nnkTupleTy)
   for elem in node.tupleTypeElements:
     # Each element should be a Parameter with paramName and paramType

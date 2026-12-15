@@ -576,6 +576,12 @@ nim_case() {
     else ok "nim: builds, runs: expected/$name.out"; fi
   elif [ "$stage" = "$known" ]; then
     gapped "nim: fails at $stage, as expected/nim.known says"
+    # what it fails on now, to see the work move within a stage
+    case "$stage" in
+      build) grep -m1 'Error' "$dir/nimbuild.log" | sed "s|$dir/||; s/^/       /" ;;
+      translate) grep -m1 'Unsupported\|ERROR:' "$dir/transpile.log" | sed 's/^/       /' ;;
+      run) grep -m2 '^[-+][^-+]' "$dir/nimrun.diff" | sed 's/^/       /' ;;
+    esac
   else
     bad "nim: fails at $stage"
     if [ "$stage" = build ]; then grep -m3 'Error' "$dir/nimbuild.log" | sed "s|$dir/||; s/^/       /"
