@@ -14,7 +14,7 @@ dconstructs translate
 dprobe build
 gap_alias build
 gap_bigint build
-gap_closures translate
+gap_closures build
 gap_concurrency translate
 gap_defer_loop translate
 gap_dynamic build
@@ -69,7 +69,6 @@ rsunit build
 scconstructs translate
 scprobe build
 shapes translate
-switch build
 tsconstructs translate
 tsprobe build
 tuples build

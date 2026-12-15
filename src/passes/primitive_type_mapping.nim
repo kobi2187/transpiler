@@ -47,7 +47,7 @@ proc languageTypes(lang: string): Table[string, string] =
   of "go":
     own = @[("int", "int"), ("uint", "uint"), ("byte", "uint8"), ("rune", "int32"),
             ("float32", "float32"), ("float64", "float64"), ("uintptr", "uint"),
-            ("error", "string")]
+            ("error", "GoError")]
   of "nim":
     own = @[("int", "int"), ("uint", "uint"), ("float", "float"), ("byte", "byte")]
   of "rust":

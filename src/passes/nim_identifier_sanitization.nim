@@ -13,7 +13,7 @@
 import core/xlangtypes
 import backends/nim/naming_conventions
 import core/helpers
-import options, sets, tables
+import options, sets, tables, strutils
 
 type
   SanitizationContext = object
@@ -21,6 +21,7 @@ type
     existingIdentifiers: HashSet[string]  # All identifiers found in original tree
     usedIdentifiers: HashSet[string]      # Identifiers used after sanitization
     renameMap: Table[string, string]      # Original -> Sanitized mapping
+    packages: HashSet[string]             # Go: names of imported packages
 
 proc collectIdentifier(ctx: var SanitizationContext, ident: string) =
   ## Collect an identifier from the original tree
@@ -205,6 +206,11 @@ proc sanitizeNodeIdentifiers(node: var XLangNode, ctx: var SanitizationContext) 
   of xnkIdentifier:
     node.identName = getSanitizedIdentifier(ctx, node.identName)
   of xnkMemberAccessExpr:
+    # A Go package's member keeps Go's spelling (`fmt.Println`, `sort.Strings`):
+    # gocompat declares it so, and the case keeps `sort.Strings` apart from
+    # the `strings` package.
+    if node.memberExpr.kind == xnkIdentifier and node.memberExpr.identName in ctx.packages:
+      return
     # Member accesses (properties/methods) should be camelCase
     # Skip collision check since they're always qualified (obj.member)
     node.memberName = getSanitizedIdentifier(ctx, node.memberName, convertCase = true, skipCollisionCheck = true)
@@ -263,6 +269,18 @@ proc applyNimIdentifierSanitization*(ast: XLangNode): XLangNode =
     usedIdentifiers: initHashSet[string](),
     renameMap: initTable[string, string]()
   )
+
+  # Go's imported packages: `math/bits` is `bits`, an alias names its own
+  if ast.kind == xnkFile and ast.sourceLang == "go":
+    for d in ast.moduleDecls:
+      if d.kind == xnkImport:
+        var name = d.importPath
+        let slash = name.rfind('/')
+        if slash >= 0: name = name[slash + 1 .. ^1]
+        if d.importAlias.isSome and d.importAlias.get.len > 0: name = d.importAlias.get
+        for b in d.importBindings:
+          if b.localName.len > 0: name = b.localName
+        ctx.packages.incl name
 
   # Phase 1: Collect all identifiers
   var astMut = ast

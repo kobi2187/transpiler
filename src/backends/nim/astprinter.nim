@@ -84,8 +84,11 @@ proc getOpString(n: MyNimNode): string =
   else:
     return ""
 
-proc needsParentheses(child: MyNimNode, parentOp: string): bool =
-  ## Check if a child expression needs parentheses when used with parent operator
+proc needsParentheses(child: MyNimNode, parentOp: string, right = false): bool =
+  ## Check if a child expression needs parentheses when used with parent
+  ## operator. The tree already holds the source's grouping: an operand of
+  ## lower precedence needs them, and so does a right operand of equal
+  ## precedence (`a - (b - c)`), since Nim's binary operators associate left.
   var childOp: string
 
   if child.kind == nnkInfix:
@@ -99,7 +102,7 @@ proc needsParentheses(child: MyNimNode, parentOp: string): bool =
   let childPrec = getOperatorPrecedence(childOp)
   let parentPrec = getOperatorPrecedence(parentOp)
 
-  # Need parens if child has lower precedence than parent
+  if right and parentOp != "^": return childPrec <= parentPrec
   return childPrec < parentPrec
 
 proc renderInfix(n: MyNimNode): string =
@@ -112,7 +115,7 @@ proc renderInfix(n: MyNimNode): string =
   # Add parentheses if needed based on precedence
   if needsParentheses(n[InfixLeft], opStr):
     lhs = "(" & lhs & ")"
-  if needsParentheses(n[InfixRight], opStr):
+  if needsParentheses(n[InfixRight], opStr, right = true):
     rhs = "(" & rhs & ")"
 
   result = lhs & " " & op & " " & rhs
@@ -271,7 +274,7 @@ proc renderBlockStmt(n: MyNimNode): string =
   if n[BlockLabel].kind != nnkEmpty:
     result = ind() & "block " & renderNode(n[BlockLabel]) & ":\n"
   else:
-    result = ""
+    result = ind() & "block:\n"
   incIndent()
   result &= renderNode(n[BlockBody])
   decIndent()
@@ -474,7 +477,27 @@ proc renderFormalParams(n: MyNimNode): string =
     if returnType != "void":
       result &= ": " & returnType
 
+proc lambdaTyped(n: MyNimNode): bool =
+  ## every parameter has a type: the literal can be a plain `proc`
+  if n.len <= LambdaFormalParams or n[LambdaFormalParams].kind != nnkFormalParams: return false
+  let params = n[LambdaFormalParams]
+  for i in 1 ..< params.len:
+    if params[i].kind == nnkIdentDefs and params[i][params[i].len - 2].kind == nnkEmpty: return false
+  true
+
 proc renderLambda(n: MyNimNode): string =
+  if lambdaTyped(n):
+    # `proc (i, j: int): bool = e`, or with statements, the body on its own
+    # lines below the statement that holds the literal
+    result = "proc " & renderFormalParams(n[LambdaFormalParams]) & " ="
+    let body = n[LambdaBody]
+    let v = if body.kind == nnkEmpty: nil else: valueOf(body)
+    if v != nil and v.kind notin {nnkIfStmt, nnkLambda}:
+      return result & " " & renderNode(v)
+    incIndent()
+    result &= "\n" & renderNode(body)
+    decIndent()
+    return result & "\n" & ind()
   # Lambda using sugar module's => syntax: (params) => body
   # Much cleaner than proc syntax for inline lambdas
   result = "("
@@ -765,6 +788,10 @@ proc renderNode(n: MyNimNode): string =
     result = renderTableConstr(n)
   of nnkObjConstr:
     result = renderObjConstr(n)
+  of nnkAddr:
+    let operand = renderNode(n[0])
+    result = "addr " & (if n[0].kind in {nnkIdent, nnkDotExpr, nnkBracketExpr}: operand
+                        else: "(" & operand & ")")
   of nnkCast:
     result = renderCast(n)
   of nnkExprColonExpr:
@@ -787,6 +814,9 @@ proc renderNode(n: MyNimNode): string =
     result = renderStmtList(n)
   of nnkBlockStmt:
     result = renderBlockStmt(n)
+  of nnkWhenStmt:
+    let asIf = renderIfStmt(n)         # same shape as an if: swap the keyword
+    result = ind() & "when " & asIf[ind().len + 3 .. ^1]
   of nnkIfStmt:
     result = renderIfValue(n)   # renderStmtOrExpr takes the statement form
   of nnkElifBranch:
