@@ -1,4 +1,7 @@
 counter 7
 fib 55 total 17 4
 neg zero pos
+1.5 -1.5 1.5
+127 10
+true false false
 exit=0

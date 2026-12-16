@@ -36,7 +36,7 @@ fn classify({x: int}) -> str:
 fn main() [io]:
   var c = {start: 3} newCounter
   c.inc {by: 4}
-  {text: "" + ("counter " + c.n.toStr)} printLine
+  {text: "counter " + c.n.toStr} printLine
   var xs = [5, 3, 8]
   xs = xs.push {value: 1}
   var total = 0
@@ -44,4 +44,4 @@ fn main() [io]:
     total += x
   let tmp = {n: 10} fib
   {text: "fib " + tmp.toStr + " total " + total.toStr + " " + xs.len.toStr} printLine
-  {text: "" + ({x: -2} classify + " " + {x: 0} classify + " " + {x: 7} classify)} printLine
+  {text: {x: -2} classify + " " + {x: 0} classify + " " + {x: 7} classify} printLine

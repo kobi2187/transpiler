@@ -95,10 +95,17 @@
 # `--defects` runs tests/tuck/defects/*.tuck instead: hand-written Tuck that
 # reproduces a defect in the Tuck compiler (GAPS.md, part 2), each saying
 # how it shows (`# reproduces: check-crash`, `check-accepts-build-fails`,
-# `check-refuses`, `run-traps`). DEFECT while it still does; a failure once
-# it no longer does, so the report and the emitter's workaround are revisited.
+# `check-refuses`, `run-traps`, `run-crashes`); one that shows on a single
+# backend names it (`# backend: odin` or `dlang`), and is built with that one.
+# DEFECT while it still does; a failure once it no longer does, so the report
+# and the emitter's workaround are revisited.
 #
-# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs | --defects] [NAME...]
+# `--nim` runs every case through the Nim backend instead (`--target-lang:nim`,
+# the transpiler's default target): its Nim built against src/runtime and
+# compat_libs, run, and compared with the same expected output, the known
+# failures listed in expected/nim.known (see nim_case).
+#
+# Usage: tests/tuck/run.sh [--bless | --reference | --verify-reference | --dirs | --defects | --nim] [NAME...]
 
 set -u
 
@@ -113,12 +120,14 @@ bless=0
 reference=""
 dirs=0
 defects=0
+nimmode=0
 names=()
 for a in "$@"; do
   case "$a" in
     --bless) bless=1 ;;
     --dirs) dirs=1 ;;
     --defects) defects=1 ;;
+    --nim) nimmode=1 ;;
     --reference) reference=write ;;
     --verify-reference) reference=verify ;;
     *) names+=("$a") ;;
@@ -134,6 +143,13 @@ skipped() { echo -e "  ${YELLOW}SKIP${NC} $1"; skip=$((skip + 1)); }
 
 # --- tools -------------------------------------------------------------------
 
+# The translation builds against Tuck's project stdlib (`--stdlib:stdlib-project`,
+# tuck/stdlib-project/modules), which shadows std/ and adds what std/ lacks
+# (math's fmod, floor, the float <-> bits casts). TUCK_STDLIB= (empty) builds
+# against std/ instead.
+TUCK_STDLIB="${TUCK_STDLIB-stdlib-project}"
+STDLIB_FLAG=()
+[ -n "$TUCK_STDLIB" ] && STDLIB_FLAG=("--stdlib:$TUCK_STDLIB")
 TUCK="${TUCK:-}"
 if [ -z "$TUCK" ]; then
   if command -v tuck >/dev/null 2>&1; then TUCK="$(command -v tuck)"
@@ -416,7 +432,7 @@ to_xljs() {
             || { echo "D parse failed"; return 1; } ;;
     *.hx) command -v haxe >/dev/null 2>&1 || { echo "no haxe"; return 2; }
           # a typing macro: Haxe types the module, the macro writes its XLang
-          (cd "$(dirname "$src")" && haxe -cp . -cp "$ROOT/src/parsers/haxe" --main "$name" --no-output \
+          (cd "$(dirname "$src")" && haxe -cp . -cp "$ROOT/src/parsers/haxe/neutral_std" -cp "$ROOT/src/parsers/haxe" --main "$name" --no-output \
              --macro "HaxeToXLang.run('$name')") > "$dir/$name.xljs" 2> "$dir/parse.log" \
             && [ -s "$dir/$name.xljs" ] || { echo "Haxe parse failed"; return 1; } ;;
     *.rs) command -v cargo >/dev/null 2>&1 || { echo "no cargo"; return 2; }
@@ -462,7 +478,7 @@ run_case() {
   # `tuck ch` gives while a gap Tuck refuses is open (GAPS.md): a ratchet
   # like .gap, GAP while the refusal is exactly that, failing once it checks.
   local refused="$EXPECTED/$name.refused"
-  if (cd "$dir" && "$TUCK" ch "$name.tuck") > "$dir/check.log" 2>&1; then
+  if (cd "$dir" && "$TUCK" ch "$name.tuck" "${STDLIB_FLAG[@]}") > "$dir/check.log" 2>&1; then
     if [ -f "$refused" ]; then
       bad "tuck ch passes, and the refusal is gone: remove expected/$name.refused"; return
     fi
@@ -480,7 +496,7 @@ run_case() {
   fi
 
   # 3. build
-  if (cd "$dir" && "$TUCK" b "$name.tuck") > "$dir/build.log" 2>&1 && [ -x "$dir/$name" ]; then
+  if (cd "$dir" && "$TUCK" b "$name.tuck" "${STDLIB_FLAG[@]}") > "$dir/build.log" 2>&1 && [ -x "$dir/$name" ]; then
     ok "tuck b"
   else
     bad "tuck b"; tail -20 "$dir/build.log" | sed 's/^/       /'; return
@@ -509,6 +525,68 @@ run_case() {
   else
     bad "runs: expected/$name.out"; head -20 "$dir/run.diff" | sed 's/^/       /'
     [ -f "$gap" ] && echo "       (and not expected/$name.gap either)"
+  fi
+}
+
+nim_case() {
+  # The same case through the Nim backend (`--target-lang:nim`, the
+  # transpiler's default target): its Nim built against src/runtime (the
+  # language compat modules), run, and compared with the source's output.
+  # expected/nim.known lists the cases the Nim backend still fails, each with
+  # the stage it fails at (`translate`, `build` or `run`): a ratchet. A case
+  # failing elsewhere is a failure, and one that passes fails until its line
+  # is taken out, so the list only shrinks (--nim --bless rewrites it).
+  local src="$1" name; name="$(basename "${src%.*}")"
+  local dir="$WORK/$name"
+  echo "$name (nim)"
+  local why; why="$(to_xljs "$src" "$name")"; local rc=$?
+  if [ $rc -eq 2 ]; then skipped "$name: $why"; return; fi
+  if [ $rc -ne 0 ]; then bad "$name: $why"; return; fi
+  local known=""; [ -f "$EXPECTED/nim.known" ] && known="$(awk -v n="$name" '$1 == n {print $2}' "$EXPECTED/nim.known")"
+  local stage=""
+  rm -rf "$dir/nimout"
+  (cd "$dir" && "$WORK/transpiler" "$name.xljs" --target-lang:nim --out:"$dir/nimout") \
+    > "$dir/transpile.log" 2>&1
+  if [ -f "$dir/nimout/$name.nim" ] && ! grep -q '^ERROR in' "$dir/transpile.log"; then
+    cp "$dir/nimout/$name.nim" "$dir/$name.nim"
+  else
+    stage="translate"
+  fi
+  if [ -n "$stage" ]; then :
+  elif (cd "$dir" && nim c --hints:off --warnings:off -p:"$ROOT/src/runtime" -p:"$ROOT/compat_libs" \
+        -o:"$dir/$name.bin" "$name.nim") > "$dir/nimbuild.log" 2>&1; then
+    (cd "$dir" && "./$name.bin" > "$dir/nimrun.out" 2> "$dir/nimrun.err"; echo "exit=$?" >> "$dir/nimrun.out")
+    if diff -u "$EXPECTED/$name.out" "$dir/nimrun.out" > "$dir/nimrun.diff" 2>&1; then
+      stage=""
+    else
+      stage="run"
+    fi
+  else
+    stage="build"
+  fi
+  if [ $bless -eq 1 ]; then
+    touch "$EXPECTED/nim.known"
+    awk -v n="$name" '$1 != n' "$EXPECTED/nim.known" > "$EXPECTED/nim.known.new"
+    [ -n "$stage" ] && echo "$name $stage" >> "$EXPECTED/nim.known.new"
+    sort "$EXPECTED/nim.known.new" > "$EXPECTED/nim.known"; rm -f "$EXPECTED/nim.known.new"
+    known="$stage"
+  fi
+  if [ -z "$stage" ]; then
+    if [ -n "$known" ]; then bad "nim: builds and runs as the source does: take $name out of expected/nim.known"
+    else ok "nim: builds, runs: expected/$name.out"; fi
+  elif [ "$stage" = "$known" ]; then
+    gapped "nim: fails at $stage, as expected/nim.known says"
+    # what it fails on now, to see the work move within a stage
+    case "$stage" in
+      build) grep -m1 'Error' "$dir/nimbuild.log" | sed "s|$dir/||; s/^/       /" ;;
+      translate) grep -m1 'Unsupported\|ERROR:' "$dir/transpile.log" | sed 's/^/       /' ;;
+      run) grep -m2 '^[-+][^-+]' "$dir/nimrun.diff" | sed 's/^/       /' ;;
+    esac
+  else
+    bad "nim: fails at $stage"
+    if [ "$stage" = build ]; then grep -m3 'Error' "$dir/nimbuild.log" | sed "s|$dir/||; s/^/       /"
+    elif [ "$stage" = translate ]; then grep -m2 'Unsupported\|ERROR\|Error' "$dir/transpile.log" | sed 's/^/       /'
+    else head -12 "$dir/nimrun.diff" | sed 's/^/       /'; fi
   fi
 }
 
@@ -625,12 +703,21 @@ defect_case() {
     cp "$src" "$d/"
   fi
   local how; how="$(sed -n 's/^# reproduces: //p' "$src")"
+  # `# backend: odin` (or dlang): the one backend the defect shows on
+  local backend; backend="$(sed -n 's/^# backend: //p' "$src")"
+  local bflags=() bin="$name"
+  case "$backend" in
+    odin) bflags=(--odin); bin="${name}_odin" ;;
+    dlang) bflags=(--dlang); bin="${name}_d" ;;
+  esac
   local shows=0 got
-  if ! (cd "$d" && "$TUCK" ch "$name.tuck") > "$d/ch.log" 2>&1; then
+  if ! (cd "$d" && "$TUCK" ch "$name.tuck" "${STDLIB_FLAG[@]}") > "$d/ch.log" 2>&1; then
     if grep -q 'unhandled exception\|AssertionDefect' "$d/ch.log"; then got=check-crash; else got=check-refuses; fi
-  elif ! (cd "$d" && "$TUCK" b "$name.tuck") > "$d/b.log" 2>&1 || [ ! -x "$d/$name" ]; then
+  elif ! (cd "$d" && "$TUCK" b "$name.tuck" "${bflags[@]}" "${STDLIB_FLAG[@]}") > "$d/b.log" 2>&1 || [ ! -x "$d/$bin" ]; then
     got=check-accepts-build-fails
-  elif ! (cd "$d" && "./$name") > "$d/run.log" 2>&1 && grep -q 'Defect\|overflow' "$d/run.log"; then
+  elif ! (cd "$d" && "./$bin") > "$d/run.log" 2>&1 && grep -q 'SIGSEGV\|Segmentation' "$d/run.log"; then
+    got=run-crashes
+  elif grep -q 'Defect\|overflow' "$d/run.log"; then
     got=run-traps
   else
     got=works
@@ -706,14 +793,14 @@ project_case() {
   for m in "$d"/out/*.tuck; do
     case "$(basename "$m")" in *compat.tuck|xlcore.tuck) continue ;; esac
     grep -q '^fn main(' "$m" && main="$m"
-    if ! (cd "$d/out" && "$TUCK" ch "$(basename "$m")") > "$d/check.log" 2>&1; then
+    if ! (cd "$d/out" && "$TUCK" ch "$(basename "$m")" "${STDLIB_FLAG[@]}") > "$d/check.log" 2>&1; then
       failed=1; bad "tuck ch $(basename "$m")"; head -5 "$d/check.log" | sed 's/^/       /'
     fi
   done
   [ $failed -eq 0 ] && ok "tuck ch: every module"
   [ -n "$main" ] || { bad "no module holds fn main"; return; }
   local mn; mn="$(basename "${main%.tuck}")"
-  if (cd "$d/out" && "$TUCK" b "$mn.tuck") > "$d/build.log" 2>&1 && [ -x "$d/out/$mn" ]; then ok "tuck b"
+  if (cd "$d/out" && "$TUCK" b "$mn.tuck" "${STDLIB_FLAG[@]}") > "$d/build.log" 2>&1 && [ -x "$d/out/$mn" ]; then ok "tuck b"
   else bad "tuck b"; tail -10 "$d/build.log" | sed 's/^/       /'; return; fi
   (cd "$d/out" && "./$mn" > "$d/run.out" 2> "$d/run.err"; echo "exit=$?" >> "$d/run.out")
   if diff -u "$p/expected.out" "$d/run.out" > "$d/run.diff"; then ok "runs: $name/expected.out"
@@ -729,9 +816,12 @@ for src in "$CASES"/*.xlang "$CASES"/*.go "$CASES"/*.cs "$CASES"/*.rs "$CASES"/*
   [ -e "$src" ] || continue
   name="$(basename "${src%.*}")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi
-  if [ -n "$reference" ]; then reference_case "$src"; else run_case "$src"; fi
+  if [ -n "$reference" ]; then reference_case "$src"
+  elif [ $nimmode -eq 1 ]; then nim_case "$src"
+  else run_case "$src"; fi
 done
 for p in "$HERE"/projects/*/; do
+  [ $nimmode -eq 1 ] && break   # project mode is the Tuck backend's
   p="${p%/}"; [ -d "$p" ] || continue
   name="$(basename "$p")"
   if [ ${#names[@]} -gt 0 ] && [[ ! " ${names[*]} " =~ " $name " ]]; then continue; fi

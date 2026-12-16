@@ -68,6 +68,9 @@ type
     name: string
     isMap: bool
     key, elem: TType
+    guessed: bool        ## elem came from a branch, not from the context
+    written: seq[tuple[at: int, line: string, value: Ex]]
+      ## a choice's int-valued branch lines, to widen when a later one is a float
 
   Emitter* = ref object
     m: Model
@@ -243,6 +246,17 @@ proc stub(e: Emitter, base: string, params: seq[tuple[name: string, typ: TType]]
     for f in ti.fields:
       if f.name == key: members = true
   if key in libFieldNames(): members = true   # a helper record's field (Map's `values`)
+  # a field of a fn's result record (write-back params come back in one, `ret.a`)
+  proc resultField(f: FnInfo): bool =
+    if f.ret != nil and f.ret.kind == tkRecord:
+      for fl in f.ret.fields:
+        if fl.name == key: return true
+  for fs in e.m.fns.values:
+    for f in fs:
+      if f.resultField: members = true
+  for ti in e.m.types.values:
+    for f in ti.methods & ti.statics:
+      if f.resultField: members = true
   if (key in e.m.taken or members) and key notin e.stubs:
     key = e.m.taken.fresh(key & "Stub")
   else:
@@ -393,6 +407,58 @@ proc condOf(e: Emitter, n: XLangNode): Ex =
   ## Condition `n` as a bool.
   e.truthy(e.expr(n, tBool))
 
+proc built(ti: TypeInfo): string =
+  ## What a value of object `ti` is built with: its name, or for a record
+  ## written as a one-variant sum (`asVariant`) that variant.
+  if ti.asVariant: ti.name & "." & ti.name else: ti.name
+
+proc markVariantRecords(m: Model) =
+  ## A data record (no methods; constructors build it) that holds a sum type
+  ## which holds the record again (Haxe's macro AST: `Expr` holds an
+  ## `ExprDef`, whose variants hold `Expr`s) cannot be a Tuck record: a record
+  ## has no variant to end the chain (TK-TY17). As a one-variant sum, the
+  ## cycle runs through sums only, whose recursive edges Tuck gives handles,
+  ## and the sum's other variants end it.
+  var byName: Table[string, TypeInfo]
+  for ti in m.types.values: byName[ti.name] = ti
+  proc targets(ti: TypeInfo): seq[TypeInfo] =
+    proc reach(t: TType, into: var seq[TypeInfo]) =
+      if t.isNil: return
+      case t.kind
+      of tkNamed:
+        if t.name in byName: into.add byName[t.name]
+      of tkOpt: reach(t.elem, into)
+      else: discard
+    var r: seq[TypeInfo]
+    case ti.kind
+    of tyObject:
+      for f in ti.fields: reach(f.typ, r)
+    of tySum:
+      for v in ti.variants:
+        for f in v.fields: reach(f.typ, r)
+    else: discard
+    r
+  for ti in m.types.values:
+    if ti.kind != tyObject or ti.methods.len > 0 or ti.fields.len == 0:
+      continue
+    # does a path of fields from ti come back to ti through a sum? A sum's
+    # other variants end the chain; record to record (`next: Node`), nothing
+    # does, and that stays refused (GAPS.md 2)
+    var seen: HashSet[string]
+    var stack: seq[(TypeInfo, bool)]
+    for t in targets(ti): stack.add (t, t.kind == tySum)
+    var found = false
+    while stack.len > 0 and not found:
+      let (cur, viaSum) = stack.pop()
+      if cur == ti:
+        if viaSum: found = true
+        continue
+      let key = cur.name & (if viaSum: "+" else: "-")
+      if key in seen: continue
+      seen.incl key
+      for t in targets(cur): stack.add (t, viaSum or t.kind == tySum)
+    if found: ti.asVariant = true
+
 proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
   ## Tuck has no uninitialised `var`: every declaration gets a value.
   if t.isNil: return e.hole("default value", tInt)
@@ -444,7 +510,7 @@ proc defaultValue(e: Emitter, t: TType, depth = 0): Ex =
         let d = e.asPayload(e.defaultValue(f.typ, depth + 1))
         parts.add f.name & ": " & d.code
       e.building.excl ti.name
-      ex("{" & parts.join(", ") & "} " & ti.name, t, fCall)
+      ex("{" & parts.join(", ") & "} " & ti.built, t, fCall)
 
 proc callMethod(e: Emitter, recv: Ex, f0: FnInfo, args: seq[XLangNode],
                 expected: TType = nil): Ex
@@ -522,6 +588,7 @@ proc compatModulesOf(lang: string): seq[string] =
   of "php": @["phpcompat"]
   of "typescript": @["tscompat"]
   of "d": @["dcompat"]
+  of "haxe": @["haxecompat"]
   else: @[]
 
 proc kindNames(lang: string, t: TType): seq[string] =
@@ -590,6 +657,14 @@ proc kindNames(lang: string, t: TType): seq[string] =
     of tkInt: @["Int"]
     of tkFloat: @["Double"]
     of tkBool: @["Boolean"]
+    else: @[]
+  of "haxe":
+    # haxe.io.Bytes is a Seq[u8] marked `bytes` (haxecompat's `Bytes_*`)
+    if t.kind == tkSeq and t.name == "bytes": @["Bytes"]
+    elif t.kind == tkSeq and t.name == "hxlist": @["HxList", "Array"]
+    elif t.kind == tkSeq: @["Array"]
+    elif t.kind == tkStr: @["String"]
+    elif t.kind == tkMap: @["HxMap"]   # Map, StringMap, IntMap: haxecompat's `HxMap_*`
     else: @[]
   else: @[]
 
@@ -847,7 +922,7 @@ proc compatCall(e: Emitter, bases: seq[string], args: seq[Ex],
       e.useLibFn f
       var ret = if f.ret.len == 0: tVoid else: subst(libType(f.ret), f.generics, binds)
       if ret.kind == tkSeq:
-        for t in ["set", "sortedset"]:
+        for t in ["set", "sortedset", "bytes"]:
           if t in f.tags: ret.name = t
         if "chars" in f.tags: ret.elem = tChar
       if ret.kind == tkStr and "char" in f.tags: ret = tChar
@@ -920,9 +995,44 @@ proc intLiteralText(raw: string): string =
     try: return $cast[BiggestInt](parseBiggestUInt(s))
     except ValueError: return "0"
 
+proc hexFloat(s: string): string =
+  ## `0x1.8p3` (C99, Java, D): its value as a decimal Tuck reads, exact to
+  ## the double; "" when `s` is not one.
+  let pPos = s.find({'p', 'P'})
+  if pPos < 0 or s.len < 3 or s[0] != '0' or s[1] notin {'x', 'X'}: return ""
+  let mant = s[2 ..< pPos]
+  var digits = ""
+  var frac = 0
+  var seenDot = false
+  for c in mant:
+    if c == '.': seenDot = true
+    elif c in HexDigits:
+      digits.add c
+      if seenDot: inc frac
+    else: return ""
+  # the leading zeros carry nothing; past 16 digits a double is rounded anyway
+  digits = digits.strip(leading = true, trailing = false, chars = {'0'})
+  var drop = 0
+  while digits.len > 16:
+    digits.setLen digits.len - 1
+    inc drop
+  var expo: int
+  try: expo = parseInt(s[pPos + 1 .. ^1])
+  except ValueError: return ""
+  let m = if digits.len == 0: 0'u64 else: fromHex[uint64](digits)
+  let v = float64(m) * pow(2.0, float64(expo - 4 * frac + 4 * drop))
+  result = $v
+  if result.contains({'e', 'E'}) and '.' notin result.split({'e', 'E'})[0]:
+    let parts = result.split({'e', 'E'})
+    result = parts[0] & ".0e" & parts[1]
+  elif '.' notin result and 'e' notin result and 'n' notin result:
+    result.add ".0"
+
 proc floatLiteral(raw: string): string =
   var s = raw.replace("_", "")
-  while s.len > 0 and s[^1] in {'f', 'F', 'd', 'D', 'm', 'M'}: s.setLen s.len - 1
+  while s.len > 0 and s[^1] in {'f', 'F', 'd', 'D', 'm', 'M', 'L'}: s.setLen s.len - 1
+  let hex = hexFloat(s)
+  if hex.len > 0: return hex
   if s.startsWith("."): s = "0" & s
   let ePos = s.find({'e', 'E'})
   var mant = if ePos >= 0: s[0 ..< ePos] else: s
@@ -1137,6 +1247,22 @@ proc singleWriteBack(f: FnInfo): bool =
   ## A void fn with one write-back param returns just that param's value.
   f.writeBack.len == 1 and f.origRet.kind == tkVoid
 
+proc wbField(e: Emitter, f: FnInfo, i: int, fresh = false): string =
+  ## The field of a write-back fn's result that carries parameter `i` back:
+  ## its name, unless a module-level fn or value has it (`ret.a` would read
+  ## as a call of `a`: fields and fns share the call namespace).
+  let pos = f.writeBack.find(i)
+  if not fresh and f.ret != nil and f.ret.kind == tkRecord and f.origRet != nil and pos >= 0:
+    # settled already (a fn of another module): the result's own field
+    # after the fn's own result: its fields when it is a record (Go's several
+    # results), else one `v0`, else nothing
+    let own = if f.origRet.kind == tkRecord: f.origRet.fields.len
+              elif f.origRet.kind == tkVoid: 0 else: 1
+    let at = own + pos
+    if at < f.ret.fields.len: return f.ret.fields[at].name
+  let n = f.params[i].name
+  if n in e.m.moduleValues or n in e.m.fns: n & "Out" else: n
+
 proc writeBack(e: Emitter, call: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
   ## A call to a fn with write-back params: its result bound to a temp, each
   ## write-back argument that is a place assigned what the callee left in it,
@@ -1152,7 +1278,7 @@ proc writeBack(e: Emitter, call: Ex, f: FnInfo, args: seq[XLangNode]): Ex =
     if a.kind == xnkRefExpr: a = a.refExpr
     if rootName(a).len == 0: continue   # not a place: nobody sees the write
     let target = e.assignTarget(a)
-    e.pre.add target.code & " = " & t & (if f.singleWriteBack: "" else: "." & f.params[i].name)
+    e.pre.add target.code & " = " & t & (if f.singleWriteBack: "" else: "." & e.wbField(f, i))
   if f.origRet.kind == tkVoid: ex("", tVoid)
   elif f.origRet.kind == tkRecord: ex(t, f.origRet)
   else: ex(t & ".v0", f.origRet, fChain)
@@ -1208,8 +1334,20 @@ proc callMethod(e: Emitter, recv: Ex, f0: FnInfo, args: seq[XLangNode],
                 expected: TType = nil): Ex =
   let f = e.instanceFor(f0, args, expected)
   e.calls(f)
-  let r = e.asReceiver(recv)
+  var r: Ex
+  if recv.form in {fCall, fIf, fBin, fUnary} and f.src in e.mutators:
+    # `new BaseCode(b).decodeBytes(x)`: a method that changes its object
+    # needs a `var` to change, even a temporary one
+    let name = e.temp()
+    e.pre.add "var " & name & " = " & recv.code
+    r = ex(name, recv.typ)
+  else:
+    r = e.asReceiver(recv)
   if f.params.len == 0:
+    if '.' in r.code and e.cls != nil and e.cls.findMethods(f.name).len > 0 and f.owner != e.cls:
+      # through a field, beside the enclosing class's member of that name: the
+      # bare form reaches the enclosing one (tuck#254), the payload form not
+      return ex(r.code & "." & f.name & " {}", f.ret, fCall)
     result = ex(r.code & "." & f.name, f.ret, fChain)
     result.ifaceRead = f.owner != nil and f.owner.kind == tyInterface
     return
@@ -1269,8 +1407,8 @@ proc namesValue(e: Emitter, n: XLangNode): bool =
   ## `Direction.RIGHT.equals(x)` and `BASE32.charAt(i)` are method calls.
   proc ofType(ti: TypeInfo, s: string): bool =
     if (ti.src & "." & s) in e.m.classConsts: return true
-    for f in ti.findStatics(s):
-      if f.isGlobal and f.params.len == 0: return true
+    for f in ti.statics:   # by its exact name: `Bytes` is not a static `BYTES`
+      if f.src == s and f.isGlobal and f.params.len == 0: return true
     if ti.kind == tyEnum:
       for (src, _) in ti.enumMembers:
         if src == s: return true
@@ -1318,10 +1456,10 @@ proc toStr(e: Emitter, x: Ex): Ex =
     if c.isSome: return c.get
   if e.m.sourceLang == "d" and x.typ.kind == tkFloat:
     return e.libCall("dFloatStr", @[x], tStr)   # `%g`: `7`, `0.333333`, `1e+06`
-  if e.m.sourceLang in ["typescript", "haxe"] and x.typ.kind == tkFloat:
-    # Haxe's `Std.string` of a Float is the reference interpreter's and the
-    # JS target's text, which is JavaScript's
+  if e.m.sourceLang == "typescript" and x.typ.kind == tkFloat:
     return e.libCall("jsNumStr", @[x], tStr)   # `7`, `0.1`, `1e+21`
+  if e.m.sourceLang == "haxe" and x.typ.kind == tkFloat:
+    return e.libCall("hxFloatStr", @[x], tStr)   # Haxe's interpreter's and JS target's
   if e.m.sourceLang == "nim":
     # `$Green` is the member's name
     let ti = e.m.userType(x.typ)
@@ -1383,6 +1521,12 @@ proc mathCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType): 
     # Python's `math.floor` and `math.ceil` give an int
     if e.m.sourceLang == "python": return some(ex(e.asReceiver(f).code & " ~int", tInt, fUnary))
     return some(f)
+  of "fmod", "mod":
+    # C's fmod: Go's `math.Mod`, Python's `math.fmod`, D's `fmod`
+    if args.len != 2 or (lname == "mod" and e.m.sourceLang != "go"): return none(Ex)
+    let a = e.coerce(e.expr(args[0].argOf, tFloat), tFloat)
+    let b = e.coerce(e.expr(args[1].argOf, tFloat), tFloat)
+    return some(e.libCall("floatRem", @[a, b], tFloat))
   of "log2", "log10", "log1p":
     if args.len != 1: return none(Ex)
     e.useImport "math"
@@ -1401,6 +1545,28 @@ proc mathCall(e: Emitter, name: string, args: seq[XLangNode], expected: TType): 
     let la = e.hoist(ex("{value: " & a.code & "} ln", tFloat, fCall))
     let lb = e.hoist(ex("{value: " & b.code & "} ln", tFloat, fCall))
     return some(ex(la.code & " /f " & lb.code, tFloat, fBin, 2))
+  of "trunc", "truncate", "exp", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+     "cbrt", "round":
+    # std.math's, libm's. `round` only where it is C's (a half away from
+    # zero): Java's, JavaScript's, C#'s and Python's differ, and have their own
+    if args.len != 1: return none(Ex)
+    if lname == "round" and e.m.sourceLang notin ["go", "rust", "d", "nim", "c", "cpp"]:
+      return none(Ex)
+    e.useImport "math"
+    let a = e.asPayload(e.coerce(e.expr(args[0].argOf, tFloat), tFloat))
+    let fname = if lname == "truncate": "trunc" else: lname
+    let r = ex("{value: " & a.code & "} " & fname, tFloat, fCall)
+    # Python's `math.trunc` gives an int, as its floor and ceil do
+    if lname == "trunc" and e.m.sourceLang == "python": return some(ex(e.asReceiver(r).code & " ~int", tInt, fUnary))
+    return some(r)
+  of "atan2", "hypot":
+    if args.len != 2: return none(Ex)
+    e.useImport "math"
+    let a = e.asPayload(e.coerce(e.expr(args[0].argOf, tFloat), tFloat))
+    let b = e.asPayload(e.coerce(e.expr(args[1].argOf, tFloat), tFloat))
+    let fields = if lname == "atan2": ("y", "x") else: ("x", "y")
+    return some(ex("{" & fields[0] & ": " & a.code & ", " & fields[1] & ": " & b.code & "} " & lname,
+                   tFloat, fCall))
   of "sqrt", "sin", "cos", "ln":
     if args.len != 1: return none(Ex)
     e.useImport "math"
@@ -1476,6 +1642,27 @@ proc pickByTypes(e: Emitter, cands: seq[FnInfo], args: seq[XLangNode]): FnInfo =
       bestScore = score
   if result.isNil: result = same[0]
 
+const MathNames = ["ceil", "floor", "round", "trunc", "abs", "sqrt", "min", "max", "pow",
+                   "exp", "ln", "log", "log2", "log10", "sin", "cos", "tan", "hypot"]
+  ## builtins a program's own fn may share a name with (pixie's `ceil(image)`)
+
+proc argsFit(e: Emitter, f: FnInfo, args: seq[XLangNode]): bool =
+  ## Whether `args` can be `f`'s: false only for a clear mismatch, a number,
+  ## text or truth value where `f` takes one of the program's own types (or
+  ## the reverse), so that `ceil(x)` of a float is the builtin's.
+  let saved = e.mark
+  var ts: seq[TType]
+  for a in args: ts.add e.expr(a.argOf).typ
+  e.rewind saved
+  const Plain = {tkInt, tkFloat, tkStr, tkBool}
+  for i, p in f.params:
+    if i >= ts.len: break
+    let t = ts[i]
+    if t.isNil or p.typ.isNil: continue
+    if (t.kind in Plain and p.typ.kind == tkNamed) or (p.typ.kind in Plain and t.kind == tkNamed):
+      return false
+  true
+
 proc fieldValues(e: Emitter, ti: TypeInfo): seq[string] =
   ## `name: value` for every field of `ti`, from its initializer or its
   ## type's zero value. An initializer may read a field initialized before
@@ -1526,12 +1713,12 @@ proc construct(e: Emitter, ti: TypeInfo, args: seq[XLangNode], expected: TType):
     for a in args:
       if a.kind == xnkArgument and a.argName.isSome: named = true
     if args.len == 0 and ti.fields.len > 0:
-      return ex("{" & e.fieldValues(ti).join(", ") & "} " & ti.name, named(ti.name), fCall)
+      return ex("{" & e.fieldValues(ti).join(", ") & "} " & ti.built, named(ti.name), fCall)
     if args.len == 0 or args.len == ti.fields.len or named:
       var params: seq[ParamInfo]
       for fl in ti.fields:
         params.add ParamInfo(src: fl.src, name: fl.name, typ: fl.typ, default: fl.init)
-      return ex(e.payload(params, args) & " " & ti.name, named(ti.name), fCall)
+      return ex(e.payload(params, args) & " " & ti.built, named(ti.name), fCall)
   e.hole("new " & ti.src & " with " & $args.len & " arguments", named(ti.name))
 
 proc seqMethod(e: Emitter, recvNode: XLangNode, recv: Ex, name: string,
@@ -1632,15 +1819,38 @@ proc compPush(e: Emitter, args: seq[XLangNode]): Ex =
     e.line c.name & " = " & c.name & ".push {value: " & v.code & "}"
   ex("", tVoid)
 
+proc widenChoice(e: Emitter, c: Comp) =
+  ## The int-valued lines a choice wrote before a branch turned out a float,
+  ## rewritten as floats. A literal stays: Tuck takes `0` into an f64.
+  for w in c.written:
+    if w.value.code.allCharsInSet({'0'..'9', '-'}): continue
+    var at = w.at
+    if at >= e.lines.len or e.lines[at] != w.line: at = e.lines.find(w.line)
+    if at < 0: continue
+    let lead = w.line[0 ..< w.line.len - w.line.strip(trailing = false).len]
+    e.lines[at] = lead & c.name & " = " & e.coerce(w.value, tFloat).code
+
 proc choiceSet(e: Emitter, args: seq[XLangNode]): Ex =
   ## A branch's value into the variable its if or switch expression yields.
   let c = e.choices[^1]
-  var v = e.expr(args[0].argOf, c.elem)
-  if c.elem.isKnown: v = e.coerce(v, c.elem)
-  elif v.typ.isKnown and v.typ.kind != tkVoid: e.choices[^1].elem = v.typ
+  var v = e.expr(args[0].argOf, if c.guessed: tUnknown else: c.elem)
+  if c.guessed and c.elem.kind == tkInt and v.typ.kind == tkFloat:
+    # Haxe's `d < 0 ? 0 : d`: the int branch came first, the value is a float
+    e.choices[^1].elem = tFloat
+    e.widenChoice(e.choices[^1])
+  elif c.elem.isKnown: v = e.coerce(v, c.elem)
+  elif v.typ.isKnown and v.typ.kind != tkVoid:
+    e.choices[^1].elem = v.typ
+    e.choices[^1].guessed = true
   if v.form == fEmptyList: v.form = fAtom
   e.flush()
-  e.line c.name & " = " & v.code
+  if v.code.len == 0:
+    # a branch ending in a call with no result (already written): no value
+    return ex("", tVoid)
+  let line = spaces(e.ind) & c.name & " = " & v.code
+  if e.choices[^1].elem.kind == tkInt:
+    e.choices[^1].written.add (e.lines.len, line, v)
+  e.lines.add line
   ex("", tVoid)
 
 proc goBuiltin(e: Emitter, name: string, args: seq[XLangNode], expected: TType,
@@ -2347,6 +2557,25 @@ const JvMutators = ["set", "pop", "poll", "pollFirst", "pollLast", "removeFirst"
 
 proc isSetType(t: TType): bool = t.kind == tkSeq and t.name in ["set", "sortedset"]
 
+proc hxListEnd(e: Emitter, base: XLangNode, recv: Ex, name: string): Ex =
+  ## A haxe.ds.List's `first`, `last` or `pop` (which also takes the first
+  ## out): the element, the zero of its type when the list is empty (Haxe's
+  ## is null, GAPS.md 3).
+  let el = recv.typ.elem
+  let r = e.hoist(recv)
+  let v = e.temp("item")
+  let at = if name == "last": r.code & ".len - 1" else: "0"
+  e.pre.add "var " & v & ": " & $concrete(el) & " = " & e.asPayload(e.defaultValue(el)).code
+  e.preBlock("if " & r.code & ".len > 0:", @[v & " = " & r.code & "[" & at & "]"])
+  if name == "pop":
+    let rest = e.libCall("seqSlice", @[r, ex("1", tInt), ex(r.code & ".len", tInt, fChain)], recv.typ)
+    e.flush()
+    e.line "if " & r.code & ".len > 0:"
+    e.ind += 2
+    discard e.storeBack(base, rest, true)
+    e.ind -= 2
+  ex(v, el)
+
 proc jvMethod(e: Emitter, base: XLangNode, recv: Ex, name: string,
               args: seq[XLangNode], isStmt: bool): Option[Ex] =
   ## What of a Java receiver's methods is language rather than library (the
@@ -2786,6 +3015,29 @@ proc rsOptMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Opti
   else: discard
   none(Ex)
 
+proc scOptMethod(e: Emitter, recv: Ex, name: string, args: seq[XLangNode]): Option[Ex] =
+  ## Scala's `Option[T]` methods on a Tuck `T?`: the same operations as
+  ## Rust's, and `get` on a `None` throws `NoSuchElementException: None.get`
+  ## (an exception: it ends the program, GAPS.md 4).
+  case name
+  of "isEmpty": e.rsOptMethod(recv, "is_none", args)
+  of "isDefined", "nonEmpty": e.rsOptMethod(recv, "is_some", args)
+  of "getOrElse": e.rsOptMethod(recv, "unwrap_or", args)
+  of "get":
+    if args.len != 0: return none(Ex)
+    let el = recv.typ.elem
+    let o = e.named(recv)
+    let u = e.temp("value")
+    e.pre.add "var " & u & ": " & $concrete(el) & " = " & e.asPayload(e.defaultValue(el)).code
+    e.preBlock("if " & o.code & ".ok:", @[u & " = " & o.code & ".value"])
+    e.useImport "console"
+    e.useImport "sys"
+    e.markIo()
+    e.preBlock("else:", @["{text: \"java.util.NoSuchElementException: None.get\"} printError",
+                          "{code: 1} exit"])
+    some(ex(u, el))
+  else: none(Ex)
+
 proc rsResult(e: Emitter, t: TType): TypeInfo =
   ## The `Result` instance `t` names, or nil.
   let ti = e.m.userType(t)
@@ -2962,11 +3214,16 @@ proc rsMethod(e: Emitter, base: XLangNode, name: string,
     else: discard
   of tkFloat:
     case name
-    of "sqrt", "sin", "cos", "ln", "abs", "floor", "ceil", "round", "trunc":
+    of "sqrt", "sin", "cos", "ln", "abs", "floor", "ceil", "round", "trunc", "exp", "tan",
+       "asin", "acos", "atan", "sinh", "cosh", "tanh", "cbrt", "log2", "log10":
       if args.len == 0:
         let m = e.mathCall(if name == "ln": "log" else: name,
                            @[XLangNode(kind: xnkArgument, argValue: base)], tFloat)
         if m.isSome: return m
+    of "atan2", "hypot":
+      # Rust's `y.atan2(x)`, `x.hypot(y)`
+      if args.len == 1:
+        return e.mathCall(name, @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tFloat)
     of "powi", "powf":
       if args.len == 1:
         return e.mathCall("pow", @[XLangNode(kind: xnkArgument, argValue: base), args[0]], tFloat)
@@ -3196,6 +3453,10 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
         if x.typ.kind != tkInt: return e.stubCall("new" & typeName(ctorName(callee)),
                                                   none(Ex), args, stubRet,
                                                   "new " & ctorName(callee))
+        if built.kind == tkSeq and e.m.sourceLang in ["haxe", "typescript"] and
+           ctorName(callee).endsWith("Array") and ctorName(callee) != "Array":
+          # `new Uint8Array(n)`: a typed array is n zeros
+          return e.libCall("seqFilled", @[e.defaultValue(built.elem), x], built)
         discard x   # a capacity: Tuck sizes its lists itself
       elif args.len == 3 and built.kind == tkStr:
         let x = e.expr(args[0].argOf)
@@ -3254,7 +3515,8 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
           c0 = c0.outer
       if name in e.m.fns:
         let f = e.pickByTypes(e.m.fns[name], args)
-        if f != nil: return e.callFn(f, args, expected)
+        if f != nil and (name.toLowerAscii notin MathNames or e.argsFit(f, args)):
+          return e.callFn(f, args, expected)
       # a probe that turns the call down leaves nothing behind: its
       # arguments are read again below
       let saved = e.mark
@@ -3314,6 +3576,13 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
       let k = e.ktMethod(base, name, args, isStmt)
       if k.isSome: return k.get
       e.rewind saved
+    if e.m.sourceLang == "scala":
+      let saved = e.mark
+      let recv = e.expr(base)
+      if recv.typ.kind == tkOpt:
+        let r = e.scOptMethod(recv, name, args)
+        if r.isSome: return r.get
+      e.rewind saved
     # a method of a known receiver
     let recv = e.expr(base)
     let rti = e.m.userType(recv.typ)
@@ -3349,6 +3618,12 @@ proc call(e: Emitter, n: XLangNode, expected: TType, isStmt = false): Ex =
     if e.m.sourceLang in JvmLangs:
       let j = e.jvMethod(base, recv, name, args, isStmt)
       if j.isSome: return j.get
+    if e.m.sourceLang == "haxe" and recv.typ.kind == tkMap and name == "get" and args.len == 1:
+      # a key's value, the zero of its type when absent (Haxe's is null)
+      return e.mapRead(recv, args[0].argOf, "mapGet", recv.typ.elem)
+    if e.m.sourceLang == "haxe" and recv.typ.kind == tkSeq and recv.typ.name == "hxlist" and
+       args.len == 0 and name in ["first", "last", "pop"]:
+      return e.hxListEnd(base, recv, name)
     let s = e.strMethod(recv, name, args)
     if s.isSome: return s.get
     let q = e.seqMethod(base, recv, name, args)
@@ -3517,7 +3792,9 @@ proc memberAccess(e: Emitter, n: XLangNode, expected: TType): Ex =
     of "Values", "values": return ex(e.asReceiver(recv).code & ".values", seqOf(recv.typ.elem), fChain)
     else: discard
   if rti.isNil and recv.typ.kind == tkUnknown:
-    return e.stubCall(name, some(recv), @[], expected, "." & name)
+    # a field read is a value: its stub returns one even with no context
+    return e.stubCall(name, some(recv), @[], (if expected.isNil: tUnknown else: expected),
+                      "." & name)
   e.hole("member " & name & " of " & $recv.typ, expected)
 
 proc isCharEx(x: Ex): bool = x.typ.kind == tkStr and x.typ.name == "char"
@@ -3537,6 +3814,9 @@ proc operands(e: Emitter, n: XLangNode, expected: TType): (Ex, Ex) =
   ## Both sides of an arithmetic operator. In Go a float constant beside an
   ## int is an int constant (`q*1e9`), so it is read with the other side's
   ## type; a literal has no effects, so reading it second changes nothing.
+  ## A text result says nothing of a side's type: `x.low + s` adds an int's
+  ## text, so each side is read as what it is.
+  let expected = if expected != nil and expected.kind == tkStr: nil else: expected
   if e.m.sourceLang == "go" and n.binaryLeft.kind == xnkFloatLit and
      n.binaryRight.kind != xnkFloatLit:
     let r = e.expr(n.binaryRight, expected)
@@ -3658,6 +3938,9 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
     if op in {opAdd, opConcat} and (l.typ.kind == tkStr or r.typ.kind == tkStr or op == opConcat):
       l = e.toStr(l)
       r = e.toStr(r)
+      # `"" + x`, a value's text (Haxe's `Std.string`, Java's idiom): the text alone
+      if l.code == "\"\"": return r
+      if r.code == "\"\"": return l
       return ex(e.asOperand(l, 1, false).code & " + " & e.asOperand(r, 1, true).code,
                 tStr, fBin, 1)
     let trueDiv = op == opDiv and e.m.sourceLang in ["python", "javascript",
@@ -3678,7 +3961,12 @@ proc binary(e: Emitter, n: XLangNode, expected: TType): Ex =
       of opIntDiv: (" /i ", 2)
       else: ((if isF: " /f " else: " /i "), 2)
     if op == opIntDiv and isF:
-      return e.hole("floor division of floats", tFloat)
+      # Python's `//` on floats, floored
+      return e.libCall("floatFloorDiv", @[l, r], tFloat)
+    if op == opMod and isF:
+      # Tuck's `%` takes integers: C's fmod, or Python's floored one
+      let floored = e.m.sourceLang in ["python", "crystal", "ruby"]
+      return e.libCall(if floored: "floatFloorMod" else: "floatRem", @[l, r], tFloat)
     if t.kind == tkInt and op in {opIntDiv, opMod} and e.m.sourceLang in ["python", "crystal", "ruby"]:
       # floored, toward negative infinity: `-7 // 2` is -4, `-7 % 3` is 2
       return e.libCall(if op == opIntDiv: "intFloorDiv" else: "intFloorMod", @[l, r], tInt)
@@ -3874,7 +4162,11 @@ proc valueStmt(e: Emitter, n: XLangNode, expected: TType): Ex =
   e.flush()
   let at = e.lines.len
   e.line ""
-  e.choices.add Comp(name: name, elem: if expected.isNil: tUnknown else: expected)
+  # an int context is a guess, not a rule: `Std.int(f < 0 ? 0. : f) * 255)`
+  # hands its int down to a value that is a float
+  let soft = expected != nil and expected.kind == tkInt
+  e.choices.add Comp(name: name, elem: if expected.isNil: tUnknown else: expected,
+                     guessed: soft)
   e.stmt(tailSet(n))
   let c = e.choices.pop()
   let t = if c.elem.isKnown: c.elem else: tInt
@@ -3930,14 +4222,14 @@ proc denseElements(e: Emitter, elems: seq[XLangNode], expected: TType): seq[XLan
   ## elements as they are when a key or N is not a constant.
   var keyed = false
   for el in elems:
-    if el.kind == xnkAsgn: keyed = true
+    if el != nil and el.kind == xnkAsgn: keyed = true
   let size = if expected != nil and expected.size != nil: e.foldInt(expected.size)
              else: none(BiggestInt)
   if not keyed and (size.isNone or size.get <= elems.len): return elems
   var at = 0
   for el in elems:
     var v = el
-    if el.kind == xnkAsgn:
+    if el != nil and el.kind == xnkAsgn:
       let k = e.foldInt(el.asgnLeft)
       if k.isNone or k.get < 0 or k.get > 1_000_000:
         e.note "an array element keyed by a non-constant index not translated"
@@ -3973,6 +4265,32 @@ proc commonInterface(e: Emitter, elems: seq[XLangNode]): TType =
   nil
 
 proc listLiteral(e: Emitter, elems: seq[XLangNode], expected: TType): Ex =
+  var spreads = false
+  for el in elems:
+    if el != nil and el.isSpread: spreads = true
+  if spreads:
+    # `[a, ..xs, b]` (C#), `[*xs, b]` (Python): the runs of plain elements
+    # and the spread lists, joined in order
+    var acc: Ex
+    var run: seq[XLangNode]
+    var have = false
+    proc join(e: Emitter, x: Ex) =
+      if not have:
+        acc = x
+        have = true
+      else:
+        acc = e.libCall("seqConcat", @[acc, x], if acc.typ.kind == tkSeq: acc.typ else: x.typ)
+    for el in elems:
+      if el != nil and el.isSpread:
+        if run.len > 0:
+          e.join(e.listLiteral(run, if have: acc.typ else: expected))
+          run = @[]
+        let xs = e.expr(el.unaryOperand, if have: acc.typ else: expected)
+        e.join(if xs.typ.kind == tkStr: e.asSeq(xs) else: xs)
+      else:
+        run.add el
+    if run.len > 0: e.join(e.listLiteral(run, if have: acc.typ else: expected))
+    return acc
   let elems = e.denseElements(elems, expected)
   if elems.len == 0:
     return Ex(code: "[]", typ: if expected != nil and expected.kind == tkSeq: expected
@@ -4397,6 +4715,9 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
   if n.isNil: return e.hole("missing expression", expected)
   case n.kind
   of xnkIntLit:
+    # a hex float with no point (`0xAp-2`) can be read as an int literal
+    let hf = hexFloat(n.literalValue.replace("_", ""))
+    if hf.len > 0: return ex(hf, tFloat)
     let v = intLiteral(n.literalValue)
     if expected != nil and expected.kind == tkFloat: ex(v & ".0", tFloat)
     else: ex(v, tInt)
@@ -4426,6 +4747,14 @@ proc expr(e: Emitter, n: XLangNode, expected: TType = nil): Ex =
                              memberName: n.extSafeNavMember), expected)
   of xnkIndexExpr:
     let b = e.expr(n.indexExpr)
+    let bti = e.m.userType(b.typ)
+    if bti != nil and bti.kind == tyObject:
+      # `x[i]` on an object of the program's: its `get` (Kotlin's `operator fun
+      # get`, Python's `__getitem__`, C#'s indexer)
+      for name in ["get", "__getitem__", "this", "get_Item"]:
+        let g = e.pickByTypes(bti.findMethods(name), n.indexArgs)
+        if g != nil and g.params.len == n.indexArgs.len:
+          return e.callMethod(b, g, n.indexArgs, expected)
     if n.indexArgs.len != 1: return e.hole("multi-index", expected)
     if b.typ.kind == tkMap:
       return e.mapRead(b, n.indexArgs[0], "mapGet", b.typ.elem)
@@ -4572,6 +4901,10 @@ proc assign(e: Emitter, lhs, rhs: XLangNode) =
   if e.unwritable(target, lhs): return
   var v = e.coerce(e.expr(rhs, target.typ), target.typ)
   if v.form == fEmptyList: v.form = fAtom
+  if lhs.kind == xnkIndexExpr and e.m.sourceLang in ["haxe", "typescript"] and
+     target.typ.kind == tkInt and target.typ.name.len > 0:
+    # a store into a JavaScript typed array (`Uint8Array`) wraps to its width
+    v = e.wrapTo(v, target.typ)
   if lhs.kind == xnkIndexExpr and v.typ.kind == tkStr and v.form in {fAtom, fChain} and
      not v.code.startsWith("\""):
     # `xs[i] = ys[j]`, `xs[i] = t`: Tuck's Nim backend stores a str it reads
@@ -4692,9 +5025,10 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
   case op
   of opAddAssign, opSubAssign, opMulAssign:
     if op == opAddAssign and target.typ.kind == tkStr:
-      r = e.toStr(r)
+      # the operand first: an `if` value is bound to a temp before the line
+      let rhs = e.asOperand(e.toStr(r), 1, true)
       e.flush()
-      e.line target.code & " = " & target.code & " + " & e.asOperand(r, 1, true).code
+      e.line target.code & " = " & target.code & " + " & rhs.code
       return
     let sym = case op
               of opAddAssign: " += "
@@ -4735,7 +5069,8 @@ proc compoundAssign(e: Emitter, n: XLangNode) =
 proc localDecl(e: Emitter, n: XLangNode) =
   if e.localClosure(n): return
   var declared = if n.declType.isSome: e.m.mapType(n.declType.get) else: nil
-  if declared.isNil and n.initializer.isNone and n.declName in e.declHints:
+  if (declared.isNil or not declared.isKnown) and n.initializer.isNone and
+     n.declName in e.declHints:
     declared = e.declHints[n.declName]
     e.declHints.del n.declName
   var v: Ex
@@ -4942,8 +5277,11 @@ proc exprStmt(e: Emitter, n: XLangNode) =
        c.memberExpr.kind != xnkCallExpr:
       let saved = e.mark
       let recv = e.expr(c.memberExpr)
-      if recv.typ.kind != tkSeq or recv.typ.name in ["set", "sortedset"]:
-        e.rewind saved   # not a list: the call below reads the receiver again
+      if recv.typ.kind != tkSeq or recv.typ.name in ["set", "sortedset"] or
+         (recv.typ.name == "hxlist" and c.memberName == "push"):
+        # not a list (a haxe.ds.List's `push` adds at the start): the call
+        # below reads the receiver again
+        e.rewind saved
       else:
         e.useImport "seq"
         let v = e.pushValue(e.coerce(e.expr(n.args[0].argOf, recv.typ.elem), recv.typ.elem))
@@ -5056,9 +5394,16 @@ proc rangeMap(e: Emitter, n: XLangNode, src: Ex) =
   e.flush()
   let v = n.foreachVar
   var kName, vName = ""
+  var vParts: seq[XLangNode]   # `$k => [$a, $b]` (PHP): the value taken apart
   if v.kind == xnkTupleExpr:
-    if v.elements.len >= 1 and not v.elements[0].isBlank: kName = v.elements[0].identName
-    if v.elements.len >= 2 and not v.elements[1].isBlank: vName = v.elements[1].identName
+    if v.elements.len >= 1 and v.elements[0].kind == xnkIdentifier and
+       not v.elements[0].isBlank: kName = v.elements[0].identName
+    if v.elements.len >= 2:
+      let w = v.elements[1]
+      if w.kind == xnkIdentifier and not w.isBlank: vName = w.identName
+      elif w.kind == xnkTupleExpr:
+        vName = " value"
+        vParts = w.elements
   elif v.kind == xnkIdentifier and not v.isBlank:
     kName = v.identName
   let pos = e.temp("pos")
@@ -5066,9 +5411,18 @@ proc rangeMap(e: Emitter, n: XLangNode, src: Ex) =
   e.line "for " & pos & ", " & key & " in " & m.code & ".keys:"
   if vName.len > 0:
     e.ind += 2
-    let name = e.declare(vName, m.typ.elem)
+    let name = if vParts.len > 0: e.temp("value") else: e.declare(vName, m.typ.elem)
     e.line (if vName in e.mutated: "var " else: "let ") & name & " = " & m.code &
            ".values[" & pos & "]"
+    let el = m.typ.elem
+    for i, part in vParts:
+      if part.kind != xnkIdentifier or part.isBlank: continue
+      if el != nil and el.kind == tkRecord and i < el.fields.len:
+        let local = e.declare(part.identName, el.fields[i].typ)
+        e.line "let " & local & " = " & name & "." & el.fields[i].name
+      else:
+        let local = e.declare(part.identName, if el != nil and el.kind == tkSeq: el.elem else: tUnknown)
+        e.line "let " & local & " = " & name & "[" & $i & "]"
     e.ind -= 2
   inc e.loopDepth
   e.emitBlock(n.foreachBody)
@@ -5098,7 +5452,8 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
       iter = c.memberExpr   # `for k, v in d.items()`: a dict's pairs
     elif c.kind == xnkMemberAccessExpr and c.memberName == "keys" and iter.args.len == 0:
       iter = c.memberExpr   # a dict iterates its keys
-  var it = e.expr(iter)
+  # a call the file cannot see (a stub) is iterated: it returns a list
+  var it = e.expr(iter, if iter.kind == xnkCallExpr: seqOf(tUnknown) else: nil)
   if e.m.sourceLang == "python":
     if it.typ.kind == tkStr: it = e.asSeq(it)   # a str iterates its characters
     if it.typ.kind == tkMap and not pairVars: it = e.asSeq(it)
@@ -5120,8 +5475,34 @@ proc foreachStmt(e: Emitter, n: XLangNode) =
   of xnkVarDecl, xnkLetDecl:
     head = e.declare(n.foreachVar.declName, elemT)
   of xnkTupleExpr:
-    # Go's `for i, v := range xs`, either side possibly `_`
     let vs = n.foreachVar.elements
+    let destructure = (e.m.sourceLang != "go" and elemT.kind == tkRecord and
+                       elemT.fields.len == vs.len and (vs.len != 2 or it.typ.kind != tkMap)) or
+                      vs.len > 2   # a Tuck `for` names one or two, never three
+    if destructure:
+      # `for (a, b, c) in xs` (Rust, Python, TypeScript...): each element taken
+      # apart, its fields in order
+      let item = e.temp("item")
+      e.useImport "seq"
+      e.line "for " & item & " in " & src.code & ":"
+      inc e.loopDepth
+      e.ind += 2
+      for i, v in vs:
+        if v.isBlank: continue
+        let vn = if v.kind == xnkIdentifier: v.identName else: "item" & $i
+        # a tuple's fields are v0, v1...; an element whose type is not known
+        # is read as one
+        let (fname, ftyp) = if elemT.kind == tkRecord and i < elemT.fields.len:
+                              (elemT.fields[i].name, elemT.fields[i].typ)
+                            else: ("v" & $i, tUnknown)
+        let local = e.declare(vn, ftyp)
+        e.line "let " & local & " = " & item & "." & fname
+      e.ind -= 2
+      e.emitBlock(n.foreachBody)
+      dec e.loopDepth
+      e.popScope()
+      return
+    # Go's `for i, v := range xs`, either side possibly `_`
     if vs.len == 2 and vs[0].isBlank:
       head = e.declare(if vs[1].isBlank: "item" else: vs[1].identName, elemT)
     else:
@@ -5253,14 +5634,16 @@ proc appendBody(a, b: XLangNode): XLangNode =
 proc casePattern(e: Emitter, v: XLangNode, subjT: TType): Option[string] =
   ## A `match` arm pattern for a case label: an int or string literal, or an
   ## enum variant. Anything else needs an if-chain.
+  ## A negative number is not a Tuck pattern (tuck#249), so a label like
+  ## `-1` needs the if-chain too.
   case v.kind
-  of xnkIntLit: some(intLiteral(v.literalValue))
+  of xnkIntLit:
+    let lit = intLiteral(v.literalValue)
+    if lit.startsWith("-"): none(string) else: some(lit)
   of xnkStringLit: some(tuckString(v.literalValue))
-  of xnkCharLit: some(e.charLiteral(v.literalValue).code)
-  of xnkUnaryExpr:
-    if v.unaryOp == opNegate and v.unaryOperand.kind == xnkIntLit:
-      some("-" & intLiteral(v.unaryOperand.literalValue))
-    else: none(string)
+  of xnkCharLit:
+    let c = e.charLiteral(v.literalValue).code
+    if c.startsWith("-"): none(string) else: some(c)
   of xnkMemberAccessExpr, xnkIdentifier:
     let ti = e.m.userType(subjT)
     if ti.isNil or ti.kind != tyEnum: return none(string)
@@ -5607,11 +5990,20 @@ proc matchSeq(e: Emitter, pats: seq[(XLangNode, Ex)], k: proc ()) =
   let rest = pats[1 .. ^1]
   e.matchPat(pats[0][0], pats[0][1], proc () = e.matchSeq(rest, k))
 
+proc closeBlock(e: Emitter, before: int) =
+  ## A block opened at line `before` that holds no statement gets `discard`:
+  ## Tuck refuses an empty block (TK-PA09).
+  for i in before ..< e.lines.len:
+    if not e.lines[i].strip.startsWith("#"): return
+  e.line "discard"
+
 proc testThen(e: Emitter, cond: string, k: proc ()) =
   e.flush()
   e.line "if " & cond & ":"
   e.ind += 2
+  let before = e.lines.len
   k()
+  e.closeBlock(before)
   e.ind -= 2
 
 proc refusePattern(e: Emitter, p: XLangNode, k: proc ()) =
@@ -5692,7 +6084,9 @@ proc matchPat(e: Emitter, p: XLangNode, v: Ex, k: proc ()) =
       e.ind += 2
       e.line vi.name & ":"
       e.ind += 2
+      let before = e.lines.len
       e.matchSeq(e.payloadOf(p, vi, s), k)
+      e.closeBlock(before)
       e.ind -= 2
       if ti.variants.len > 1:
         e.line "_:"
@@ -5901,6 +6295,7 @@ proc matchStmt(e: Emitter, n: XLangNode) =
   let done = if arms.len > 1: e.temp("matched") else: ""
   if done.len > 0: e.line "var " & done & " = false"
   for i, a in arms:
+    let armAt = e.lines.len
     if i > 0:
       e.line "if not " & done & ":"
       e.ind += 2
@@ -5919,7 +6314,14 @@ proc matchStmt(e: Emitter, n: XLangNode) =
       e.popScope()
       if guarded: e.ind -= 2)
     e.popScope()
-    if i > 0: e.ind -= 2
+    if i > 0:
+      # an arm whose pattern or body is not translated leaves a comment only
+      var real = false
+      for k in armAt + 1 ..< e.lines.len:
+        let l = e.lines[k].strip
+        if l.len > 0 and not l.startsWith("#"): real = true
+      if not real: e.line "discard"
+      e.ind -= 2
 
 proc taglessSwitchStmt(e: Emitter, n: XLangNode) =
   ## Go's `switch { case cond: ... }`: each label is a condition.
@@ -5944,7 +6346,7 @@ proc writeBackResult(e: Emitter, value: Option[XLangNode]): string =
     let local = e.lookup(p.src)
     let name = if local.isSome: local.get.name else: p.name
     if f.singleWriteBack: return (e.flush(); name)
-    parts.add p.name & ": " & name
+    parts.add e.wbField(f, i) & ": " & name
   e.flush()
   "{" & parts.join(", ") & "}"
 
@@ -6039,8 +6441,15 @@ proc stmt(e: Emitter, n: XLangNode) =
   case n.kind
   of xnkBlockStmt:
     # a nested block (a lowered loop's init + loop): no scope of its own in
-    # Tuck, and every local already has a distinct name
+    # Tuck, and every local already has a distinct name. A name it declares
+    # that shadows an outer one (Haxe's inliner nests `var ret` in a block
+    # beside the caller's `ret`) means the outer one again after it; a new
+    # name stays visible, as a lowering may declare what follows reads.
+    e.pushScope()
     for s in n.blockBody: e.stmt(s)
+    let inner = e.scopes.pop()
+    for src, l in inner:
+      if e.lookup(src).isNone: e.scopes[^1][src] = l
   of xnkVarDecl, xnkLetDecl, xnkConstDecl: e.localDecl(n)
   of xnkAsgn: e.assign(n.asgnLeft, n.asgnRight)
   of xnkExternal_Destructure: e.destructure(n)
@@ -6111,15 +6520,23 @@ proc firstAssigned(stmts: seq[XLangNode], name: string): XLangNode =
   for s in stmts:
     var found: XLangNode = nil
     walkAll(s, proc(k: XLangNode) =
-      if found.isNil and k.kind == xnkAsgn and k.asgnLeft.kind == xnkIdentifier and
-         k.asgnLeft.identName == name: found = k.asgnRight)
+      if found.isNil and k.kind == xnkAsgn:
+        if k.asgnLeft.kind == xnkIdentifier and k.asgnLeft.identName == name:
+          found = k.asgnRight
+        elif k.asgnLeft.kind == xnkTupleExpr and k.asgnRight.kind == xnkTupleExpr and
+             k.asgnLeft.elements.len == k.asgnRight.elements.len:
+          # Python's `a, b = 7.5, -7.5`
+          for j, t in k.asgnLeft.elements:
+            if t.kind == xnkIdentifier and t.identName == name:
+              found = k.asgnRight.elements[j])
     if found != nil: return found
 
 proc emitStmts(e: Emitter, n: XLangNode) =
   if n.isNil: return
   if n.kind == xnkBlockStmt:
     for i, s in n.blockBody:
-      if s.kind in {xnkVarDecl, xnkLetDecl} and s.initializer.isNone and s.declType.isNone:
+      if s.kind in {xnkVarDecl, xnkLetDecl} and s.initializer.isNone and
+         (s.declType.isNone or not e.m.mapType(s.declType.get).isKnown):
         # declared bare, then assigned in each branch of what follows (a
         # Scala or Rust `val x = c match {...}`): typed by a literal it is given
         let v = firstAssigned(n.blockBody[i + 1 .. ^1], s.declName)
@@ -6171,6 +6588,7 @@ proc computeMutators(m: Model): HashSet[string] =
   ## made `var` needlessly costs nothing).
   var muts: HashSet[string]
   for n in SeqAppendNames: muts.incl n
+  for n in m.foreignMutators: muts.incl n
   var changed = true
   while changed:
     changed = false
@@ -6201,7 +6619,10 @@ proc computeMutators(m: Model): HashSet[string] =
               mut = true
             if c.kind == xnkMemberAccessExpr and c.memberName in known:
               let b = c.memberExpr
-              if b.kind == xnkThisExpr or rootName(b) in ["self", "this"] or
+              var under = b   # `this.b.items.push(x)`: a field's field
+              while under.kind in {xnkMemberAccessExpr, xnkIndexExpr}:
+                under = if under.kind == xnkMemberAccessExpr: under.memberExpr else: under.indexExpr
+              if under.kind == xnkThisExpr or rootName(b) in ["self", "this"] or
                  (rootName(b).len > 0 and rootName(b) == recvName) or
                  (rootName(b).len > 0 and ti.findField(rootName(b)) >= 0):
                 mut = true)
@@ -6330,7 +6751,7 @@ proc computeWriteBacks(e: Emitter) =
       var fields: seq[tuple[name: string, typ: TType]]
       if f.ret.kind == tkRecord: fields = f.ret.fields
       elif f.ret.kind != tkVoid: fields.add (name: "v0", typ: f.ret)
-      for i in f.writeBack: fields.add (name: f.params[i].name, typ: f.params[i].typ)
+      for i in f.writeBack: fields.add (name: e.wbField(f, i, fresh = true), typ: f.params[i].typ)
       f.ret = recordOf(fields)
     e.note "`" & f.src & "` returns what it writes through its pointer, slice or map " &
            "parameters, and every call assigns it back"
@@ -6393,6 +6814,9 @@ proc chainedCtor(e: Emitter, f: FnInfo, init: XLangNode, depth: int) =
   ## field): its parameters bound to the arguments, its own chained call,
   ## then its body.
   let target = if init.kind == xnkBaseCall: f.owner.parent else: f.owner
+  if init.kind == xnkBaseCall and init.arguments.len == 0 and
+     (target.isNil or target.ctors.len == 0):
+    return   # `super()` with no base, or a base with no constructor: nothing to run
   var cands: seq[FnInfo]
   if target != nil:
     for c in target.ctors:
@@ -6474,7 +6898,7 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
       for fl in ti.fields:
         parts.add fl.name & ": " & e.asPayload(e.defaultValue(fl.typ)).code
       e.flush()
-      e.line "var self = {" & parts.join(", ") & "} " & ti.name
+      e.line "var self = {" & parts.join(", ") & "} " & ti.built
       for fl in ti.fields:
         if fl.init.isNil: continue
         let v = e.coerce(e.expr(fl.init, fl.typ), fl.typ)
@@ -6483,7 +6907,7 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
     else:
       let parts = e.fieldValues(ti)
       e.flush()
-      e.line "var self = {" & parts.join(", ") & "} " & ti.name
+      e.line "var self = {" & parts.join(", ") & "} " & ti.built
     for init in f.initializers: e.ctorInit(f, init)
   e.emitStmts(body)
   # a body of nothing but notes (`# untranslated: ...`) is no block to Tuck
@@ -6496,12 +6920,11 @@ proc emitFnBodyInner(e: Emitter, f: FnInfo): FnOut =
     e.line "return " & e.writeBackResult(none(XLangNode))
   if f.kind == fkCtor:
     if e.lines.len == 0 or e.lines[^1] != "return self": e.line "return self"
-  elif f.ret.kind notin {tkVoid} and (body.blockBody.len == 0 or
-       not body.blockBody[^1].isTerminator):
+  elif f.ret.kind notin {tkVoid} and e.lines.len > 0 and e.lines[^1].strip == "{code: 1} exit":
     # Tuck wants every path to return; a source fn ending in a throw or an
-    # exhaustive if/else does not look that way to it
-    if e.lines.len > 0 and e.lines[^1].strip == "{code: 1} exit":
-      e.line "return " & e.asPayload(e.defaultValue(f.ret)).code
+    # exhaustive if/else does not look that way to it, and no backend builds
+    # a fn with a result whose last statement is `exit` (tuck#255)
+    e.line "return " & e.asPayload(e.defaultValue(f.ret)).code
   if e.lines.len == 0: e.line "discard"
   result.lines = e.lines
   e.cur = nil
@@ -6570,7 +6993,12 @@ proc compatMutators(lang: string, tag = "mutates"): seq[string] =
         break
     if m notin result: result.add m
 
+proc mutatorNames*(e: Emitter): HashSet[string] =
+  ## The method names this module's emitter found to change their object.
+  e.mutators
+
 proc newEmitter*(m: Model): Emitter =
+  markVariantRecords(m)
   result = Emitter(m: m)
   result.mutators = computeMutators(m)
   for n in compatMutators(m.sourceLang): result.mutators.incl n
@@ -6716,7 +7144,13 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       e.cls = nil
       e.scopes = @[initTable[string, Local]()]
       let v = e.expr(c.value, c.typ)
-      o.add "const " & c.name & " = " & v.code
+      if v.typ != nil and v.typ.kind == tkMap and v.code.endsWith("} Map"):
+        # a const takes no call, `Map`'s included: a fn of no arguments gives
+        # the map, and a bare `name` reads it as a const's name would
+        o.add "fn " & c.name & "() -> " & $concrete(v.typ) & ":"
+        o.add "  return " & v.code
+      else:
+        o.add "const " & c.name & " = " & v.code
     e.cur = saved
     o.add ""
   # fn types: `[io]` when a fn stored in one does I/O, so a call through it may
@@ -6775,7 +7209,17 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
   for ti in m.types.values:
     if ti.kind != tyObject or ti.foreign.len > 0: continue
     if ti.holdsStaticsOnly: continue
+    if ti.asVariant:
+      var fs: seq[string]
+      for f in ti.fields: fs.add f.name & ": " & $concrete(f.typ)
+      o.add "# a record on a cycle through a sum type: one variant, so that it can"
+      o.add "# hold what holds it (a Tuck record cannot)"
+      o.add "type " & ti.name & ":"
+      o.add "  | " & ti.name & "({" & fs.join(", ") & "})"
+      o.add ""
+      continue
     o.add "object " & ti.name & ":"
+    let bodyAt = o.len
     for i in ti.ifaces: o.add "  satisfies " & i.name
     for f in ti.fields: o.add "  " & f.name & ": " & $concrete(f.typ)
     for f in ti.methods:
@@ -6784,6 +7228,12 @@ proc emitModule*(e: Emitter, header: seq[string]): string =
       if f notin byFn: continue   # a generic template
       o.add "  " & e.signature(f, f.name, ti.name) & ":"
       for l in byFn[f].lines: o.add "    " & l
+    var empty = true   # no field, no member: an empty object
+    for k in bodyAt ..< o.len:
+      if o[k].strip.len > 0: empty = false
+    if empty:
+      o.setLen bodyAt
+      o.add "  ..."
     o.add ""
   # module-level fns: constructors, statics, free fns
   for ti in m.types.values:

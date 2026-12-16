@@ -53,4 +53,7 @@ fn main() {
     println!("{} {} {} {}", n.rem_euclid(3), n.div_euclid(3), n.signum(), 2i64.pow(10));
     let c = '7';
     println!("{} {} {:?}", c.is_numeric(), c.is_alphabetic(), c.to_digit(10));
+    // libm, through Tuck's std.math: round is a half away from zero
+    let x: f64 = -2.5;
+    println!("{} {} {} {} {}", x.round(), x.trunc(), 0.0f64.exp(), 3.0f64.hypot(4.0), 0.0f64.atan2(1.0));
 }

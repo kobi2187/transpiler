@@ -1,0 +1,24 @@
+# Tuck defect: a fn with a result whose last statement is `exit` does not build
+#
+# Expected: `exit` ends the program, so `fail` needs no `return` after it (the
+#           checker agrees: it accepts the fn); main returns 7
+# Actual:   every backend writes the last statement as the result,
+#           `return exit(x)`: Nim "expression 'exit(x)' has no type", Odin "call
+#           does not return a value", D "expected return type of long, not void"
+# Met:      a Haxe method whose body only throws (haxe.io.Input.readByte); a
+#           throw is lowered to printError + exit, and the emitter writes an
+#           unreachable `return` of the zero value after it
+#
+# reproduces: check-accepts-build-fails
+
+import console
+import sys
+
+fn fail({x: int}) -> int [io]:
+  {text: "no"} printError
+  {code: x} exit
+
+fn main() -> int [io]:
+  if false:
+    return {x: 3} fail
+  return 7

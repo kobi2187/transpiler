@@ -8,6 +8,11 @@ import console
 import seq
 import str
 
+# the source language's library, in Tuck (compat_libs/tuck: the
+# transpiler writes these modules beside this file)
+import javacompat
+import xlcore
+
 object Counter:
   n: int
 
@@ -46,6 +51,12 @@ fn main() [io]:
   let tmp = {n: 10} fib
   {text: "fib " + tmp.toStr + " total " + total.toStr + " " + xs.len.toStr} printLine
   {text: {x: -2} classify + " " + {x: 0} classify + " " + {x: 7} classify} printLine
+  let a = 7.5
+  var b = -7.5
+  b = {a: b, b: 2.0} floatRem
+  let tmp2 = {a: a, b: 2.0} floatRem
+  let tmp3 = {a: a, b: -2.0} floatRem
+  {text: {x: tmp2} jvFloatStr + " " + {x: b} jvFloatStr + " " + {x: tmp3} jvFloatStr} printLine
 
 fn newCounter({start: int}) -> Counter:
   var self = {n: 0} Counter

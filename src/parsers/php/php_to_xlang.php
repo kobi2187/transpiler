@@ -29,6 +29,25 @@ $constructStats  = [];
 $constructErrors = [];
 $currentFilePath = '';
 
+/**
+ * A string literal. PHP's strings are bytes: one that is not UTF-8 (a file
+ * signature, `"\xD0\xCF\x11\xE0"`) is built from its bytes
+ * (phpcompat's php_binary_string), which JSON's text cannot carry.
+ */
+function stringLiteral(string $value): array
+{
+    if (preg_match('//u', $value) === 1) {
+        return ['kind' => 'xnkStringLit', 'literalValue' => $value];
+    }
+    $codes = [];
+    foreach (unpack('C*', $value) ?: [] as $b) {
+        $codes[] = ['kind' => 'xnkIntLit', 'literalValue' => (string)$b];
+    }
+    return ['kind' => 'xnkCallExpr', 'isConstructor' => false,
+            'callee' => ['kind' => 'xnkIdentifier', 'identName' => 'binary_string'],
+            'args' => [['kind' => 'xnkSequenceLiteral', 'elements' => $codes]]];
+}
+
 function trackUnknown(string $context, Node $node): array
 {
     global $constructStats, $constructErrors, $currentFilePath;
@@ -1335,7 +1354,7 @@ function convertExpr(Node $expr): array
         return ['kind' => 'xnkFloatLit', 'literalValue' => (string)$expr->value];
     }
     if ($expr instanceof Scalar\String_) {
-        return ['kind' => 'xnkStringLit', 'literalValue' => $expr->value];
+        return stringLiteral($expr->value);
     }
     if ($expr instanceof Scalar\InterpolatedString) {
         return convertInterpolatedString($expr);
@@ -1635,7 +1654,7 @@ function convertInterpolatedString(Scalar\InterpolatedString $str): array
 
     foreach ($str->parts as $part) {
         if ($part instanceof Node\InterpolatedStringPart) {
-            $parts[]  = ['kind' => 'xnkStringLit', 'literalValue' => $part->value];
+            $parts[]  = stringLiteral($part->value);
             $isExpr[] = false;
         } else {
             $parts[]  = convertExpr($part);
@@ -2186,7 +2205,7 @@ function convertShellExec(Expr\ShellExec $shellExec): array
     $isExpr = [];
     foreach ($shellExec->parts as $part) {
         if ($part instanceof Node\InterpolatedStringPart) {
-            $parts[]  = ['kind' => 'xnkStringLit', 'literalValue' => $part->value];
+            $parts[]  = stringLiteral($part->value);
             $isExpr[] = false;
         } else {
             $parts[]  = convertExpr($part);

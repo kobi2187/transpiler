@@ -41,5 +41,9 @@ class Probe {
         }
         System.out.println("fib " + fib(10) + " total " + total + " " + xs.size());
         System.out.println(classify(-2) + " " + classify(0) + " " + classify(7));
+        double a = 7.5;
+        double b = -7.5;
+        b %= 2.0;
+        System.out.println((a % 2.0) + " " + b + " " + (a % -2.0));
     }
 }

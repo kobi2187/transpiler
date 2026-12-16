@@ -17,8 +17,13 @@ effects, `discard`, immutable parameters, initialised variables.
 transpiler prog.xljs --target-lang:tuck            # transpiler_output/prog.tuck
 transpiler prog.xljs --target-lang:tuck --stdout   # print it
 transpiler prog.xljs --target-lang:tuck --xlang    # also write the lowered tree
-tuck ch prog.tuck && tuck b prog.tuck && ./prog
+tuck ch prog.tuck --stdlib:stdlib-project && tuck b prog.tuck --stdlib:stdlib-project && ./prog
 ```
+
+The output is built against Tuck's project stdlib (`--stdlib:stdlib-project`,
+`tuck/stdlib-project/modules`), which shadows `std/` and adds what `std/`
+lacks; the compat modules use its `math` (libm's `fmod`, `floor`, ...). The
+test harness passes the flag itself (`TUCK_STDLIB=` builds against `std/`).
 
 `--target-lang` needs the `:` (or `=`) form: `-t tuck` with a space does not
 parse.
@@ -61,6 +66,12 @@ other:
   whose types a module uses), else one in its own directory, else the only
   one. A Go package (a directory) is one unit, since a type's methods may
   be in its other files.
+- **Unique type names.** A type name two files declare (`h2d.Object`,
+  `h3d.scene.Object`) keeps its name in the first file by path, and in each
+  other takes the shortest qualified name that is free (`SceneObject`,
+  `PbrLight`, `ScenePbrLight`, ...). Every reference is renamed as the
+  declaration it resolves to, so a cycle merging both, or a module
+  importing both, still tells them apart.
 - **Cycles.** Tuck refuses an import cycle, so the files of each cycle (a
   strongly connected component) become one module, named after the first
   (`app.Counter` and `app.Pair` → `appCounter`). An interface and the
@@ -69,7 +80,9 @@ other:
   (`tests/tuck/defects/interface_across_modules`).
 - **Building a module.** Its own declarations, plus the type declarations
   it needs from the modules it imports (the type mapper must know them),
-  marked foreign. After the build, each foreign type takes its home
+  marked foreign: a class this module's classes inherit from whole (its
+  methods are copied into the subclasses), any other as its shape (fields
+  and signatures, bodies emptied). After the build, each foreign type takes its home
   model's names and members, and each foreign fn and constant is the home
   model's own: modules are built in dependency order, so names, `[io]` and
   write-backs are settled where they are declared. Only the module's own

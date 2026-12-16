@@ -459,7 +459,7 @@ fn main() [io]:
   {text: tmp25} printLine
 
 fn encodeHexFn2({it: int}) [io]:
-  {target: it} groupValues
+  {target: it} groupValues discard
 
 fn encodeHexFn3({it: str}) [io]:
   {target: it, arg0: 16} toLong
@@ -484,6 +484,6 @@ pending:
   # stands in for `.toLongArray(...)`
   fn toLongArray({target: int}) -> Seq[int] [io]
   # stands in for `.groupValues`
-  fn groupValues({target: int}) [io]
+  fn groupValues({target: int}) -> int [io]
   # stands in for `.toLong(...)`
   fn toLong({target: str, arg0: int}) [io]

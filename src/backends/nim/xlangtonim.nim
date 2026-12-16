@@ -256,6 +256,21 @@ proc convertToNimAST(node: XLangNode, ctx: TransformContext = nil): MyNimNode
 
 # Helper procs for each XLang node kind — extract case logic here
 
+var structFields = initTable[string, seq[string]]()
+  ## the file's value types (structs) and their field names, in order: a
+  ## positional literal `Point{1, 2}` names them, and `*Point` is `ref Point`
+
+proc collectStructs(decls: seq[XLangNode]) =
+  for d in decls:
+    case d.kind
+    of xnkStructDecl:
+      var names: seq[string]
+      for m in d.members:
+        if m.kind == xnkFieldDecl: names.add m.fieldName
+      structFields[d.typeNameDecl] = names
+    of xnkNamespace: collectStructs(d.namespaceBody)
+    else: discard
+
 proc conv_xnkFile(node: XLangNode, ctx: TransformContext): MyNimNode =
   result = newStmtList()
 
@@ -280,15 +295,11 @@ proc conv_xnkFile(node: XLangNode, ctx: TransformContext): MyNimNode =
 
     # Generate from-import for stdlib imports
     if stdlibImports.len > 0:
-      let fromImport = newNimNode(nnkFromStmt)
-      let homeDir = getEnv("HOME")
-      let compatPath = homeDir & "/.transpiler/compat/csharp_compat"
-      fromImport.add(newStrLitNode(compatPath))
-
-      # Add each import as a direct child (not wrapped in nnkImportStmt)
-      for modPath in stdlibImports:
-        fromImport.add(newIdentNode(modPath))
-      result.add(fromImport)
+      # C#'s library, in Nim: src/runtime/csharp_compat (on the path the
+      # build gives, -p:src/runtime), one module for every namespace
+      let compatImport = newNimNode(nnkImportStmt)
+      compatImport.add(newIdentNode("csharp_compat"))
+      result.add(compatImport)
 
     # Generate regular imports for user imports (if any)
     for userImport in userImports:
@@ -306,16 +317,49 @@ proc conv_xnkFile(node: XLangNode, ctx: TransformContext): MyNimNode =
 
   elif ctx.sourceLang != "" and ctx.sourceLang != "unknown" and ctx.sourceLang != "nim":
     # Fallback for non-C# languages: add blanket compat import
+    # the language's library, in Nim: src/runtime/<lang>_compat (on the path
+    # the build gives, -p:src/runtime)
     let compatImport = newNimNode(nnkImportStmt)
-    let homeDir = getEnv("HOME")
-    let compatPath = homeDir & "/.transpiler/compat/" & ctx.sourceLang & "_compat"
-    compatImport.add(newStrLitNode(compatPath))
+    compatImport.add(newIdentNode(ctx.sourceLang & "_compat"))
     result.add(compatImport)
+
+  structFields.clear()
+  collectStructs(node.moduleDecls)
 
   # Process all other declarations (skip xnkImport nodes as they're already processed above)
   for decl in node.moduleDecls:
     if decl.kind != xnkImport:
       result.add(convertToNimAST(decl, ctx))
+
+  # A program's entry point: a top-level `main` runs when this is the main
+  # module, and its int result is the exit status.
+  for decl in node.moduleDecls:
+    if decl.kind == xnkFuncDecl and decl.funcName == "main" and decl.params.len == 0:
+      let call = newNimNode(nnkCall)
+      call.add(newIdentNode("main"))
+      var stmt = call
+      if decl.returnType.isSome and decl.returnType.get.kind == xnkNamedType and
+         decl.returnType.get.typeName notin ["void", "Unit", "unit", "()", ""]:
+        stmt = newNimNode(nnkCall)
+        stmt.add(newIdentNode("quit"))
+        stmt.add(call)
+      let entry = newNimNode(nnkWhenStmt)
+      let branch = newNimNode(nnkElifBranch)
+      branch.add(newIdentNode("isMainModule"))
+      let body = newStmtList()
+      body.add(stmt)
+      branch.add(body)
+      entry.add(branch)
+      result.add(entry)
+      break
+
+  # the Nim modules the conversion found it needs (`tables` for a map
+  # literal...), first in the file
+  let needed = ctx.getImports()
+  if needed.len > 0:
+    let imp = newNimNode(nnkImportStmt)
+    for m in needed: imp.add(newIdentNode(m))
+    result.insert(0, imp)
 
 proc conv_xnkModule(node: XLangNode, ctx: TransformContext): MyNimNode =
   # Nim doesn't have a direct equivalent to Java's module system
@@ -440,8 +484,31 @@ proc conv_xnkMethodDecl(node: XLangNode, ctx: TransformContext): MyNimNode =
     formalParams.add(newEmptyNode())
 
   # Add receiver as first parameter if present (Go methods)
+  var goReceiver = false
   if node.receiver.isSome():
-    formalParams.add(convertToNimAST(node.receiver.get, ctx))
+    var recv = node.receiver.get
+    let rt = if recv.kind == xnkParameter and recv.paramType.isSome: recv.paramType.get else: nil
+    if ctx.sourceLang == "go" and rt != nil and rt.kind == xnkPointerType:
+      # `func (s *Stack) Push`: Go takes the address of an addressable value,
+      # so the receiver is `var Stack`; goMethod adds the `ref Stack` overload
+      let p = newNimNode(nnkIdentDefs)
+      p.add(newIdentNode(recv.paramName))
+      let v = newNimNode(nnkVarTy)
+      v.add(convertToNimAST(rt.referentType, ctx))
+      p.add(v)
+      p.add(newEmptyNode())
+      formalParams.add(p)
+    else:
+      formalParams.add(convertToNimAST(recv, ctx))
+    goReceiver = ctx.sourceLang == "go"
+  elif ctx.isInClassScope() and not node.methodIsStatic and not node.mbody.isNil:
+    # a class's own method (Java, C#, Scala, Kotlin, Crystal...): `self` is
+    # its object, as `this` and the class's fields read it
+    let selfParam = newNimNode(nnkIdentDefs)
+    selfParam.add(newIdentNode("self"))
+    selfParam.add(newIdentNode(ctx.getClassName()))
+    selfParam.add(newEmptyNode())
+    formalParams.add(selfParam)
 
   # Add method parameters
   for param in node.mparams:
@@ -458,6 +525,8 @@ proc conv_xnkMethodDecl(node: XLangNode, ctx: TransformContext): MyNimNode =
     result.add(newEmptyNode())
   if node.methodIsAsync:
     setPragma(result, newPragma(newIdentNode("async")))
+  elif goReceiver and not node.mbody.isNil:
+    setPragma(result, newPragma(newIdentNode("goMethod")))
 
 proc conv_xnkClassDecl_structDecl(node: XLangNode, ctx: TransformContext): MyNimNode =
   # Set class context for converting members (methods, constructors, fields)
@@ -471,7 +540,8 @@ proc conv_xnkClassDecl_structDecl(node: XLangNode, ctx: TransformContext): MyNim
   let typeDef = newNimNode(nnkTypeDef)
   typeDef.add(newIdentNode(node.typeNameDecl))
   typeDef.add(newEmptyNode())
-  let refTy = newNimNode(nnkRefTy)
+  # a class is a reference type; a struct (C#, Go, Rust, D, Crystal) is a value
+  let refTy = if node.kind == xnkStructDecl: newStmtList() else: newNimNode(nnkRefTy)
   let objType = newNimNode(nnkObjectTy)
   objType.add(newEmptyNode()) # no pragmas
   # base types / inheritance
@@ -485,8 +555,11 @@ proc conv_xnkClassDecl_structDecl(node: XLangNode, ctx: TransformContext): MyNim
     if member.kind == xnkFieldDecl:
       recList.add(convertToNimAST(member, ctx))
   objType.add(recList)
-  refTy.add(objType)
-  typeDef.add(refTy)
+  if node.kind == xnkStructDecl:
+    typeDef.add(objType)
+  else:
+    refTy.add(objType)
+    typeDef.add(refTy)
   typeSection.add(typeDef)
   result.add(typeSection)
 
@@ -619,7 +692,10 @@ proc conv_xnkMemberAccess(node: XLangNode, ctx: TransformContext): MyNimNode =
     # Check if this identifier might be a type name being used for static member access
     # Type names in C# are PascalCase, Nim modules are snake_case
     let originalName = node.memberExpr.identName
-    if originalName.len > 0 and originalName[0].isUpperAscii:
+    # C#'s namespaces and types are csharp_compat's modules (`Console` is
+    # module `console`); other languages keep the name, which their compat
+    # module or the program declares (`System.out`, `Counter.create`)
+    if ctx.sourceLang == "csharp" and originalName.len > 0 and originalName[0].isUpperAscii:
       # This looks like a type name - convert to snake_case for module access
       let snakeName = pascalToSnake(originalName)
       leftSide = newIdentNode(snakeName)
@@ -993,12 +1069,63 @@ proc conv_xnkTupleUnpacking(node: XLangNode, ctx: TransformContext): MyNimNode =
 #   result.add(convertToNimAST(node.usingBody, ctx))
 
 
+proc goConversion(callee: XLangNode): string =
+  ## `[]byte(s)`, `[]rune(s)`, `string(x)`: the gocompat proc that does it, or ""
+  if callee.kind == xnkArrayType and callee.elementType.kind == xnkNamedType:
+    case callee.elementType.typeName
+    of "byte", "uint8": return "goBytes"
+    of "rune", "int32": return "goRunes"
+    else: discard
+  if (callee.kind == xnkIdentifier and callee.identName == "string") or
+     (callee.kind == xnkNamedType and callee.typeName == "string"):
+    return "goString"
+  ""
+
+proc structLiteralName(node: XLangNode): string =
+  ## the struct a composite literal `Point{...}` builds, or ""
+  if node.kind != xnkCallExpr or not node.isConstructor: return ""
+  let name = case node.callee.kind
+             of xnkIdentifier: node.callee.identName
+             of xnkNamedType: node.callee.typeName
+             else: ""
+  if name in structFields: name else: ""
+
+proc structLiteral(node: XLangNode, typ: MyNimNode, ctx: TransformContext): MyNimNode =
+  ## `Point{X: 1, Y: 2}` and `Point{1, 2}` → `Point(x: 1, y: 2)`
+  result = newNimNode(nnkObjConstr)
+  result.add(typ)
+  let fields = structFields[structLiteralName(node)]
+  for i, arg in node.args:
+    var name = ""
+    var value = arg
+    if arg.kind == xnkArgument:
+      value = arg.argValue
+      if arg.argName.isSome: name = memberNameToNim(arg.argName.get)
+    if name.len == 0 and i < fields.len: name = fields[i]
+    let field = newNimNode(nnkExprColonExpr)
+    field.add(newIdentNode(name))
+    field.add(convertToNimAST(value, ctx))
+    result.add(field)
+
+proc refLiteral(lit: XLangNode, ctx: TransformContext): MyNimNode =
+  ## `&Point{...}`: a new traced object, `(ref Point)(...)`
+  let typ = newNimNode(nnkPar)
+  let r = newNimNode(nnkRefTy)
+  r.add(newIdentNode(structLiteralName(lit)))
+  typ.add(r)
+  structLiteral(lit, typ, ctx)
+
 proc conv_xnkCallExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
+  if structLiteralName(node).len > 0:
+    return structLiteral(node, newIdentNode(structLiteralName(node)), ctx)
   result = newNimNode(nnkCall)
 
   # Check if this is a constructor call (callee is a type name)
   # Constructor calls should be converted to newTypeName()
-  if node.callee.kind == xnkNamedType:
+  if ctx.sourceLang == "go" and goConversion(node.callee).len > 0:
+    # Go's conversions between strings, bytes and runes are gocompat calls
+    result.add(newIdentNode(goConversion(node.callee)))
+  elif node.callee.kind == xnkNamedType:
     # This is a constructor call: TypeName() -> newTypeName()
     let typeName = node.callee.typeName
     result.add(newIdentNode("new" & typeName))
@@ -1006,7 +1133,11 @@ proc conv_xnkCallExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
     result.add(convertToNimAST(node.callee, ctx))
 
   for arg in node.args:
-    result.add(convertToNimAST(arg, ctx))
+    if arg.kind == xnkUnaryExpr and arg.unaryOp == opSpread:
+      # `f(xs...)`: a Nim varargs parameter takes the seq itself
+      result.add(convertToNimAST(arg.unaryOperand, ctx))
+    else:
+      result.add(convertToNimAST(arg, ctx))
 
 proc conv_xnkThisCall(node: XLangNode, ctx: TransformContext): MyNimNode =
   ## C# constructor initializer: this(...)
@@ -1069,9 +1200,9 @@ proc binaryOpToNim(op: BinaryOp): string =
   of opIntDiv: "div"
 
   # Bitwise
-  of opBitAnd: "bitand"
-  of opBitOr: "bitor"
-  of opBitXor: "bitxor"
+  of opBitAnd: "and"
+  of opBitOr: "or"
+  of opBitXor: "xor"
   of opBitAndNot: "bitandnot"  # Go bit clear, define as Nim proc later
   of opShiftLeft: "shl"
   of opShiftRight: "shr"
@@ -1137,7 +1268,43 @@ proc unaryOpToNim(op: UnaryOp): string =
   of opChannelReceive: "recv" # Go channel receive, needs lowering to channel lib
   of opDelete: "delete"      # JS delete, needs lowering
 
+proc compoundBase(op: BinaryOp): string =
+  ## the plain operator of a compound assignment Nim spells only as `a = a op b`
+  case op
+  of opModAssign: "mod"
+  of opBitAndAssign: "and"
+  of opBitOrAssign: "or"
+  of opBitXorAssign: "xor"
+  of opShiftLeftAssign: "shl"
+  of opShiftRightAssign, opShiftRightUnsignedAssign: "shr"
+  of opPowAssign: "^"
+  else: ""
+
 proc conv_xnkBinaryExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
+  let base = compoundBase(node.binaryOp)
+  if base.len > 0:
+    # `h ^= x` → `h = h xor x` (Nim has `+=` `-=` `*=` `&=`, not these)
+    result = newNimNode(nnkAsgn)
+    let lhs = convertToNimAST(node.binaryLeft, ctx)
+    result.add(lhs)
+    let rhs = newNimNode(nnkInfix)
+    rhs.add(newIdentNode(base))
+    rhs.add(convertToNimAST(node.binaryLeft, ctx))
+    rhs.add(convertToNimAST(node.binaryRight, ctx))
+    result.add(rhs)
+    return
+  if node.binaryOp == opBitAndNot:
+    # Go's `a &^ b`: `a and not b`
+    result = newNimNode(nnkInfix)
+    result.add(newIdentNode("and"))
+    result.add(convertToNimAST(node.binaryLeft, ctx))
+    let neg = newNimNode(nnkPar)
+    let p = newNimNode(nnkPrefix)
+    p.add(newIdentNode("not"))
+    p.add(convertToNimAST(node.binaryRight, ctx))
+    neg.add(p)
+    result.add(neg)
+    return
   result = newNimNode(nnkInfix)
   # nnkInfix structure: [operator, left, right]
   result.add(newIdentNode(binaryOpToNim(node.binaryOp)))
@@ -1152,6 +1319,11 @@ proc conv_xnkUnaryExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
     # For now, convert to Nim idiom: inc(x) or dec(x)
     result = newNimNode(nnkCall)
     result.add(newIdentNode(unaryOpToNim(node.unaryOp)))
+    result.add(convertToNimAST(node.unaryOperand, ctx))
+  of opAddressOf:
+    if structLiteralName(node.unaryOperand).len > 0:
+      return refLiteral(node.unaryOperand, ctx)
+    result = newNimNode(nnkAddr)
     result.add(convertToNimAST(node.unaryOperand, ctx))
   of opChannelReceive:
     # Go channel receive: <-ch → ch.goRecv()
@@ -1634,15 +1806,30 @@ proc conv_xnkLibDecl(node: XLangNode, ctx: TransformContext): MyNimNode = notYet
 
 ## C#: `foreach (var x in arr) { }`
 ## Nim: `for x in arr:`
+proc loopName(n: XLangNode): string =
+  ## A loop variable's name; `_` for none.
+  if n.isNil: return "_"
+  case n.kind
+  of xnkIdentifier: n.identName
+  of xnkVarDecl, xnkLetDecl: n.declName
+  else: "_"
+
 proc conv_xnkForeachStmt(node: XLangNode, ctx: TransformContext): MyNimNode =
+  ## `for x in xs`; `for i, x in xs` (Go's, PHP's, D's index or key and
+  ## value: Nim's pairs); `for (a, b) in xs` (a tuple taken apart: Rust's,
+  ## Python's, TypeScript's)
   result = newNimNode(nnkForStmt)
-  # For foreach, we only need the variable name, not the full declaration with type
-  # The loop variable type is inferred from the iterable
-  let varName = if node.foreachVar.kind == xnkVarDecl:
-    node.foreachVar.declName  # Just the variable name
+  let v = node.foreachVar
+  if v != nil and v.kind == xnkTupleExpr:
+    if ctx.sourceLang in ["go", "php", "d"]:
+      for el in v.elements: result.add(newIdentNode(loopName(el)))
+    else:
+      let tup = newNimNode(nnkVarTuple)
+      for el in v.elements: tup.add(newIdentNode(loopName(el)))
+      tup.add(newEmptyNode())   # no value: the loop gives it
+      result.add(tup)
   else:
-    "item"  # Fallback
-  result.add(newIdentNode(varName))
+    result.add(newIdentNode(loopName(v)))
   result.add(convertToNimAST(node.foreachIter, ctx))
   result.add(convertToNimAST(node.foreachBody, ctx))
 
@@ -1690,7 +1877,8 @@ proc conv_xnkLabeledStmt(node: XLangNode, ctx: TransformContext): MyNimNode =
   ## labelled loop, or a switch the passes lowered: switch_breaks.nim).
   ## Nim's `continue` takes no label, so `continue label` stays plain.
   result = newNimNode(nnkBlockStmt)
-  result.add(newIdentNode(node.labelName))
+  result.add(if node.labelName.len > 0: newIdentNode(node.labelName)
+             else: newEmptyNode())   # a bare scope: `block:`
   var body = convertToNimAST(node.labeledStmt, ctx)
   if body.kind != nnkStmtList:
     let list = newStmtList()
@@ -1997,6 +2185,8 @@ proc conv_xnkBaseExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
 ## C#: `ref x` or `&x`
 ## Nim: `addr x`
 proc conv_xnkRefExpr(node: XLangNode, ctx: TransformContext): MyNimNode =
+  if structLiteralName(node.refExpr).len > 0:
+    return refLiteral(node.refExpr, ctx)
   result = newNimNode(nnkAddr)
   result.add(convertToNimAST(node.refExpr, ctx))
 
@@ -2152,9 +2342,24 @@ proc conv_xnkFuncType(node: XLangNode, ctx: TransformContext): MyNimNode =
     params.add(convertToNimAST(node.funcReturnType.get, ctx))
   else:
     params.add(newEmptyNode())
-  # Parameters
-  for param in node.funcParams:
-    params.add(convertToNimAST(param, ctx))
+  # Parameters: Nim's proc type names each one (`proc (a0: string): bool`)
+  for i, param in node.funcParams:
+    if param.kind == xnkParameter and param.paramName.len == 0:
+      let d = newNimNode(nnkIdentDefs)
+      d.add(newIdentNode("a" & $i))
+      d.add(if param.paramType.isSome: convertToNimAST(param.paramType.get, ctx)
+            else: newEmptyNode())
+      d.add(newEmptyNode())
+      params.add(d)
+    elif param.kind != xnkParameter:
+      # a bare type
+      let d = newNimNode(nnkIdentDefs)
+      d.add(newIdentNode("a" & $i))
+      d.add(convertToNimAST(param, ctx))
+      d.add(newEmptyNode())
+      params.add(d)
+    else:
+      params.add(convertToNimAST(param, ctx))
   result.add(params)
   result.add(newEmptyNode()) # pragmas
 
@@ -2163,7 +2368,12 @@ proc conv_xnkFunctionType(node: XLangNode, ctx: TransformContext): MyNimNode = c
 ## C: `int*`
 ## Nim: `ptr int`
 proc conv_xnkPointerType(node: XLangNode, ctx: TransformContext): MyNimNode =
-  result = newNimNode(nnkPtrTy)
+  # Go's `*Point` to a struct is a traced reference; `*int` stays a pointer
+  let r = node.referentType
+  if r.kind == xnkNamedType and r.typeName in structFields:
+    result = newNimNode(nnkRefTy)
+  else:
+    result = newNimNode(nnkPtrTy)
   result.add(convertToNimAST(node.referentType, ctx))
 
 ## C#: `ref T`
@@ -2175,6 +2385,18 @@ proc conv_xnkReferenceType(node: XLangNode, ctx: TransformContext): MyNimNode =
 ## C#: `(int x, string y)`
 ## Nim: `tuple[x: int, y: string]`
 proc conv_xnkTupleType(node: XLangNode, ctx: TransformContext): MyNimNode =
+  # Unnamed elements: Nim spells the anonymous tuple type `(A, B)`.
+  var anyNamed = false
+  for elem in node.tupleTypeElements:
+    if elem.kind == xnkParameter and elem.paramName.len > 0: anyNamed = true
+  if not anyNamed:
+    result = newNimNode(nnkTupleConstr)
+    for elem in node.tupleTypeElements:
+      if elem.kind == xnkParameter:
+        if elem.paramType.isSome(): result.add(convertToNimAST(elem.paramType.get, ctx))
+      else:
+        result.add(convertToNimAST(elem, ctx))
+    return
   result = newNimNode(nnkTupleTy)
   for elem in node.tupleTypeElements:
     # Each element should be a Parameter with paramName and paramType
@@ -2224,7 +2446,13 @@ proc conv_xnkParameter(node: XLangNode, ctx: TransformContext): MyNimNode =
 
 ## Argument in function call (just the expression)
 proc conv_xnkArgument(node: XLangNode, ctx: TransformContext): MyNimNode =
-  convertToNimAST(node.argValue, ctx)
+  ## `f(x = 1)`: a named argument keeps its name
+  if node.argName.isSome and node.argName.get.len > 0:
+    result = newNimNode(nnkExprEqExpr)
+    result.add(newIdentNode(node.argName.get))
+    result.add(convertToNimAST(node.argValue, ctx))
+  else:
+    result = convertToNimAST(node.argValue, ctx)
 ## Python decorator (should be lowered to pragmas or discarded)
 proc conv_xnkDecorator(node: XLangNode, ctx: TransformContext): MyNimNode = newNimNode(nnkDiscardStmt)
 

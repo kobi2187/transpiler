@@ -39,7 +39,7 @@ type
 const
   CompatDir = currentSourcePath().parentDir / ".." / ".." / ".." / "compat_libs" / "tuck"
   CompatModules* = ["xlcore", "gocompat", "cscompat", "rscompat", "javacompat",
-                    "ktcompat", "pycompat", "phpcompat", "tscompat", "dcompat"]
+                    "ktcompat", "pycompat", "phpcompat", "tscompat", "dcompat", "haxecompat"]
   CompatSources: array[CompatModules.len, string] = [
     staticRead(CompatDir / "xlcore.tuck"),
     staticRead(CompatDir / "gocompat.tuck"),
@@ -51,6 +51,7 @@ const
     staticRead(CompatDir / "phpcompat.tuck"),
     staticRead(CompatDir / "tscompat.tuck"),
     staticRead(CompatDir / "dcompat.tuck"),
+    staticRead(CompatDir / "haxecompat.tuck"),
   ]
 
 proc compatSource*(module: string): string =
@@ -123,9 +124,11 @@ proc moduleClosure(m: string): seq[string] =
         todo.add line[7 .. ^1].strip
 
 proc nimKey(name: string): string =
-  ## Tuck's Nim backend keeps names as written, and Nim compares them with
-  ## case (but the first letter's) and underscores ignored.
-  name[0] & name[1 .. ^1].replace("_", "").toLowerAscii
+  ## Tuck's Nim backend keeps names as written behind a prefix (`tuckˑfnˑ`),
+  ## and Nim compares names with case (but the first letter's) and
+  ## underscores ignored: the prefix is the first letter, so `Map_set` and
+  ## `mapSet` are one name there.
+  name.replace("_", "").toLowerAscii
 
 proc buildLib(): seq[(string, LibFn)] =
   ## Every declaration of every module, in order. Two modules may declare a

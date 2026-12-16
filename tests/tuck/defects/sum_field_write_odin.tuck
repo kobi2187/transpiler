@@ -1,0 +1,25 @@
+# Tuck defect: assigning a field of a payload-sum value fails the Odin build
+#
+# Expected: `s.w = 5` on a `var` holding the variant Box writes the field
+#           (Nim and D: exit 15)
+# Actual:   Odin "Cannot assign to 'tuckˑvˑs.(tuckˑtypeˑShape_Box).w'": the
+#           write goes through a union type assertion
+# Met:      a data record on a cycle through a sum type (Haxe's macro AST,
+#           `Expr` holding an `ExprDef`) is written as a one-variant sum, whose
+#           fields a program then writes
+#
+# reproduces: check-accepts-build-fails
+# backend: odin
+
+type Shape:
+  | Box({w: int, h: int})
+  | Dot
+
+fn main() -> int:
+  var s = {w: 2, h: 3} Shape.Box
+  s.w = 5
+  match s:
+    Box:
+      return s.w * s.h
+    Dot:
+      return 0

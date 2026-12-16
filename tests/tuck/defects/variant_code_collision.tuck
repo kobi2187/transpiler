@@ -1,0 +1,21 @@
+# Tuck defect: every fieldless variant is a 16-bit error id, so two can collide
+#
+# Expected: an enum that never travels as an error checks
+# Actual:   "Error Id Collision: 'variant_code_collision/Color.Ajj' and 'variant_code_collision/Color.Afo' hash to the
+#           same 16-bit code" (FNV-1a folded to 16 bits, over every enum of the program)
+# Met:      Heaps in project mode, 230 of 319 modules; project mode renames the second
+#           variant of a colliding pair, which cannot reach Tuck's own iface_variants
+#
+# reproduces: check-refuses
+
+type Color:
+  | Afo
+  | Ajj
+
+fn main() -> int:
+  let c = Color.Afo
+  match c:
+    Color.Afo:
+      return 0
+    Color.Ajj:
+      return 1
