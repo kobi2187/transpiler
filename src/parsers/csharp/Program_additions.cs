@@ -1419,6 +1419,16 @@ partial class Program
             {
                 elements.Add(ConvertExpression(exprElem.Expression));
             }
+            else if (element is SpreadElementSyntax spread)
+            {
+                // `..xs`: its elements, in place
+                elements.Add(new JObject
+                {
+                    ["kind"] = "xnkUnaryExpr",
+                    ["unaryOp"] = "spread",
+                    ["unaryOperand"] = ConvertExpression(spread.Expression)
+                });
+            }
             else
             {
                 elements.Add(JValue.CreateNull());

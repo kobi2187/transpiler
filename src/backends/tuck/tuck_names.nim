@@ -12,7 +12,7 @@
 ## compared case-insensitively with underscores removed. `fold` computes that
 ## key so callers can keep names in a scope distinct.
 
-import std/[strutils, sets]
+import std/[strutils, sets, tables]
 
 const TuckKeywords* = [
   # lexer.nim `keywords`: the language's own words
@@ -169,18 +169,27 @@ type
   NameSet* = object
     ## Names taken in one Tuck scope, compared the way TK-TY50 compares them.
     folded: HashSet[string]
+    next: Table[string, int]   ## per base: every `baseK` below it is taken
 
 proc contains*(s: NameSet, name: string): bool = fold(name) in s.folded
 proc incl*(s: var NameSet, name: string) = s.folded.incl fold(name)
-proc excl*(s: var NameSet, name: string) = s.folded.excl fold(name)
+proc excl*(s: var NameSet, name: string) =
+  s.folded.excl fold(name)
+  s.next.clear()   # a freed name may be below a base's mark
 
 proc fresh*(s: var NameSet, base: string): string =
   ## `base`, or `base2`, `base3`, ... — the first one not yet in `s`; taken.
+  ## The search for a base resumes where its last one stopped: a fn with
+  ## thousands of temporaries does not count up from 2 for each.
   result = base
   var n = 2
-  while result in s:
+  if result in s:
+    n = max(2, s.next.getOrDefault(base, 2))
     result = base & $n
-    inc n
+    while result in s:
+      inc n
+      result = base & $n
+    s.next[base] = n + 1
   s.incl result
 
 const TuckStdModules* = ["bits", "console", "fs", "hash", "math", "net", "random",

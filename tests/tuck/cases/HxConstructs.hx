@@ -68,6 +68,8 @@ class HxConstructs {
         return null;
     }
 
+    static inline var TINY = 1E-3;
+
     static function main():Void {
         var shapes:Array<Shape> = [new Rect(2, 3.5), new Base("none")];
         for (s in shapes) Sys.println(s.label());
@@ -83,5 +85,7 @@ class HxConstructs {
         var t = 0;
         while (t < 10) t += 3;
         Sys.println(t);
+        // an exponent literal, and Std.string on a float and an int
+        Sys.println(Std.string(TINY * 2) + " " + Std.string(3) + " " + Std.string(2.5));
     }
 }

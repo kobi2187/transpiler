@@ -1,50 +1,88 @@
 ## Primitive Type Mapping Pass
 ##
-## Maps C#/Java primitive types to their Nim equivalents
+## Maps each source language's primitive types to their Nim equivalents
 ## This runs after transformations but before Nim AST conversion
 ##
-## Mappings:
-## - long -> int64
-## - ulong -> uint64
-## - byte -> uint8
-## - sbyte -> int8
-## - short -> int16
-## - ushort -> uint16
-## - uint -> uint32
-## - decimal -> float64 (or BigInt for precision)
-## - object -> any (or RootObj)
-## - String -> string
-## - Boolean -> bool
+## The tables below are per source language (`languageTypes`): Kotlin's
+## `Int` and Java's `int` are int32, Go's and Nim's `int` stay `int`, Rust's
+## `f64` is float64, and so on.
 
 import core/xlangtypes
 import core/helpers
 import options, tables
 
-const primitiveTypeMap = {
-  "long": "int64",
-  "ulong": "uint64",
-  "byte": "uint8",
-  "sbyte": "int8",
-  "short": "int16",
-  "ushort": "uint16",
-  "uint": "uint32",
-  "int": "int32",  # Explicit int32 for clarity
-  "decimal": "float64",  # Note: loses precision, may need BigInt
-  "object": "RootObj",
-  "Object": "RootObj",
-  "String": "string",
-  "Boolean": "bool",
-  "boolean": "bool",
-  "char": "char",
-  "Char": "char",
-  "void": "void",
-  "Void": "void"
+# What each language's own primitive types are in Nim. A name a language
+# does not list is left as written (a type of the program, or one a
+# language's compat module declares). `int` is 32 bits in Java, C#, D and
+# Haxe, the machine word in Go, Nim and PHP, unbounded in Python.
+const commonTypes = {
+  "String": "string", "string": "string", "bool": "bool", "Boolean": "bool",
+  "void": "void", "Void": "void", "char": "char",
+  "int8": "int8", "int16": "int16", "int32": "int32", "int64": "int64",
+  "uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64",
+  "float32": "float32", "float64": "float64"
 }.toTable
+
+const jvmTypes = {   # Java, C#, D (as far as they agree)
+  "int": "int32", "long": "int64", "short": "int16", "byte": "int8",
+  "float": "float32", "double": "float64", "boolean": "bool",
+  "Integer": "int32", "Long": "int64", "Short": "int16", "Byte": "int8",
+  "Double": "float64", "Float": "float32", "Character": "char",
+  "Object": "RootRef", "object": "RootRef"
+}.toTable
+
+proc languageTypes(lang: string): Table[string, string] =
+  ## The table for source language `lang`: the common names, then its own.
+  result = commonTypes
+  var own: seq[(string, string)]
+  case lang
+  of "java", "": own = @[]
+  of "csharp":
+    own = @[("byte", "uint8"), ("sbyte", "int8"), ("ushort", "uint16"), ("uint", "uint32"),
+            ("ulong", "uint64"), ("decimal", "float64"), ("nint", "int"), ("nuint", "uint")]
+  of "d":
+    own = @[("ubyte", "uint8"), ("ushort", "uint16"), ("uint", "uint32"), ("ulong", "uint64"),
+            ("real", "float64"), ("size_t", "uint"), ("ptrdiff_t", "int"), ("dchar", "Rune"),
+            ("wchar", "uint16")]
+  of "go":
+    own = @[("int", "int"), ("uint", "uint"), ("byte", "uint8"), ("rune", "int32"),
+            ("float32", "float32"), ("float64", "float64"), ("uintptr", "uint"),
+            ("error", "GoError")]
+  of "nim":
+    own = @[("int", "int"), ("uint", "uint"), ("float", "float"), ("byte", "byte")]
+  of "rust":
+    own = @[("i8", "int8"), ("i16", "int16"), ("i32", "int32"), ("i64", "int64"),
+            ("u8", "uint8"), ("u16", "uint16"), ("u32", "uint32"), ("u64", "uint64"),
+            ("isize", "int"), ("usize", "uint"), ("f32", "float32"), ("f64", "float64"),
+            ("str", "string"), ("char", "Rune")]
+  of "kotlin", "scala":
+    own = @[("Int", "int32"), ("Long", "int64"), ("Short", "int16"), ("Byte", "int8"),
+            ("Double", "float64"), ("Float", "float32"), ("Char", "char"),
+            ("Unit", "void"), ("Any", "RootRef"), ("AnyRef", "RootRef")]
+  of "crystal":
+    own = @[("Int8", "int8"), ("Int16", "int16"), ("Int32", "int32"), ("Int64", "int64"),
+            ("UInt8", "uint8"), ("UInt16", "uint16"), ("UInt32", "uint32"), ("UInt64", "uint64"),
+            ("Float32", "float32"), ("Float64", "float64"), ("Bool", "bool"), ("Char", "Rune"),
+            ("Nil", "void")]
+  of "haxe":
+    own = @[("Int", "int32"), ("Float", "float64"), ("Bool", "bool"), ("UInt", "uint32")]
+  of "python":
+    own = @[("int", "int"), ("float", "float64"), ("str", "string"), ("None", "void")]
+  of "typescript":
+    own = @[("number", "float64"), ("boolean", "bool"), ("bigint", "int64"), ("any", "RootRef")]
+  of "php":
+    own = @[("int", "int"), ("float", "float64"), ("mixed", "RootRef")]
+  else: own = @[]
+  if lang in ["java", "csharp", "d", "kotlin", "scala", "haxe", "crystal", ""]:
+    for k, v in jvmTypes: result[k] = v
+  for (k, v) in own: result[k] = v
+
+var typesOfFile: Table[string, string]   # the table for the file being mapped
 
 proc mapPrimitiveType(typeName: string): string =
   ## Map a primitive type name to its Nim equivalent
-  if primitiveTypeMap.hasKey(typeName):
-    return primitiveTypeMap[typeName]
+  if typesOfFile.hasKey(typeName):
+    return typesOfFile[typeName]
   return typeName
 
 proc mapTypesInNode(node: var XLangNode) =
@@ -135,9 +173,10 @@ proc mapTypesInNode(node: var XLangNode) =
   # This pass focuses on type names and type-bearing nodes
 
 proc applyPrimitiveTypeMapping*(root: XLangNode): XLangNode =
-  ## Apply primitive type mapping to entire XLang AST
-  ## This is the main entry point for this pass
+  ## Apply primitive type mapping to entire XLang AST, by the file's
+  ## source language. This is the main entry point for this pass
   result = root
+  typesOfFile = languageTypes(if root != nil and root.kind == xnkFile: root.sourceLang else: "")
 
   # Apply recursively using applyToKids which handles the tree traversal
   applyToKids(result, mapTypesInNode)

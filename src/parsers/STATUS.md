@@ -98,8 +98,9 @@ report of what Tuck is missing.
 
 Filled in at stage C, per language: the std calls left pending.
 
-- **Scala**: `Option.isEmpty` (and Option's methods generally: `isDefined`,
-  `getOrElse`, `get`, `map`). Collection construction (`List(..)`,
+- **Scala**: Option's methods on a Tuck `T?` (`isEmpty`, `isDefined`,
+  `nonEmpty`, `getOrElse`, and `get`, which fails as Scala's does) are now
+  mapped; `map` and the other ones taking a lambda wait on closures. Collection construction (`List(..)`,
   `ArrayBuffer(..)`, `Map(k -> v)`, `.empty`) and `buf += x` are already the
   emitter's, as Kotlin's `listOf` is. Not a library gap but Tuck's: a
   mutable static (`object O { var n = 0 }`) has no translation, Tuck's only
@@ -128,15 +129,36 @@ Filled in at stage C, per language: the std calls left pending.
 
 - **Haxe**: `Sys.println`, `trace` and `Std.int` are the front end's;
   nothing else in the probes is pending. A Float's text is JavaScript's
-  (`tscompat.jsNumStr`), as Haxe's interpreter and JS target print it;
-  stage D should give Haxe its own module rather than borrow `tscompat`.
+  (`haxecompat.hxFloatStr`), as Haxe's interpreter and JS target print it.
   Language-level parts written at stage C: an enum switch rebuilt from the
   typer's `index` tests and `TEnumParameter` reads, `return switch`/`return
   if` distributed over the arms, true `/`, `Std.int` (and the JS target's
   inlined `(cast x) | 0`) as truncation, an abstract typed as the type it
   wraps, `static inline var` as a constant, a structure literal named after
   the typedef it matches, the typer's temporaries (all named `` ` ``) told
-  apart.
+  apart, `Std.string(x)` as `"" + x`. JavaScript's typed arrays
+  (`Uint8Array`, `Int16Array`, `Float64Array`, ..., for TypeScript too) are
+  Seqs whose elements keep their width: `new Uint8Array(n)` is n zeros and a
+  store wraps (a `Float32Array` store is not rounded to 32 bits).
+  Haxe's std is read through `src/parsers/haxe/neutral_std` first, so that a
+  program typed for js converts as one typed for no target. `Bytes`, the
+  maps, `Std`, `StringTools` and `FPHelper` are externs whose Tuck is
+  haxecompat's (`Bytes_*`, `HxMap_*`, `StringTools_*`, `FPHelper_*`; a
+  String method is `String_*`). `haxe.io`'s readers and writers are Haxe
+  source over `Bytes`' API, converted with the program (HxBytes, HxMaps,
+  HxStr and the hxproject case run as Haxe does). `for (k => v in m)` is a
+  foreach of the pair. The inliner's `_this` stands for the place it was
+  read from. A Haxe class is passed by reference (a method that changes a
+  parameter's object hands it back).
+
+- **Every language**: a float `%` is `xlcore.floatRem`, std.math's
+  `fmod` (Tuck's project stdlib, `--stdlib:stdlib-project`), exact as C's
+  (Java's, C#'s, JavaScript's, Haxe's, D's and Go's `math.Mod`);
+  Python's and Crystal's float `%` and `//` are floored (`floatFloorMod`,
+  `floatFloorDiv`, as CPython computes them). Tuck's own `%` takes
+  integers only. libm's `trunc`, `exp`, `tan`, the inverse and hyperbolic
+  trig fns, `atan2`, `hypot` and `cbrt` (and `round` where a half rounds
+  away from zero: Go, Rust, D, Nim) are std.math's too.
 
 - **D**: `writeln`/`write` (one printed concatenation) and std.conv's
   `to!T` (a cast) are the front end's; nothing else in the probes is
@@ -173,35 +195,40 @@ an exponential default value for a type that contains itself, a
 comment-only fn body, a promoted static taking a field's name, the typer's
 temporaries all sharing one name.
 
-## Stress tests: a challenging library per language
+## Stress tests: a useful library per language, each a different domain
 
-Stage E proves a small library. These test at scale: a large, permissively
-licensed library from each language's awesome list, run as Heaps was.
+Stage E proves a small library. These test at scale, on libraries people
+use, chosen so the thirteen languages between them exercise different
+parts of the translation rather than one kind of program: a web server,
+audio, a game engine, physics, image processing, I/O buffers, simulation,
+spreadsheets, actors, reactive streams, graphics, binary serialization,
+numerics. Each is run as Heaps was:
 1. The front end converts it in directory mode (`src/parsers/README.md`).
 2. The XLang is validated.
-3. The XLang is transpiled as one project, so modules import each other.
+3. The XLang is transpiled as one project (`--project`), so modules import
+   each other.
 4. Each module goes through `tuck ch`.
 
 Failures are classified, the front end's and the emitter's bugs are fixed
-by class with a harness case each, and what Tuck cannot say is recorded.
-Translating a project as modules that import each other is a prerequisite:
-compiled one file at a time, a type from another file is a stub.
+by class with a harness case each, and what Tuck cannot say is recorded in
+GAPS.md; a Tuck defect gets a reproduction in `tests/tuck/defects/` and an
+issue.
 
-| Lang | Library | Its list, section | License | What it stresses | Result |
+| Lang | Library | Domain | What it stresses | License | Result |
 |---|---|---|---|---|---|
-| Go | expr (antonmedv/expr, now expr-lang/expr) | awesome-go, Embeddable Scripting Languages | MIT | lexer, checker, compiler, VM; interfaces, type switches | |
-| Rust | pulldown-cmark | awesome-rust, Markup language | MIT | lifetimes, iterators, enums with data, `Cow` | |
-| C# | Jint | awesome-dotnet, JavaScript Engines | BSD-2 | an interpreter: hierarchies, exceptions as control flow, structs | |
-| Java | jsoup | awesome-java, Web Crawling | MIT | tokenizer state machine (enums with methods), a node tree with parent links | |
-| Kotlin | kotlinx.collections.immutable | to confirm on kotlin.link | Apache-2 | persistent tries: generics, sealed classes, bit tricks | |
-| Python | networkx | awesome-python, Graphs and Networks | BSD-3 | dict-of-dicts graphs, generators, decorators, duck typing | |
-| PHP | Twig | awesome-php, Templating | BSD-3 | lexer, parser, compiler; interfaces, exceptions, arrays as maps | |
-| Scala | scala-parser-combinators | awesome-scala, Parsing | Apache-2 | implicits, by-name parameters, combinators (closures) | |
-| TypeScript | zod | awesome-typescript, Validation | MIT | class hierarchy, generics, closures, exceptions | |
-| Nim | pixie | awesome-nim, Images | MIT | fixed-width integers, byte buffers, object variants, templates | |
-| Crystal | markd | awesome-crystal, Markdown/Text Processors | MIT | block and inline parsers, regexes, linked nodes, `yield` | |
-| Haxe | Heaps (the user's pick), then hscript | (awesome-haxe not found) | MIT | a game engine: abstracts, shaders, `Dynamic` | 542/542 converted, 178/542 check alone (above) |
-| D | libdparse | to confirm on dlang-community/awesome-d | BSL-1.0 | templates, mixins, ranges | after the D front end |
+| Go | gin | web server | `net/http`, handler and middleware closures, interfaces, goroutines | MIT | 99/99 files; 3 project modules (one import cycle), 0 check: `Engine` and its router groups point at each other (GAPS.md 1, 2) |
+| C# | NAudio | audio | WAV/MP3 formats, DSP over sample buffers, streams, structs | MIT | NAudio.Core, 237/237 files; 133 modules, 67 check; next: a value typed int where a list is indexed (18), an enum field assigned an int (12) |
+| Haxe | Heaps | game engine | abstracts, shaders, a scene graph, `Dynamic` | MIT | 639 modules (Heaps and the std it reaches) converted; 342 project modules, 102 check; 238 stop at an object holding its own type (GAPS.md 2), 228 of them through hxsl's `AllocatedVar.parent`; 2 others (a field named like a fn, a Tuck-made variant id collision) |
+| Rust | rapier | physics | vector maths, arenas of handles, traits, `f32` | Apache-2.0 | 239/239 files; 129 modules, 45 check; 51 stop at one iterator chain (`extend` of a range) |
+| Java | ZXing (core) | barcodes, imaging | bit matrices, binarization, Reed-Solomon | Apache-2.0 | 239/239 files; 133 modules, 57 check; 38 stop at `ReaderException` overriding `Throwable.fillInStackTrace` (GAPS.md 4) |
+| Kotlin | Okio | I/O | segmented byte buffers, `ByteString`, extension functions | Apache-2.0 | commonMain + jvmMain, 67/67 files; 33 modules, 16 check; 10 meet tuck#247 (an interface across modules) |
+| Python | SimPy | simulation | generators as processes, an event queue | MIT | 4.1.2 from PyPI, 11/11 files; 10 modules, 1 checks; 9 stop at `Interrupt` reading `BaseException.args` (GAPS.md 4) |
+| PHP | PhpSpreadsheet | spreadsheets | a formula engine, cell graphs, XLSX (zip, XML) | MIT | 552/552 files; 381 modules, 38 check; 222 stop where a PHP `array` used as a map is typed as a list (next: decide list or map by its uses) |
+| Scala | Apache Pekko (actor) | concurrency | actors, mailboxes, supervision | Apache-2.0 | 197/197 files; 88 modules, 33 check; 18 meet tuck#247 |
+| TypeScript | RxJS | reactive streams | observables, operators, schedulers, closures | Apache-2.0 | 7.8.1 (`src/internal`; main patches `Observable.prototype` at run time), 245/245 files; 194 modules, 23 check; 124 stop at `isInteropObservable`, an object indexed by a JavaScript symbol (GAPS.md 7) |
+| Nim | pixie | 2D graphics | `uint8` buffers, fixed-width integers, object variants | MIT | 27/27 files; 18 modules, 2 check; 15 stop at `fillPath(path: SomePath)`, a type class (`Path \| string`) read as int (next: a type class as a type parameter) |
+| Crystal | msgpack-crystal | binary serialization | byte-level encoding, IO, unions, macros | MIT | 17/17 files; 8 modules, 3 check; 4 stop at `MessagePack::Any` holding itself (GAPS.md 2) |
+| D | mir-algorithm | numerics | ndslices, templates, ranges | Apache-2.0 | 83/83 files; 58 modules, 19 check; 20 stop at an ndslice iterated with no known element type |
 
 ## The reporters over everything (2026-12-09)
 

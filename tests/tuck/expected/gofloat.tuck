@@ -2,6 +2,7 @@
 # Source language: go
 
 import console
+import math
 import seq
 
 # the source language's library, in Tuck (compat_libs/tuck: the
@@ -24,3 +25,14 @@ fn main() [io]:
   let tmp4 = {} f64Inf
   let tmp5 = {x: tmp4} neg
   {text: {x: tmp3} goFloatStr + " " + {x: z * -1.0} goFloatStr + " " + {x: 0.0} goFloatStr + " " + {x: tmp5} goFloatStr} printLine
+  let tmp6 = {a: 7.5, b: 2.0} floatRem
+  let tmp7 = {a: -7.5, b: 2.0} floatRem
+  let tmp8 = {a: 1.0e300, b: 3.0} floatRem
+  {text: {x: tmp6} goFloatStr + " " + {x: tmp7} goFloatStr + " " + {x: tmp8} goFloatStr} printLine
+  let tmp9 = {value: -2.5} round
+  let tmp10 = {value: -2.5} trunc
+  let tmp11 = {value: 0.0} exp
+  let tmp12 = {x: 3.0, y: 4.0} hypot
+  let tmp13 = {y: 0.0, x: 1.0} atan2
+  let tmp14 = {value: 8.0} cbrt
+  {text: {x: tmp9} goFloatStr + " " + {x: tmp10} goFloatStr + " " + {x: tmp11} goFloatStr + " " + {x: tmp12} goFloatStr + " " + {x: tmp13} goFloatStr + " " + {x: tmp14} goFloatStr} printLine

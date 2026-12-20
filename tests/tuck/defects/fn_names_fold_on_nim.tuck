@@ -1,0 +1,23 @@
+# Tuck defect: two fns whose names differ only in case or underscores collide on Nim
+#
+# Expected: `mapSet` and `Map_set` are two fns (they check, and Odin and D build
+#           them: exit 23)
+# Actual:   the Nim build fails: "implementation of 'tuckˑfnˑmapSet' expected";
+#           Nim folds case and `_` after the first character, and the shared
+#           `tuckˑfnˑ` prefix is that character (#78 separated kinds, not names)
+# Met:      haxecompat's `Map_set` (Haxe's Map.set) beside xlcore's `mapSet`; the
+#           compat fns for Haxe maps are named `HxMap_*`, and tuck_lib's
+#           checkNimNames folds names as Nim does
+#
+# reproduces: check-accepts-build-fails
+
+fn mapSet({n: int}) -> int:
+  return n + 1
+
+fn Map_set({n: int}) -> int:
+  return n + 2
+
+fn main() -> int:
+  let a = {n: 1} mapSet
+  let b = {n: 1} Map_set
+  return a * 10 + b

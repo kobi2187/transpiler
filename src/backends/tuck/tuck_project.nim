@@ -86,6 +86,51 @@ proc refsOf(n: XLangNode, into: var HashSet[string]) =
     else: discard)
   for x in found: into.incl x
 
+proc shapeOf(d: XLangNode): XLangNode =
+  ## What an importer needs of a type declaration: everything but its
+  ## methods' and constructors' bodies (each left an empty block, so a
+  ## method is not taken for an abstract one). After the build the type's
+  ## members are its home model's anyway. The bodies are left out before the
+  ## copy is made, not after: a large class is copied for every importer.
+  if d.kind notin {xnkClassDecl, xnkStructDecl, xnkInterfaceDecl}:
+    deepCopy(result, d)
+    return
+  var shallow: XLangNode
+  new(shallow)
+  shallow[] = d[]
+  shallow.members = @[]
+  for mem in d.members:
+    var m: XLangNode
+    new(m)
+    m[] = mem[]
+    case m.kind
+    of xnkMethodDecl:
+      if m.mbody != nil: m.mbody = XLangNode(kind: xnkBlockStmt)
+    of xnkFuncDecl:
+      if m.body != nil: m.body = XLangNode(kind: xnkBlockStmt)
+    of xnkConstructorDecl:
+      m.constructorBody = XLangNode(kind: xnkBlockStmt)
+      m.constructorInitializers = @[]
+    else: discard
+    shallow.members.add m
+  deepCopy(result, shallow)
+
+var refsCache: Table[(pointer, bool), HashSet[string]]
+  ## a declaration's names (whole, or its shape's): every module that imports
+  ## its type asks again
+
+proc declRefs(d: XLangNode, whole: bool, into: var HashSet[string]) =
+  ## The names a type declaration uses: all of them (`whole`, a base class,
+  ## whose code is copied), or its shape's (its bases, its fields' types and
+  ## initializers, its methods' parameter and result types; not what its
+  ## method bodies use: an importer needs the type, not its code).
+  let key = (cast[pointer](d), whole)
+  if key notin refsCache:
+    var r: HashSet[string]
+    if whole: refsOf(d, r) else: refsOf(shapeOf(d), r)
+    refsCache[key] = r
+  for x in refsCache[key]: into.incl x
+
 proc unitPath(file, root: string): string =
   var rel = file.absolutePath.relativePath(root.absolutePath)
   rel = rel.changeFileExt("")
@@ -179,6 +224,91 @@ proc adoptForeignType(local, home: TypeInfo, module: string) =
   local.staticInits = @[]
   local.foreign = module
 
+proc errIdCode(name: string): uint16 =
+  ## Tuck's code for a fieldless variant (`module/Enum.Variant`): FNV-1a
+  ## folded to 16 bits, as tuck's ast_query.errIdCode computes it.
+  var h = 2166136261'u32
+  for c in name:
+    h = (h xor uint32(c)) * 16777619'u32
+  uint16((h xor (h shr 16)) and 0xFFFF'u32)
+
+proc avoidVariantCodeCollisions(m: Model, module: string, seen: var Table[uint16, string]) =
+  ## Tuck carries every fieldless variant of a program (an enum's members, a
+  ## sum's payload-free variants) as a 16-bit code of its full name, and
+  ## refuses two that share one. Across a large project two do (Heaps:
+  ## `hxslSplitter/TGlobal.Texture` and `hxdEvent/EventKind.ERelease`), so
+  ## the second one met is renamed (`Texture2`). Its text, where printed, is
+  ## the source's. Modules are built dependencies first: an importer adopts
+  ## the new name.
+  proc place(seen: var Table[uint16, string], module: string, ti: TypeInfo,
+             name: var string, taken: HashSet[string]) =
+    var cand = name
+    var n = 2
+    while true:
+      let full = module & "/" & ti.name & "." & cand
+      let code = errIdCode(full)
+      if code notin seen or seen[code] == full:
+        seen[code] = full
+        name = cand
+        return
+      cand = name & $n
+      inc n
+      while cand in taken:
+        cand = name & $n
+        inc n
+  var types: seq[TypeInfo]
+  for ti in m.types.values:
+    if ti.foreign.len == 0 and ti.kind in {tyEnum, tySum} and ti.genericParams.len == 0:
+      types.add ti
+  for ti in m.instances.values:
+    if ti.foreign.len == 0: types.add ti
+  for ti in types:
+    var taken: HashSet[string]
+    for (_, nm) in ti.enumMembers: taken.incl nm
+    for v in ti.variants: taken.incl v.name
+    for i in 0 ..< ti.enumMembers.len:
+      var nm = ti.enumMembers[i].name
+      place(seen, module, ti, nm, taken)
+      ti.enumMembers[i].name = nm
+    for i in 0 ..< ti.variants.len:
+      if ti.variants[i].fields.len > 0: continue
+      var nm = ti.variants[i].name
+      place(seen, module, ti, nm, taken)
+      ti.variants[i].name = nm
+
+proc renameShadowing(m: Model) =
+  ## A module-level fn of this module named like a foreign one it can call
+  ## (an imported type's static, constructor or member, an imported fn):
+  ## Tuck would take the name for the local one, so the local one is renamed.
+  ## (Haxe's `Int32.ucompare` and `Int64.ucompare` are both `ucompare`.)
+  ## A local method keeps its name when it is a foreign type's member's: it
+  ## may be what satisfies an imported interface.
+  var foreignFns, foreignMembers: NameSet
+  for ti in m.types.values:
+    if ti.foreign.len == 0: continue
+    for f in ti.statics: foreignFns.incl f.name
+    for f in ti.ctors: foreignFns.incl f.name
+    for f in ti.methods: foreignMembers.incl f.name
+    for fld in ti.fields: foreignMembers.incl fld.name
+  for fs in m.fns.values:
+    for f in fs:
+      if f.foreign.len > 0: foreignFns.incl f.name
+  for c in m.consts.values:
+    if c.foreign.len > 0: foreignFns.incl c.name
+  var taken = m.taken
+  for ti in m.types.values:
+    if ti.foreign.len > 0: continue
+    for f in ti.statics & ti.ctors:
+      if f.name in foreignFns or f.name in foreignMembers:
+        f.name = taken.fresh(f.name & "Own")
+    for f in ti.methods:
+      if f.name in foreignFns: f.name = taken.fresh(f.name & "Own")
+  for fs in m.fns.values:
+    for f in fs:
+      if f.foreign.len == 0 and (f.name in foreignFns or f.name in foreignMembers):
+        f.name = taken.fresh(f.name & "Own")
+  m.taken = taken
+
 proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
                        notes: var seq[string],
                        progress: proc (i, n: int, module: string, units: int) = nil):
@@ -186,6 +316,7 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
   ## The project's modules, each with its Tuck text. `asts` are the lowered
   ## trees of `files`, in order; `root` is the directory module paths are
   ## relative to.
+  refsCache.clear()
   # 1. units: a file each, but a Go package (a directory) is one
   var units: seq[Unit]
   var unitOfDir: Table[string, int]
@@ -210,19 +341,95 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
       if n.len > 0: units[u].declared.mgetOrPut(n, @[]).add d
   # 2. who declares each name, and what each unit uses of others
   var declarers: Table[string, seq[int]]
-  for i, u in units:
-    for n in u.declared.keys: declarers.mgetOrPut(n, @[]).add i
-  var edges = newSeq[HashSet[int]](units.len)
-  var uses = newSeq[Table[string, int]](units.len)   # name → the unit it is from
-  for i, u in units:
-    var refs: HashSet[string]
-    for d in u.decls: refsOf(d, refs)
-    for n in refs:
-      if n in u.declared or n notin declarers: continue
-      let c = choose(u, declarers[n], units)
-      if c == i: continue
-      uses[i][n] = c
-      edges[i].incl c
+  var edges: seq[HashSet[int]]
+  var uses: seq[Table[string, int]]   # per unit: name → the unit it is from
+  proc index() =
+    declarers.clear()
+    for i, u in units:
+      for n in u.declared.keys: declarers.mgetOrPut(n, @[]).add i
+    edges = newSeq[HashSet[int]](units.len)
+    uses = newSeq[Table[string, int]](units.len)
+    for i, u in units:
+      var refs: HashSet[string]
+      for d in u.decls: refsOf(d, refs)
+      for n in refs:
+        if n in u.declared or n notin declarers: continue
+        let c = choose(u, declarers[n], units)
+        if c == i: continue
+        uses[i][n] = c
+        edges[i].incl c
+  index()
+  # A type name two files declare (h2d.Object, h3d.scene.Object) is made
+  # unique across the project: merged into one module by a cycle they would
+  # be one type (`class Light extends Light`), and a module importing both
+  # could not tell them apart. The first file keeps it; each other takes the
+  # shortest qualified name that is free (`PbrLight`, `ScenePbrLight`, ...),
+  # and every reference is renamed as the declaration it resolves to.
+  var renames: Table[(int, string), string]
+  var allNames: HashSet[string]
+  for n in declarers.keys: allNames.incl n
+  for n in declarers.keys.toSeq.sorted:
+    var typeUnits: seq[int]
+    for c in declarers[n]:
+      for d in units[c].declared[n]:
+        if d.isTypeDecl and c notin typeUnits: typeUnits.add c
+    if typeUnits.len < 2: continue
+    typeUnits.sort(proc (a, b: int): int = cmp(units[a].path, units[b].path))
+    for c in typeUnits[1 .. ^1]:
+      let parts = units[c].path.split('.')
+      var k = 2
+      var nn = ""
+      while k <= parts.len + 1:
+        let pre = if k - 1 <= parts.len - 1: parts[max(0, parts.len - k) ..< parts.len - 1]
+                  else: parts[0 ..< parts.len - 1]
+        var cand = ""
+        for p in pre: cand.add typeName(p)
+        cand.add n
+        if cand notin allNames:
+          nn = cand
+          break
+        inc k
+      if nn.len == 0:
+        nn = n & $c
+      allNames.incl nn
+      renames[(c, n)] = nn
+  if renames.len > 0:
+    for i, u in units:
+      var local: Table[string, string]   # name as written here → its new name
+      for n in u.declared.keys:
+        if (i, n) in renames: local[n] = renames[(i, n)]
+      for n, c in uses[i]:
+        if (c, n) in renames: local[n] = renames[(c, n)]
+      if local.len == 0: continue
+      for d in u.decls:
+        walkAll(d, proc (k: XLangNode) =
+          case k.kind
+          of xnkIdentifier:
+            if k.identName in local: k.identName = local[k.identName]
+          of xnkNamedType:
+            if k.typeName in local: k.typeName = local[k.typeName]
+          of xnkGenericType:
+            if k.genericTypeName in local: k.genericTypeName = local[k.genericTypeName]
+          of xnkVariantPattern:
+            if k.patTypeName in local: k.patTypeName = local[k.patTypeName]
+          of xnkClassDecl, xnkStructDecl, xnkInterfaceDecl:
+            if k.typeNameDecl in local and (i, k.typeNameDecl) in renames:
+              k.typeNameDecl = local[k.typeNameDecl]
+          of xnkEnumDecl:
+            if k.enumName in local and (i, k.enumName) in renames: k.enumName = local[k.enumName]
+          of xnkSumTypeDecl:
+            if k.sumName in local and (i, k.sumName) in renames: k.sumName = local[k.sumName]
+          of xnkTypeAlias:
+            if k.aliasName in local and (i, k.aliasName) in renames: k.aliasName = local[k.aliasName]
+          else: discard)
+      units[i].declared.clear()
+      for d in units[i].decls:
+        let n = d.boundName
+        if n.len > 0: units[i].declared.mgetOrPut(n, @[]).add d
+    for (key, nn) in renames.pairs:
+      notes.add "type " & key[1] & " of " & units[key[0]].path & " is " & nn &
+                " here (another file declares " & key[1] & ")"
+    index()
   # An interface and the objects that satisfy it share a module: across
   # modules, Tuck's generated `iface_variants` module trips the error policy
   # of std's finished libraries (tests/tuck/defects/interface_across_modules).
@@ -253,6 +460,8 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
                 ps.join(", ")
   # 4. each module, dependencies first
   var models = newSeq[Model](comps.len)
+  var variantCodes: Table[uint16, string]   # every fieldless variant's code so far
+  var mutators: HashSet[string]   # every method found to change its object so far
   for g, comp in comps:
     if progress != nil: progress(g, comps.len, names[g], comp.len)
     var own: seq[XLangNode]
@@ -267,6 +476,30 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
     for u in comp:
       for n, c in uses[u]:
         if groupOf[c] != g and n notin ownNames: queue.add (c, n)
+    # the foreign classes this module's classes inherit from (directly or
+    # through each other): Tuck has no inheritance, so their methods are
+    # copied into the subclasses, bodies included. Every other foreign type
+    # is needed for its shape only.
+    var bases: HashSet[string]
+    proc baseNamesOf(d: XLangNode): seq[string] =
+      if d.kind in {xnkClassDecl, xnkStructDecl}:
+        for b in d.baseTypes:
+          let bn = (if b.kind == xnkNamedType: b.typeName
+                    elif b.kind == xnkGenericType: b.genericTypeName else: "").lastPart
+          if bn.len > 0: result.add bn
+    var pending: seq[(int, string)]
+    for u in comp:
+      for d in units[u].decls:
+        for bn in d.baseNamesOf:
+          if bn notin ownNames and bn in uses[u]: pending.add (uses[u][bn], bn)
+    while pending.len > 0:
+      let (c, bn) = pending.pop()
+      if bn in bases: continue
+      bases.incl bn
+      for d in units[c].declared.getOrDefault(bn, @[]):
+        for b2 in d.baseNamesOf:
+          if b2 in units[c].declared: pending.add (c, b2)
+          elif b2 in uses[c]: pending.add (uses[c][b2], b2)
     var seen: HashSet[string]
     while queue.len > 0:
       let (c, n) = queue.pop()
@@ -279,7 +512,8 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
         foreignTypes[n] = groupOf[c]
         # what the type is made of: its bases, fields' and methods' types
         var refs: HashSet[string]
-        for d in units[c].declared[n]: refsOf(d, refs)
+        for d in units[c].declared[n]:
+          declRefs(d, n in bases, refs)
         for r in refs:
           if r == n or r in seen: continue
           if r in units[c].declared:
@@ -293,9 +527,12 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
       for u in comps[hg]:
         for d in units[u].declared.getOrDefault(n, @[]):
           if d.isTypeDecl:
-            var copy: XLangNode
-            deepCopy(copy, d)
-            decls.add copy
+            if n in bases:
+              var copy: XLangNode
+              deepCopy(copy, d)
+              decls.add copy
+            else:
+              decls.add shapeOf(d)
     let lang = units[comp[0]].lang
     let file = XLangNode(kind: xnkFile, fileName: names[g] & ".xljs", sourceLang: lang,
                          moduleDecls: decls)
@@ -326,8 +563,12 @@ proc translateProject*(files: seq[string], asts: seq[XLangNode], root: string,
         m.consts[n] = c
         imports.incl names[hg]
     m.projectImports = imports.items.toSeq.sorted
+    renameShadowing(m)
+    avoidVariantCodeCollisions(m, names[g], variantCodes)
     models[g] = m
+    m.foreignMutators = mutators
     let e = newEmitter(m)
+    for n in e.mutatorNames: mutators.incl n
     var header = @["Generated by the XLang transpiler (Tuck backend), project mode, from:"]
     for u in comp:
       for f in units[u].files: header.add "  " & f.relativePath(root)

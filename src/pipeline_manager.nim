@@ -158,6 +158,8 @@ proc runTuckProject*(pipeline: TranspilationPipeline, files: seq[string]): seq[s
              (if units > 1: " (" & $units & " files, an import cycle)" else: ""), " ===")
   except Exception as e:
     result.add "project translation failed: " & e.msg
+    when compileOption("stacktrace"):
+      if existsEnv("XL_TRACE"): stderr.writeLine e.getStackTrace()
     return
   for n in notes: echo "note: ", n
   for m in modules:

@@ -76,6 +76,7 @@ proc isEmpty(n: PNode): bool = n.isNil or n.kind == nkEmpty
 # =============================================================================
 
 proc convType(n: PNode): XLangNode
+proc expr(n: PNode): XLangNode
 
 proc genericType(base: string, args: seq[XLangNode]): XLangNode =
   XLangNode(kind: xnkGenericType, genericTypeName: base, genericArgs: args)
@@ -90,7 +91,10 @@ proc convType(n: PNode): XLangNode =
     var args: seq[XLangNode]
     for i in 1 ..< n.len: args.add convType(n[i])
     if base == "array" and n.len == 3:
-      XLangNode(kind: xnkArrayType, elementType: convType(n[2]), arraySize: some(XLangNode(nil)))
+      # `array[N, T]` (N a count or a range, `0..3`): its size when it is a count
+      let size = if n[1].kind in {nkIntLit .. nkUInt64Lit, nkIdent, nkSym}: some(expr(n[1]))
+                 else: none(XLangNode)
+      XLangNode(kind: xnkArrayType, elementType: convType(n[2]), arraySize: size)
     elif base in ["Table", "TableRef", "OrderedTable", "OrderedTableRef"] and args.len == 2:
       XLangNode(kind: xnkMapType, keyType: args[0], valueType: args[1])
     else:
@@ -135,7 +139,6 @@ proc paramType(n: PNode): XLangNode =
 # Expressions and statements
 # =============================================================================
 
-proc expr(n: PNode): XLangNode
 proc stmts(n: PNode): seq[XLangNode]
 proc stmtsValue(n: PNode, sink: proc (v: XLangNode): XLangNode): seq[XLangNode]
 proc blockOf(n: PNode): XLangNode = blk(stmts(n))
@@ -741,4 +744,5 @@ when isMainModule:
     stdout.writeLine convertPath(path)
   except Exception as e:
     stderr.writeLine path, ": ", reason(e)
+    if existsEnv("XL_TRACE"): stderr.writeLine e.getStackTrace()
     quit 1

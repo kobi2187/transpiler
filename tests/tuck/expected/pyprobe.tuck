@@ -112,3 +112,15 @@ fn main() [io]:
   {text: tmp12} printLine
   let tmp13 = {s: "42"} builtins_int_Str + 1
   {text: tmp13.toStr + " " + {s: "ab", count: 3} strRepeat + " " + {s: "racecar"} strReverse} printLine
+  var a = 0.0
+  var b = 0.0
+  a = 7.5
+  b = -7.5
+  let tmp14 = {a: a, b: 2.0} floatFloorMod
+  let tmp15 = {a: b, b: 2.0} floatFloorMod
+  let tmp16 = {a: a, b: -2.0} floatFloorMod
+  let tmp17 = {a: a, b: 2.0} floatFloorDiv
+  let tmp18 = {a: b, b: 2.0} floatFloorDiv
+  let tmp19 = {a: 1.0e+300, b: 3.0} floatFloorDiv
+  let tmp20 = {a: b, b: 2.0} floatRem
+  {text: tmp14.toStr + " " + tmp15.toStr + " " + tmp16.toStr + " " + tmp17.toStr + " " + tmp18.toStr + " " + tmp19.toStr + " " + tmp20.toStr} printLine

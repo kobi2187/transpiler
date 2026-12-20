@@ -10,7 +10,9 @@ import str
 
 # the source language's library, in Tuck (compat_libs/tuck: the
 # transpiler writes these modules beside this file)
-import tscompat
+import haxecompat
+
+const hxConstructsTiny = 1.0E-3
 
 type Token:
   | Num({v: int})
@@ -29,7 +31,7 @@ object Base:
     return 0.0
 
   fn label({self: Base}) -> str:
-    return self.kind + ":" + {x: self.area} jsNumStr
+    return self.kind + ":" + {x: self.area} hxFloatStr
 
 object Rect:
   satisfies Shape
@@ -38,7 +40,7 @@ object Rect:
   h: f64
 
   fn label({self: Rect}) -> str:
-    return self.kind + ":" + {x: self.area} jsNumStr
+    return self.kind + ":" + {x: self.area} hxFloatStr
 
   fn area({self: Rect}) -> f64:
     return self.w * self.h
@@ -113,7 +115,7 @@ fn main() [io]:
   {text: "p=" + p.x.toStr + "," + p.y.toStr + " sum=" + tmp3.toStr} printLine
   let parity = if 7 % 2 == 0: "even" else: "odd"
   let tmp4 = -7 % 3
-  {text: "7 is " + parity + " " + {x: 7.0 /f 2.0} jsNumStr + " " + tmp4.toStr} printLine
+  {text: "7 is " + parity + " " + {x: 7.0 /f 2.0} hxFloatStr + " " + tmp4.toStr} printLine
   let tmp5 = -7.0 /f 2.0
   let tmp6 = tmp5 ~int + 9.9 ~int
   {text: tmp6.toStr} printLine
@@ -124,3 +126,4 @@ fn main() [io]:
   for t < 10:
     t += 3
   {text: t.toStr} printLine
+  {text: {x: 1.0E-3 * 2.0} hxFloatStr + " " + 3.toStr + " " + {x: 2.5} hxFloatStr} printLine

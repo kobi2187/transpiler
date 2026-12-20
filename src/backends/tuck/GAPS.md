@@ -39,6 +39,7 @@ Every sample is a case in `tests/tuck/cases/gap_*`, run by `tests/tuck/run.sh`:
 | 11 | Generators | `gap_generators.py` | refused |
 | 12 | Concurrency: goroutines and channels | `gap_concurrency.go` | different output |
 | 13 | `defer` inside a loop | `gap_defer_loop.go` | different output |
+| 14 | Modules that import each other | `projects/jvproject` | same output, one module per cycle |
 
 Three earlier cases carry gaps from this list too: `scconstructs.scala` and
 `tsconstructs.ts` (5, a mutable static; and 6 in `tsconstructs`), and
@@ -125,6 +126,16 @@ gap_recursive.tuck:15:1: Type Error [TK-TY17]: 'Node' contains itself: field
 The same refusal happens when the field is optional (`next: Node?`, tried
 by hand), although `none` ends the chain the way a sum's base variant does.
 In Heaps (Haxe), 51 modules stopped here: scene-graph `parent` links.
+
+One shape is translated: a data record (no methods) whose cycle passes
+through a sum type, as in Haxe's macro AST (`Expr` holds an `ExprDef`,
+whose `EBinop` holds `Expr`s). The record is written as a one-variant sum
+(`type Expr: | Expr({expr: ExprDef, pos: int})`), so the cycle runs
+through sums only, whose recursive edges Tuck gives handles, and the
+sum's other variants (`EConst`) end it (harness case HxAst). A record
+that holds itself directly (`next: Node`) is left as written and refused:
+nothing ends its chain but `null`, which no Tuck value is. A field written
+through such a variant does not build on Odin (tuck#257).
 
 **Tuck's way.** A recursive **sum** gets handles for its recursive edges
 (`type List: | Nil | Cons({value: int, next: List})`), so a tree is a value
@@ -520,6 +531,29 @@ translation prints none of them.
 
 **Ruling:** _open_
 
+## 14. Modules that import each other
+
+**The source.** Files of one program refer to each other freely: in Java,
+`Counter.pairWith` returns a `Pair` and a `Pair` holds a `Counter`; in
+Haxe, Heaps' scene graph ties 158 modules together.
+
+**Translation today.** Project mode (`--project`) translates a directory
+as modules that import each other, and a cycle of files becomes one module
+(`tests/tuck/projects/jvproject`: `app.Counter` and `app.Pair` are one
+module, `appCounter`). The output is the source's; the module structure is
+not. A type two files of one module would declare under one name is
+renamed (`h3d.scene.pbr.Light` is `PbrLight` beside `h3d.scene.Light`).
+
+**Tuck's way.** An import cycle is refused: `import cycle through
+h2dObject.tuck`. (Within one module, recursion between types is allowed.)
+
+**Options.**
+- (a) Translation only: as now, a cycle is one module.
+- (b) A Tuck change: modules that import each other, which would keep the
+  source's file structure.
+
+**Ruling:** _open_
+
 ---
 
 # Part 2: defects in the Tuck compiler
@@ -531,17 +565,25 @@ reproduces, and fails once one does not, so the report and the emitter's
 workaround are revisited. Each was met by translated code, and the emitter
 avoids it.
 
-| File | Defect | How it shows |
-|---|---|---|
-| `after_return.tuck` | a statement after `return` | `tuck ch` crashes: "the SSA mirror is malformed" |
-| `assign_to_call.tuck` | `{} f += 1` and `{} f = v`, a write to a call's result | checks, then the Nim build fails |
-| `mixed_object_list.tuck` | `[a, b]` with `a: Sq`, `b: Rect`, both satisfying one interface | checks, then the Nim build fails |
-| `generic_record_literal.tuck` | `let m: Map[str, int] = {keys: [], values: []}`, no constructor | checks, then the Nim build fails |
-| `list_in_method_payload.tuck` | `st.peek {vs: [5]}`, a list literal in a method's payload | the Nim lowering stops: an id held by two nodes |
-| `sum_field_recursive_and_plain.tuck` | `\| Num({v0: int})` beside `\| Neg({v0: Expr})` | checks, then the Nim build fails |
-| `interface_call_as_receiver.tuck` | `s.area.toStr` with `s` an interface | the Nim emitter asserts: an interface call reached it unlowered |
-| `shorthand_type_parameter.tuck` | `out.push {v}` in `fn f[T]`, where `v: T` | refused ("missing required field 'value: T'"), though the same over `Seq[int]` checks |
-| `int_overflow_traps.tuck` | `int` overflow | traps at run time; LANGUAGE-OVERVIEW §7 says `int` is unchecked (D6) |
+| File | Defect | How it shows | Issue |
+|---|---|---|---|
+| `after_return.tuck` | a statement after `return` | `tuck ch` crashes: "the SSA mirror is malformed" | [tuck#238](https://github.com/kobi2187/tuck/issues/238) |
+| `assign_to_call.tuck` | `{} f += 1` and `{} f = v`, a write to a call's result | checks, then the Nim build fails | [tuck#239](https://github.com/kobi2187/tuck/issues/239) |
+| `mixed_object_list.tuck` | `[a, b]` with `a: Sq`, `b: Rect`, both satisfying one interface | checks, then the Nim build fails | [tuck#240](https://github.com/kobi2187/tuck/issues/240) |
+| `generic_record_literal.tuck` | `let m: Map[str, int] = {keys: [], values: []}`, no constructor | checks, then the Nim build fails | [tuck#241](https://github.com/kobi2187/tuck/issues/241) |
+| `list_in_method_payload.tuck` | `st.peek {vs: [5]}`, a list literal in a method's payload | the Nim lowering stops: an id held by two nodes | [tuck#242](https://github.com/kobi2187/tuck/issues/242) |
+| `sum_field_recursive_and_plain.tuck` | `\| Num({v0: int})` beside `\| Neg({v0: Expr})` | checks, then the Nim build fails | [tuck#243](https://github.com/kobi2187/tuck/issues/243) |
+| `interface_call_as_receiver.tuck` | `s.area.toStr` with `s` an interface | the Nim emitter asserts: an interface call reached it unlowered | [tuck#244](https://github.com/kobi2187/tuck/issues/244) |
+| `shorthand_type_parameter.tuck` | `out.push {v}` in `fn f[T]`, where `v: T` | refused ("missing required field 'value: T'"), though the same over `Seq[int]` checks | [tuck#245](https://github.com/kobi2187/tuck/issues/245) |
+| `int_overflow_traps.tuck` | `int` overflow | traps at run time; LANGUAGE-OVERVIEW §7 says `int` is unchecked (D6) | [tuck#246](https://github.com/kobi2187/tuck/issues/246) |
+| `interface_across_modules/` | an interface in one module, an object satisfying it in another, `import console` | refused: "finished library 'console' imports 'iface_variants', which is partial" (TK-PO03) | [tuck#247](https://github.com/kobi2187/tuck/issues/247) |
+| `pending_fnsig_nil.tuck` | a `pending` fn whose result is a `fnsig` value, called | checks and builds, then segfaults: the stub returns nil (SIGSEGV, exit 139) | [tuck#237](https://github.com/kobi2187/tuck/issues/237) |
+| `negative_literal_pattern.tuck` | `-1:`, a negative number as a `match` pattern | refused by the parser: "Unexpected pattern syntax: tkMinus"; the emitter writes such a switch as an if-chain | [tuck#249](https://github.com/kobi2187/tuck/issues/249) |
+| `variant_code_collision.tuck` | `type Color: \| Afo \| Ajj`, two fieldless variants whose names hash alike | refused: "Error Id Collision" (every fieldless variant is a 16-bit error id); project mode renames one of a colliding pair | [tuck#252](https://github.com/kobi2187/tuck/issues/252) |
+| `fn_names_fold_on_nim.tuck` | `fn mapSet` beside `fn Map_set` | checks, builds on Odin and D (exit 23); on Nim "implementation of 'tuckˑfnˑmapSet' expected": Nim folds case and `_`, and the prefix is the first character; Haxe's map fns are `HxMap_*` | [tuck#253](https://github.com/kobi2187/tuck/issues/253) |
+| `member_call_through_field.tuck` | inside `Output`, `self.b.getBytes` where `b` is a `Buffer` and both declare `getBytes` | refused: "missing required field 'self: Output'"; `self.b.getBytes {}` resolves to Buffer's, so the emitter writes that | [tuck#254](https://github.com/kobi2187/tuck/issues/254) |
+| `exit_ends_valued_fn.tuck` | a fn with a result whose last statement is `{code: x} exit` | checks; every backend writes `return exit(x)` and refuses it; the emitter writes an unreachable `return` of the zero value after a lowered throw | [tuck#255](https://github.com/kobi2187/tuck/issues/255) |
+| `sum_field_write_odin.tuck` | `s.w = 5` on a `var` holding a payload variant | checks, builds on Nim and D (exit 15); Odin "Cannot assign to s.(Shape_Box).w". Met where a data record on a cycle through a sum type (Haxe's macro AST) is written as a one-variant sum | [tuck#257](https://github.com/kobi2187/tuck/issues/257) |
 
 One defect found earlier is fixed in Tuck since: a call inside an operator
 in a `push` payload (`xs.push {value: {s: a} f + b}`) now builds and runs.

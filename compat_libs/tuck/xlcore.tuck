@@ -4,9 +4,12 @@
 # <lang>compat module builds its source language's std on top of it.
 #
 # Imported by the Tuck the XLang transpiler writes; the transpiler copies
-# this file beside its output. Semantics are the source library's.
+# this file beside its output. Semantics are the source library's. Built
+# with Tuck's project stdlib (`tuck b --stdlib:stdlib-project`), whose
+# std.math has libm's fmod, floor and the rest.
 
 import bits
+import math
 import seq
 import str
 
@@ -524,6 +527,44 @@ fn u64Float({a: int}) -> f64:
   let u = a ~u64
   return u ~f64
 
+# --- float remainder ------------------------------------------------------
+# `a % b` on floats, as C's fmod and Java's, C#'s, JavaScript's, Haxe's, D's
+# and Go's math.Mod give it: truncated, the sign of `a`, exact; NaN for a
+# zero `b`. Tuck's `%` takes integers only; std.math's fmod is libm's.
+fn floatRem({a: f64, b: f64}) -> f64:
+  return {a: a, b: b} fmod
+
+# Python's and Crystal's float `%`: floored, the sign of `b`.
+fn floatFloorMod({a: f64, b: f64}) -> f64:
+  let r = {a: a, b: b} floatRem
+  if r != 0.0 and (r < 0.0) != (b < 0.0):
+    return r + b
+  if r == 0.0 and b < 0.0:
+    return 0.0 * (0.0 - 1.0)
+  if r == 0.0:
+    return 0.0
+  return r
+
+# Python's float `//`, as CPython's float_divmod computes it: the quotient
+# of `a` less its floored remainder, then floored, so that it is exact.
+fn floatFloorDiv({a: f64, b: f64}) -> f64:
+  if b == 0.0:
+    return {a: a, b: b} fmod
+  var r = {a: a, b: b} floatRem
+  var q = (a - r) /f b
+  if r != 0.0 and (b < 0.0) != (r < 0.0):
+    q = q - 1.0
+  if q == 0.0:
+    # a zero with the sign of a / b; a / b itself may be a zero
+    let neg = (a < 0.0 or (a == 0.0 and 1.0 /f a < 0.0)) != (b < 0.0)
+    if neg:
+      return 0.0 * (0.0 - 1.0)
+    return 0.0
+  var f = {x: q} f64Floor
+  if q - f > 0.5:
+    f = f + 1.0
+  return f
+
 # --- float layout (C#, Rust) ---------------------------------------------
 # Tuck's toStr gives the shortest round-trip digits; these lay them out as
 # another language does. `floatParts` reads them: the digits without
@@ -736,17 +777,12 @@ fn strReverse({s: str}) -> str:
     out = c + out
   return out
 
+# std.math's, libm's
 fn f64Floor({x: f64}) -> f64:
-  let t = (x ~int) ~f64
-  if t > x:
-    return t - 1.0
-  return t
+  return {value: x} floor
 
 fn f64Ceil({x: f64}) -> f64:
-  let t = (x ~int) ~f64
-  if t < x:
-    return t + 1.0
-  return t
+  return {value: x} ceil
 
 # `System.arraycopy`: `dst` with `n` elements of `src` from `sp` written at `dp`
 fn seqCopyInto[T]({dst: Seq[T], dp: int, src: Seq[T], sp: int, n: int}) -> Seq[T]:

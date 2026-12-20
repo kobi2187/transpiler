@@ -84,8 +84,11 @@ proc getOpString(n: MyNimNode): string =
   else:
     return ""
 
-proc needsParentheses(child: MyNimNode, parentOp: string): bool =
-  ## Check if a child expression needs parentheses when used with parent operator
+proc needsParentheses(child: MyNimNode, parentOp: string, right = false): bool =
+  ## Check if a child expression needs parentheses when used with parent
+  ## operator. The tree already holds the source's grouping: an operand of
+  ## lower precedence needs them, and so does a right operand of equal
+  ## precedence (`a - (b - c)`), since Nim's binary operators associate left.
   var childOp: string
 
   if child.kind == nnkInfix:
@@ -99,7 +102,7 @@ proc needsParentheses(child: MyNimNode, parentOp: string): bool =
   let childPrec = getOperatorPrecedence(childOp)
   let parentPrec = getOperatorPrecedence(parentOp)
 
-  # Need parens if child has lower precedence than parent
+  if right and parentOp != "^": return childPrec <= parentPrec
   return childPrec < parentPrec
 
 proc renderInfix(n: MyNimNode): string =
@@ -112,7 +115,7 @@ proc renderInfix(n: MyNimNode): string =
   # Add parentheses if needed based on precedence
   if needsParentheses(n[InfixLeft], opStr):
     lhs = "(" & lhs & ")"
-  if needsParentheses(n[InfixRight], opStr):
+  if needsParentheses(n[InfixRight], opStr, right = true):
     rhs = "(" & rhs & ")"
 
   result = lhs & " " & op & " " & rhs
@@ -189,6 +192,13 @@ proc renderTupleConstr(n: MyNimNode): string =
   if n.len == 1: result &= ","  # Single element tuple
   result &= ")"
 
+proc renderTableConstr(n: MyNimNode): string =
+  ## a map literal: `{k: v, ...}.toTable` (std/tables)
+  if n.len == 0: return "{:}.toTable"
+  var parts: seq[string]
+  for child in n: parts.add renderNode(child)
+  "{" & parts.join(", ") & "}.toTable"
+
 proc renderCast(n: MyNimNode): string =
   result = "cast[" & renderNode(n[CastType]) & "](" & renderNode(n[CastExpr]) & ")"
 
@@ -241,15 +251,21 @@ proc renderConstSection(n: MyNimNode): string =
     result &= "\n"
   decIndent()
 
+proc renderIfStmt(n: MyNimNode): string
+
 proc renderStmtOrExpr(n: MyNimNode): string =
   ## Render a node that could be either a statement or expression
   ## Expressions used as statements need indent prefix
-  if n.kind in {nnkCall, nnkCommand, nnkPrefix, nnkPostfix, nnkInfix, nnkAsgn, nnkDotExpr, nnkBracketExpr}:
+  if n.kind == nnkIfStmt:
+    result = renderIfStmt(n)   # statement position: the block form
+  elif n.kind in {nnkCall, nnkCommand, nnkPrefix, nnkPostfix, nnkInfix, nnkAsgn, nnkDotExpr, nnkBracketExpr}:
     result = ind() & renderNode(n)
   else:
     result = renderNode(n)
 
 proc renderStmtList(n: MyNimNode): string =
+  if n.len == 0:
+    return ind() & "discard"   # an empty branch or body
   for i, stmt in n:
     if i > 0: result &= "\n"
     result &= renderStmtOrExpr(stmt)
@@ -258,10 +274,41 @@ proc renderBlockStmt(n: MyNimNode): string =
   if n[BlockLabel].kind != nnkEmpty:
     result = ind() & "block " & renderNode(n[BlockLabel]) & ":\n"
   else:
-    result = ""
+    result = ind() & "block:\n"
   incIndent()
   result &= renderNode(n[BlockBody])
   decIndent()
+
+proc valueOf(body: MyNimNode): MyNimNode =
+  ## the single expression a branch body yields, or nil when it is statements
+  var b = body
+  while b.kind in {nnkStmtList, nnkStmtListExpr} and b.len == 1: b = b[0]
+  if b.kind in {nnkStmtList, nnkStmtListExpr, nnkReturnStmt, nnkRaiseStmt,
+                nnkAsgn, nnkVarSection, nnkLetSection, nnkConstSection,
+                nnkDiscardStmt, nnkBreakStmt, nnkContinueStmt, nnkWhileStmt,
+                nnkForStmt, nnkBlockStmt, nnkTryStmt, nnkCaseStmt, nnkEmpty}:
+    return nil
+  b
+
+proc renderIfValue(n: MyNimNode): string =
+  ## `if` in expression position: `(if c: a elif d: b else: e)` on one line.
+  ## Falls back to the block form when a branch holds statements.
+  var hasElse = false
+  for branch in n:
+    if branch.kind == nnkElse: hasElse = true
+    let body = if branch.kind == nnkElse: branch[ElseBody] else: branch[ElifBody]
+    if body.kind != nnkIfStmt and valueOf(body).isNil: return renderIfStmt(n)
+  if not hasElse: return renderIfStmt(n)
+  result = "("
+  for i, branch in n:
+    if branch.kind == nnkElifBranch:
+      result &= (if i == 0: "if " else: " elif ") & renderNode(branch[ElifCondition]) &
+                ": " & renderNode(valueOf(branch[ElifBody]))
+    else:
+      let body = branch[ElseBody]
+      result &= " else: " & (if body.kind == nnkIfStmt: renderIfValue(body)
+                            else: renderNode(valueOf(body)))
+  result &= ")"
 
 proc renderIfStmt(n: MyNimNode): string =
   for i, branch in n:
@@ -320,11 +367,24 @@ proc renderWhileStmt(n: MyNimNode): string =
   decIndent()
 
 proc renderForStmt(n: MyNimNode): string =
-  result = ind() & "for " & renderNode(n[ForVars])
-  result &= " in " & renderNode(n[ForIterable]) & ":\n"
+  ## `for x in it`, `for i, x in it` (several names), `for (a, b) in it`
+  var vars: seq[string]
+  for i in 0 ..< n.len - 2: vars.add renderNode(n[i])
+  result = ind() & "for " & vars.join(", ")
+  result &= " in " & renderNode(n[n.len - 2]) & ":\n"
   incIndent()
-  result &= renderStmtOrExpr(n[ForBody])
+  result &= renderStmtOrExpr(n[n.len - 1])
   decIndent()
+
+proc renderVarTuple(n: MyNimNode): string =
+  ## `(a, b)` (a loop's names); with a value, the tuple assignment
+  ## `(a, b) = value`, or Go's `a, b = x, y` as `(a, b) = (x, y)`
+  var names: seq[string]
+  for i in 0 ..< n.len - 2: names.add renderNode(n[i])
+  result = "(" & names.join(", ") & ")"
+  let value = n[n.len - 1]
+  if value.kind != nnkEmpty:
+    result = ind() & result & " = " & renderNode(value)
 
 proc renderCaseStmt(n: MyNimNode): string =
   result = ind() & "case " & renderNode(n[CaseSelector]) & "\n"
@@ -417,7 +477,27 @@ proc renderFormalParams(n: MyNimNode): string =
     if returnType != "void":
       result &= ": " & returnType
 
+proc lambdaTyped(n: MyNimNode): bool =
+  ## every parameter has a type: the literal can be a plain `proc`
+  if n.len <= LambdaFormalParams or n[LambdaFormalParams].kind != nnkFormalParams: return false
+  let params = n[LambdaFormalParams]
+  for i in 1 ..< params.len:
+    if params[i].kind == nnkIdentDefs and params[i][params[i].len - 2].kind == nnkEmpty: return false
+  true
+
 proc renderLambda(n: MyNimNode): string =
+  if lambdaTyped(n):
+    # `proc (i, j: int): bool = e`, or with statements, the body on its own
+    # lines below the statement that holds the literal
+    result = "proc " & renderFormalParams(n[LambdaFormalParams]) & " ="
+    let body = n[LambdaBody]
+    let v = if body.kind == nnkEmpty: nil else: valueOf(body)
+    if v != nil and v.kind notin {nnkIfStmt, nnkLambda}:
+      return result & " " & renderNode(v)
+    incIndent()
+    result &= "\n" & renderNode(body)
+    decIndent()
+    return result & "\n" & ind()
   # Lambda using sugar module's => syntax: (params) => body
   # Much cleaner than proc syntax for inline lambdas
   result = "("
@@ -702,8 +782,16 @@ proc renderNode(n: MyNimNode): string =
     result = renderCurly(n)
   of nnkTupleConstr:
     result = renderTupleConstr(n)
+  of nnkVarTuple:
+    result = renderVarTuple(n)
+  of nnkTableConstr:
+    result = renderTableConstr(n)
   of nnkObjConstr:
     result = renderObjConstr(n)
+  of nnkAddr:
+    let operand = renderNode(n[0])
+    result = "addr " & (if n[0].kind in {nnkIdent, nnkDotExpr, nnkBracketExpr}: operand
+                        else: "(" & operand & ")")
   of nnkCast:
     result = renderCast(n)
   of nnkExprColonExpr:
@@ -726,8 +814,11 @@ proc renderNode(n: MyNimNode): string =
     result = renderStmtList(n)
   of nnkBlockStmt:
     result = renderBlockStmt(n)
+  of nnkWhenStmt:
+    let asIf = renderIfStmt(n)         # same shape as an if: swap the keyword
+    result = ind() & "when " & asIf[ind().len + 3 .. ^1]
   of nnkIfStmt:
-    result = renderIfStmt(n)
+    result = renderIfValue(n)   # renderStmtOrExpr takes the statement form
   of nnkElifBranch:
     result = renderElifBranch(n)
   of nnkElse:

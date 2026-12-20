@@ -13,6 +13,9 @@ func classify(n int) string {
 		s = s + "two"
 	case 3, 4:
 		s = "few"
+	case -1:
+		// a negative label is not a Tuck pattern: the switch becomes an if-chain
+		s = "minus"
 	default:
 		s = "many"
 	}
@@ -48,7 +51,7 @@ func grade(x int) string {
 }
 
 func main() {
-	fmt.Println(classify(0), classify(1), classify(2), classify(4), classify(9))
+	fmt.Println(classify(0), classify(1), classify(2), classify(4), classify(9), classify(-1))
 	fmt.Println(scan(9))
 	fmt.Println(grade(-1), grade(101), grade(50), grade(4), grade(7))
 }
